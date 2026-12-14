@@ -74,7 +74,6 @@ const WINDOW_MIN_WIDTH: f32 = 320.0;
 const WINDOW_MIN_HEIGHT: f32 = 300.0;
 const WINDOW_EDGE_GAP: f32 = 24.0;
 const MODAL_SCALE_FROM: f32 = 0.98;
-const REOPEN_AFTER: f64 = 0.25;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum Section {
@@ -375,10 +374,36 @@ struct Overlay {
     open: bool,
     opened_at: f64,
     closed_at: Option<f64>,
-    last_seen: f64,
     prev_focus: Option<Id>,
     search: String,
     search_index: usize,
+}
+
+pub fn reset(ctx: &egui::Context) {
+    if ctx
+        .data(|data| data.get_temp::<Overlay>(overlay_id()))
+        .is_some()
+    {
+        ctx.data_mut(|data| data.remove_temp::<Overlay>(overlay_id()));
+    }
+}
+
+fn ensure_open(ctx: &egui::Context, now: f64) -> Overlay {
+    let overlay: Overlay = ctx
+        .data(|data| data.get_temp::<Overlay>(overlay_id()))
+        .unwrap_or_default();
+    if overlay.open {
+        overlay
+    } else {
+        Overlay {
+            open: true,
+            opened_at: now,
+            closed_at: None,
+            prev_focus: ctx.memory(|memory| memory.focused()),
+            search: String::new(),
+            search_index: 0,
+        }
+    }
 }
 
 fn presence(now: f64, opened_at: f64, closed_at: Option<f64>, duration: f32) -> f32 {
@@ -398,21 +423,7 @@ fn compact(ctx: &egui::Context) -> bool {
 
 pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
     let now = ctx.input(|input| input.time);
-    let mut overlay: Overlay = ctx
-        .data(|data| data.get_temp::<Overlay>(overlay_id()))
-        .unwrap_or_default();
-    if !overlay.open || now - overlay.last_seen > REOPEN_AFTER {
-        overlay = Overlay {
-            open: true,
-            opened_at: now,
-            closed_at: None,
-            last_seen: now,
-            prev_focus: ctx.memory(|memory| memory.focused()),
-            search: String::new(),
-            search_index: 0,
-        };
-    }
-    overlay.last_seen = now;
+    let mut overlay = ensure_open(ctx, now);
 
     if overlay.opened_at == now {
         set(
@@ -733,9 +744,12 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
             ctx.memory_mut(|memory| memory.request_focus(previous));
         }
         app.ui.show_settings = false;
-        overlay = Overlay::default();
     }
-    ctx.data_mut(|data| data.insert_temp(overlay_id(), overlay));
+    if app.ui.show_settings {
+        ctx.data_mut(|data| data.insert_temp(overlay_id(), overlay));
+    } else {
+        reset(ctx);
+    }
 }
 
 fn paint_card(ui: &Ui, rect: Rect, p: &Palette, shadow: &egui::epaint::Shadow) {
@@ -3649,5 +3663,27 @@ mod tests {
         assert_eq!(keys.len(), 3);
         assert_eq!(keys[2], "M");
         assert_ne!(keys[0], keys[1]);
+    }
+
+    #[test]
+    fn overlay_survives_idle_gap_and_resets_when_closed() {
+        let ctx = eframe::egui::Context::default();
+        let mut first = super::ensure_open(&ctx, 1.0);
+        assert!(first.open);
+        assert_eq!(first.opened_at, 1.0);
+        first.search = "theme".into();
+        ctx.data_mut(|data| data.insert_temp(super::overlay_id(), first));
+
+        // Reading Settings while idle (or on a slow frame) must not reset state.
+        let after_idle = super::ensure_open(&ctx, 5.0);
+        assert!(after_idle.open);
+        assert_eq!(after_idle.opened_at, 1.0);
+        assert_eq!(after_idle.search, "theme");
+
+        super::reset(&ctx);
+        let reopened = super::ensure_open(&ctx, 6.0);
+        assert!(reopened.open);
+        assert_eq!(reopened.opened_at, 6.0);
+        assert!(reopened.search.is_empty());
     }
 }

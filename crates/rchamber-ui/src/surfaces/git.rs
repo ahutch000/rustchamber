@@ -24,7 +24,6 @@ struct GitState {
     start: String,
     root: Option<PathBuf>,
     loaded: bool,
-    last_seen: f64,
     spin_until: f64,
     status: Status,
     branches: Vec<String>,
@@ -87,6 +86,29 @@ struct RowResult {
     discard: bool,
 }
 
+fn visible_id() -> Id {
+    Id::unique("rchamber-git-surface/visible")
+}
+
+pub fn mark_hidden(ctx: &egui::Context) {
+    if ctx
+        .data(|data| data.get_temp::<bool>(visible_id()))
+        .unwrap_or(false)
+    {
+        ctx.data_mut(|data| data.insert_temp(visible_id(), false));
+    }
+}
+
+fn mark_visible_and_check_reopened(ctx: &egui::Context, loaded: bool) -> bool {
+    let was_visible = ctx
+        .data(|data| data.get_temp::<bool>(visible_id()))
+        .unwrap_or(false);
+    if !was_visible {
+        ctx.data_mut(|data| data.insert_temp(visible_id(), true));
+    }
+    loaded && !was_visible
+}
+
 pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     let p = app.palette.clone();
     let id = Id::unique("rchamber-git-surface");
@@ -95,8 +117,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         .data(|data| data.get_temp::<GitState>(id))
         .unwrap_or_default();
     let start = app.workspace_directory();
-    let reopened = state.loaded && now - state.last_seen > 0.9;
-    state.last_seen = now;
+    let reopened = mark_visible_and_check_reopened(ui.ctx(), state.loaded);
 
     if !state.loaded || state.start != start {
         load(&mut state, &start, now);
@@ -1526,4 +1547,24 @@ fn commit_time(seconds: i64) -> String {
         .single()
         .map(|time| time.format("%b %-d, %Y %H:%M").to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visibility_stays_open_across_idle_and_marks_reopened_after_hide() {
+        let ctx = egui::Context::default();
+
+        // First open before load completes is not a reopen.
+        assert!(!mark_visible_and_check_reopened(&ctx, false));
+        // Staying visible (even after a long idle gap) does not trigger a reopen refresh.
+        assert!(!mark_visible_and_check_reopened(&ctx, true));
+
+        // Hiding and showing again marks the loaded surface as reopened once.
+        mark_hidden(&ctx);
+        assert!(mark_visible_and_check_reopened(&ctx, true));
+        assert!(!mark_visible_and_check_reopened(&ctx, true));
+    }
 }

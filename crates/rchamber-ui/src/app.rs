@@ -1744,6 +1744,8 @@ impl eframe::App for RustChamber {
                 });
         }
 
+        let mut git_shown = false;
+
         if layout.zone > 0.01 {
             egui::Panel::right("context-panel")
                 .resizable(false)
@@ -1764,7 +1766,10 @@ impl eframe::App for RustChamber {
                             Surface::Session => context_panel::show(ui, self),
                             Surface::Context => crate::context_dialog::show_panel(ui, self),
                             Surface::Changes => changes::show(ui, self),
-                            Surface::Git => surfaces::git::show(ui, self),
+                            Surface::Git => {
+                                git_shown = true;
+                                surfaces::git::show(ui, self);
+                            }
                             Surface::Files => surfaces::files::show(ui, self),
                             Surface::Terminal => surfaces::terminal::show(ui, self),
                             Surface::Extension => crate::extension_panel::show(ui, self),
@@ -1796,7 +1801,10 @@ impl eframe::App for RustChamber {
                                     Surface::Session => context_panel::show(ui, self),
                                     Surface::Context => crate::context_dialog::show_panel(ui, self),
                                     Surface::Changes => changes::show(ui, self),
-                                    Surface::Git => surfaces::git::show(ui, self),
+                                    Surface::Git => {
+                                        git_shown = true;
+                                        surfaces::git::show(ui, self);
+                                    }
                                     Surface::Files => surfaces::files::show(ui, self),
                                     Surface::Terminal => surfaces::terminal::show(ui, self),
                                     Surface::Extension => crate::extension_panel::show(ui, self),
@@ -1818,6 +1826,10 @@ impl eframe::App for RustChamber {
                     }
                 }
             });
+
+        if !git_shown {
+            surfaces::git::mark_hidden(&ctx);
+        }
 
         if layout.sidebar > 0.5 && sidebar_exposure > 0.99 {
             let handle = egui::Rect::from_min_max(
@@ -1971,9 +1983,13 @@ impl eframe::App for RustChamber {
         self.extension_install_dialog(&ctx);
         if self.ui.show_settings {
             settings::show(&ctx, self);
+        } else {
+            settings::reset(&ctx);
         }
         if self.ui.palette_open {
             palette::show(&ctx, self);
+        } else {
+            palette::reset(&ctx);
         }
         crate::update::show(&ctx, self);
         self.rename_dialog(&ctx);

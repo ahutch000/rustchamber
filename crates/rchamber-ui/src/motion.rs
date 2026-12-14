@@ -271,13 +271,18 @@ impl Motion {
             return target;
         }
         let now = ctx.input(|input| input.time);
-        let mut state = ctx
-            .data(|data| data.get_temp::<State>(self.id))
-            .unwrap_or(State {
-                from: target,
-                target,
-                start: now,
-            });
+        let mut state = match ctx.data(|data| data.get_temp::<State>(self.id)) {
+            Some(state) => state,
+            None => {
+                let state = State {
+                    from: target,
+                    target,
+                    start: now - duration as f64,
+                };
+                ctx.data_mut(|data| data.insert_temp(self.id, state));
+                state
+            }
+        };
 
         if (state.target - target).abs() > f32::EPSILON {
             let current = eval(&state, now, duration, easing);
@@ -290,7 +295,7 @@ impl Motion {
         }
 
         let remaining = duration as f64 - (now - state.start);
-        if remaining > 0.0 {
+        if remaining > 0.0 && (state.from - state.target).abs() > f32::EPSILON {
             ctx.request_repaint();
         }
         eval(&state, now, duration, easing)
@@ -371,7 +376,7 @@ pub fn presence(ctx: &Context, id: Id, open: bool, enter: f32, exit: f32) -> Opt
                 State {
                     from: 0.0,
                     target: 0.0,
-                    start: now,
+                    start: now - exit as f64,
                 },
             )
         });
@@ -641,5 +646,119 @@ mod tests {
         assert_eq!(TAB_SIZE, 0.260);
         assert_eq!(SPIN_PERIOD, 0.250);
         assert_eq!(BUSY_PERIOD, 1.0);
+    }
+
+    fn warmup_ctx() -> Context {
+        let ctx = Context::default();
+        // egui schedules initial startup passes on a fresh Context; drain them so tests
+        // observe only repaint requests caused by motion helpers.
+        for step in 0..4 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(step as f64 * 0.016),
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            output.textures_delta.clear();
+            if output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                == std::time::Duration::MAX
+            {
+                return ctx;
+            }
+        }
+        panic!("fresh egui::Context did not settle to idle during warmup");
+    }
+
+    #[test]
+    fn motion_stays_idle_until_target_changes_and_stops_when_settled() {
+        use std::time::Duration;
+
+        let ctx = warmup_ctx();
+        let run = |time: f64, target: f32| {
+            let mut value = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    value = Motion::new("idle-test")
+                        .with_duration(FAST)
+                        .with_easing(Easing::Linear)
+                        .value(ui.ctx(), target);
+                },
+            );
+            output.textures_delta.clear();
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            (value, delay)
+        };
+
+        let (v0, d0) = run(1.0, 100.0);
+        assert_eq!(v0, 100.0);
+        assert_eq!(d0, Duration::MAX);
+
+        let (v1, d1) = run(1.05, 100.0);
+        assert_eq!(v1, 100.0);
+        assert_eq!(d1, Duration::MAX);
+
+        let (v2, d2) = run(1.10, 200.0);
+        assert_eq!(v2, 100.0);
+        assert_eq!(d2, Duration::ZERO);
+
+        let (v3, d3) = run(1.175, 200.0);
+        assert!((v3 - 150.0).abs() < 0.5, "expected midpoint, got {v3}");
+        assert_eq!(d3, Duration::ZERO);
+
+        // Once duration elapses, egui runs one trailing settle pass after the last
+        // request_repaint(), then returns to idle with Duration::MAX.
+        let (v4, _) = run(1.30, 200.0);
+        assert_eq!(v4, 200.0);
+        let (v5, d5) = run(1.35, 200.0);
+        assert_eq!(v5, 200.0);
+        assert_eq!(d5, Duration::MAX);
+    }
+
+    #[test]
+    fn closed_presence_does_not_request_repaint() {
+        use std::time::Duration;
+
+        let ctx = warmup_ctx();
+        let id = Id::unique("closed-presence");
+        let run = |time: f64, open: bool| {
+            let mut shown = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    shown = presence(ui.ctx(), id, open, POPUP, POPUP_EXIT);
+                },
+            );
+            output.textures_delta.clear();
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            (shown, delay)
+        };
+
+        // Initial closed frames must stay completely idle.
+        assert_eq!(run(1.0, false), (None, Duration::MAX));
+        assert_eq!(run(1.02, false), (None, Duration::MAX));
+
+        // Opening animates and then settles cleanly without further repaints.
+        let (opening, opening_delay) = run(2.0, true);
+        assert!(opening.is_some());
+        assert_eq!(opening_delay, Duration::ZERO);
+
+        assert_eq!(run(2.5, true).0, Some(1.0));
+        assert_eq!(run(2.55, true), (Some(1.0), Duration::MAX));
+
+        // Closing animates back down to None and goes idle again.
+        let (closing, closing_delay) = run(3.0, false);
+        assert!(closing.is_some());
+        assert_eq!(closing_delay, Duration::ZERO);
+
+        assert_eq!(run(3.2, false).0, None);
+        assert_eq!(run(3.25, false), (None, Duration::MAX));
     }
 }

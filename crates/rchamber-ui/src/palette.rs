@@ -37,7 +37,6 @@ const MOTION_SECONDS: f32 = motion::FAST;
 const SCALE_FROM: f32 = 0.98;
 const SESSION_LIMIT: usize = 5;
 const RESULT_LIMIT: usize = 7;
-const REOPEN_AFTER: f64 = 0.25;
 
 #[derive(Clone, Debug)]
 enum Command {
@@ -75,7 +74,6 @@ struct State {
     open: bool,
     opened_at: f64,
     closed_at: Option<f64>,
-    last_seen: f64,
     focus_taken: bool,
     prev_focus: Option<Id>,
     query: String,
@@ -87,7 +85,6 @@ impl Default for State {
             open: false,
             opened_at: 0.0,
             closed_at: None,
-            last_seen: 0.0,
             focus_taken: false,
             prev_focus: None,
             query: String::new(),
@@ -95,24 +92,42 @@ impl Default for State {
     }
 }
 
-pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
-    let now = ctx.input(|input| input.time);
-    let mut state = ctx
+pub fn reset(ctx: &egui::Context) {
+    if ctx
+        .data(|data| data.get_temp::<State>(state_id()))
+        .is_some()
+    {
+        ctx.data_mut(|data| data.remove_temp::<State>(state_id()));
+    }
+}
+
+fn ensure_open(ctx: &egui::Context, now: f64) -> (State, bool) {
+    let state = ctx
         .data(|data| data.get_temp::<State>(state_id()))
         .unwrap_or_default();
-    if !state.open || now - state.last_seen > REOPEN_AFTER {
-        state = State {
-            open: true,
-            opened_at: now,
-            closed_at: None,
-            last_seen: now,
-            focus_taken: false,
-            prev_focus: ctx.memory(|memory| memory.focused()),
-            query: String::new(),
-        };
+    if state.open {
+        (state, false)
+    } else {
+        (
+            State {
+                open: true,
+                opened_at: now,
+                closed_at: None,
+                focus_taken: false,
+                prev_focus: ctx.memory(|memory| memory.focused()),
+                query: String::new(),
+            },
+            true,
+        )
+    }
+}
+
+pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
+    let now = ctx.input(|input| input.time);
+    let (mut state, fresh) = ensure_open(ctx, now);
+    if fresh {
         app.ui.palette_index = 0;
     }
-    state.last_seen = now;
 
     let closing = state.closed_at.is_some();
     let duration = motion::duration_for(ctx, MOTION_SECONDS);
@@ -378,9 +393,12 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
             ctx.memory_mut(|memory| memory.request_focus(previous));
         }
         app.ui.palette_open = false;
-        state = State::default();
     }
-    ctx.data_mut(|data| data.insert_temp(state_id(), state));
+    if app.ui.palette_open {
+        ctx.data_mut(|data| data.insert_temp(state_id(), state));
+    } else {
+        reset(ctx);
+    }
 }
 
 fn state_id() -> Id {
@@ -951,5 +969,29 @@ mod tests {
         assert_eq!(PANEL_MAX_WIDTH, 580.0);
         assert_eq!(CLOSE_CHIP, "ESC to close");
         const { assert!(ROW_FONT > theme::TEXT_META) };
+    }
+
+    #[test]
+    fn palette_state_survives_idle_gap_and_resets_when_closed() {
+        let ctx = egui::Context::default();
+        let (mut first, fresh) = ensure_open(&ctx, 1.0);
+        assert!(fresh);
+        assert_eq!(first.opened_at, 1.0);
+        first.focus_taken = true;
+        first.query = "git".into();
+        ctx.data_mut(|data| data.insert_temp(state_id(), first));
+
+        let (after_idle, fresh_after_idle) = ensure_open(&ctx, 5.0);
+        assert!(!fresh_after_idle);
+        assert_eq!(after_idle.opened_at, 1.0);
+        assert!(after_idle.focus_taken);
+        assert_eq!(after_idle.query, "git");
+
+        reset(&ctx);
+        let (reopened, fresh_reopen) = ensure_open(&ctx, 6.0);
+        assert!(fresh_reopen);
+        assert_eq!(reopened.opened_at, 6.0);
+        assert!(!reopened.focus_taken);
+        assert!(reopened.query.is_empty());
     }
 }
