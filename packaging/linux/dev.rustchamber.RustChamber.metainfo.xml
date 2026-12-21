@@ -59,6 +59,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.0" date="2026-12-21">
+      <description>
+        <p>Saved server connections with HTTP endpoints and SSH hosts, project server badges, Windows OpenCode shim discovery, catalog settle polling, and idle repaint and modal stability fixes.</p>
+      </description>
+    </release>
     <release version="0.2.11" date="2026-11-26">
       <description>
         <p>Extension workers run in their own process, with per-extension logs and a failed-call counter, plus a denser workbench and clearer panel dividers.</p>
