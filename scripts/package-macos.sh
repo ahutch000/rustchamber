@@ -13,16 +13,24 @@ APP="dist/RustChamber.app"
 DMG="dist/RustChamber-${VERSION}-macos-universal.dmg"
 ZIP="dist/RustChamber-${VERSION}-macos-universal.zip"
 
-rustup target add "$ARM_TARGET" "$INTEL_TARGET"
-cargo build --release -p rchamber --target "$ARM_TARGET"
-cargo build --release -p rchamber --target "$INTEL_TARGET"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
 
 rm -rf "$APP" "$DMG" "$ZIP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
+rustup target add "$ARM_TARGET" "$INTEL_TARGET"
+cargo build --release -p rchamber --target "$ARM_TARGET"
+cp "target/$ARM_TARGET/release/rchamber" "$STAGE/rchamber-$ARM_TARGET"
+rm -rf "target/$ARM_TARGET"
+
+cargo build --release -p rchamber --target "$INTEL_TARGET"
+cp "target/$INTEL_TARGET/release/rchamber" "$STAGE/rchamber-$INTEL_TARGET"
+rm -rf "target/$INTEL_TARGET"
+
 lipo -create \
-  "target/$ARM_TARGET/release/rchamber" \
-  "target/$INTEL_TARGET/release/rchamber" \
+  "$STAGE/rchamber-$ARM_TARGET" \
+  "$STAGE/rchamber-$INTEL_TARGET" \
   -output "$APP/Contents/MacOS/rchamber"
 
 cp packaging/macos/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
