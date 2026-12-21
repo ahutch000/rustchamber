@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0 - 2026-12-21
+
+- Saved server connections: Settings → General lists the managed local server, saved HTTP
+  endpoints, and SSH hosts on one page. SSH runs `opencode serve` on the remote host and
+  tunnels it through one loopback connection, with the password passed over stdin,
+  dangerous SSH options rejected, and failures classified with a next step.
+- Endpoint passwords live in `connections.json` with private file permissions; SSH entries
+  store no secret. The legacy settings endpoint and password migrate once into the first
+  saved connection.
+- Projects imported from a saved server remember where they live and show the server as a
+  badge in project lists. Add project lists every saved server by name.
+- OpenCode 2's lazily loaded catalog is polled until models and providers arrive, and
+  refreshes when `provider.updated` or `model.updated` events arrive, so the composer no
+  longer opens without models.
+- Windows discovers `opencode.cmd`/`.bat` shims and `USERPROFILE` installs in npm and
+  OpenChamber resource folders, without changing the macOS or Linux search order.
+- Idle motion stops requesting repaints once settled. Settings and the command palette keep
+  their state across idle gaps and slow frames instead of resetting or staying invisible,
+  and the git surface refreshes on explicit reopen.
+
 ## 0.2.11 - 2026-11-26
 
 - The workbench is denser and calmer: tighter rails, list rows and panel chrome leave more
