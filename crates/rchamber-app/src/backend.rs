@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rchamber_api::PromptFile;
-use rchamber_api::models::{Message, Part, Session};
+use rchamber_api::models::{Message, Model, Part, Provider, Session};
 use rchamber_api::process::LaunchOptions;
 use rchamber_api::{ApiError, Client, RawEvent, ServerHandle};
 use serde_json::{Map, Value};
@@ -26,6 +26,8 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 const MCP_SETTLE_ATTEMPTS: u32 = 8;
 const MCP_SETTLE_DELAY: Duration = Duration::from_secs(2);
 const SESSIONS_PER_PROJECT: u32 = 100;
+const CATALOG_SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
+const CATALOG_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const HOST_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn confine_extension_path(
@@ -141,6 +143,7 @@ struct Inner {
     pending_messages: bool,
     pending_inbox: bool,
     pending_mcp: bool,
+    pending_catalog: bool,
     mcp_attempts: u32,
     snippets: Vec<snippets::Snippet>,
     tracked: Vec<TrackedProject>,
@@ -175,6 +178,7 @@ impl Inner {
             pending_messages: false,
             pending_inbox: false,
             pending_mcp: false,
+            pending_catalog: false,
             mcp_attempts: 0,
             snippets: Vec::new(),
             tracked: Vec::new(),
@@ -303,11 +307,6 @@ impl Inner {
             return;
         };
         tracing::debug!("bootstrapping OpenCode client");
-        let models = with_retry(|| {
-            let client = client.clone();
-            async move { client.models().await }
-        })
-        .await;
         let agents = with_retry(|| {
             let client = client.clone();
             async move { client.agents().await }
@@ -333,15 +332,7 @@ impl Inner {
             async move { client.skills().await }
         })
         .await;
-        let providers = with_retry(|| {
-            let client = client.clone();
-            async move { client.providers().await }
-        })
-        .await;
-        match models {
-            Ok(models) => self.emit(BackendEvent::Models(models)),
-            Err(err) => self.error("Could not load models", err),
-        }
+        self.load_catalog(&client).await;
         match agents {
             Ok(agents) => self.emit(BackendEvent::Agents(agents)),
             Err(err) => self.error("Could not load agents", err),
@@ -360,9 +351,6 @@ impl Inner {
         }
         if let Ok(skills) = skills {
             self.emit(BackendEvent::Skills(skills))
-        }
-        if let Ok(providers) = providers {
-            self.emit(BackendEvent::Providers(providers))
         }
         self.load_mcp(&client).await;
         self.reload_snippets(client.directory());
@@ -1550,6 +1538,13 @@ impl Inner {
     }
 
     async fn event(&mut self, raw: RawEvent) {
+        if matches!(raw.kind.as_str(), "provider.updated" | "model.updated") {
+            if !self.pending_catalog {
+                self.pending_catalog = true;
+                self.arm_flush();
+            }
+            return;
+        }
         if let Some(location) = &raw.location
             && !self
                 .tracked
@@ -1676,6 +1671,12 @@ impl Inner {
                 self.refresh_inbox(&client, &active).await;
             }
         }
+        if self.pending_catalog {
+            self.pending_catalog = false;
+            if let Some(client) = self.client.clone() {
+                self.refresh_catalog(&client).await;
+            }
+        }
         if self.pending_mcp {
             self.pending_mcp = false;
             if let Some(client) = self.client.clone() {
@@ -1739,6 +1740,43 @@ impl Inner {
             });
         }
         self.emit(BackendEvent::Sessions(sessions));
+    }
+
+    async fn load_catalog(&mut self, client: &Client) {
+        let deadline = Instant::now() + CATALOG_SETTLE_TIMEOUT;
+        loop {
+            let (models, providers) = fetch_catalog(client).await;
+            let has_models = matches!(&models, Ok(list) if !list.is_empty());
+            let has_providers = matches!(&providers, Ok(list) if !list.is_empty());
+            if (has_models && has_providers) || Instant::now() >= deadline {
+                match models {
+                    Ok(models) => self.emit(BackendEvent::Models(models)),
+                    Err(err) => self.error("Could not load models", err),
+                }
+                match providers {
+                    Ok(providers) => self.emit(BackendEvent::Providers(providers)),
+                    Err(err) => self.error("Could not load providers", err),
+                }
+                return;
+            }
+            // OpenCode 2 boots its per-directory provider registry lazily. The
+            // first catalog requests for a directory can come back empty before
+            // the registry finishes loading, so poll until it reports providers
+            // instead of leaving the composer without models.
+            tokio::time::sleep(CATALOG_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn refresh_catalog(&mut self, client: &Client) {
+        let (models, providers) = fetch_catalog(client).await;
+        match models {
+            Ok(models) => self.emit(BackendEvent::Models(models)),
+            Err(err) => self.error("Could not load models", err),
+        }
+        match providers {
+            Ok(providers) => self.emit(BackendEvent::Providers(providers)),
+            Err(err) => self.error("Could not load providers", err),
+        }
     }
 
     async fn load_mcp(&mut self, client: &Client) {
@@ -1851,6 +1889,22 @@ fn mark_work_open(session: &mut Session) {
         );
     }
     session.metadata = Some(Value::Object(root));
+}
+
+async fn fetch_catalog(
+    client: &Client,
+) -> (Result<Vec<Model>, ApiError>, Result<Vec<Provider>, ApiError>) {
+    let models = with_retry(|| {
+        let client = client.clone();
+        async move { client.models().await }
+    })
+    .await;
+    let providers = with_retry(|| {
+        let client = client.clone();
+        async move { client.providers().await }
+    })
+    .await;
+    (models, providers)
 }
 
 async fn with_retry<T, F, Fut>(mut call: F) -> Result<T, ApiError>
