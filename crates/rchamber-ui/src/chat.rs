@@ -2025,6 +2025,10 @@ fn reasoned_body(ui: &mut Ui, p: &Palette, md: &mut Markdown, id: Id, text: &str
     }
 }
 
+fn collapsible_clip(parent: Rect, start: Pos2, width: f32, height: f32) -> Rect {
+    Rect::from_min_size(start, Vec2::new(width, height.max(0.0))).intersect(parent)
+}
+
 fn collapsible_body(
     ui: &mut Ui,
     id: Id,
@@ -2043,12 +2047,13 @@ fn collapsible_body(
     let start = ui.cursor().min;
     let width = ui.available_width();
     let clip = if stored > 0.0 { stored * t } else { 1.0e5 * t };
+    let clip_rect = collapsible_clip(ui.clip_rect(), start, width, clip);
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_size(start, Vec2::new(width, 1.0e5)))
             .layout(Layout::top_down(Align::Min)),
     );
-    child.set_clip_rect(Rect::from_min_size(start, Vec2::new(width, clip.max(0.0))));
+    child.set_clip_rect(clip_rect);
     child.set_opacity(fade.unwrap_or(t));
     add(&mut child);
     let content = child.min_rect().height().max(0.0);
@@ -4493,6 +4498,52 @@ mod tests {
                 ui.cursor().min.y - before
             );
         });
+    }
+
+    #[test]
+    fn collapsible_body_clips_to_the_scrolled_viewport() {
+        let header = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(800.0, 40.0));
+        let viewport = Rect::from_min_max(Pos2::new(0.0, 40.0), Pos2::new(800.0, 800.0));
+        let clip = collapsible_clip(viewport, Pos2::new(120.0, -160.0), 400.0, 320.0);
+        assert!(
+            clip.top() >= header.bottom(),
+            "clip leaked into header: {clip:?}"
+        );
+        assert_eq!(clip.top(), 40.0);
+        assert_eq!(clip.bottom(), 160.0);
+        assert_eq!(clip.left(), 120.0);
+        assert_eq!(clip.right(), 520.0);
+
+        let mut seen = Rect::NOTHING;
+        let mut opacity = 0.0;
+        egui::__run_test_ui(|ui| {
+            ui.set_clip_rect(viewport);
+            let mut scrolled = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_size(
+                        Pos2::new(0.0, -160.0),
+                        Vec2::new(800.0, 2_000.0),
+                    ))
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            collapsible_body(
+                &mut scrolled,
+                Id::unique("header-bleed"),
+                true,
+                Some(0.5),
+                |ui| {
+                    seen = ui.clip_rect();
+                    opacity = ui.opacity();
+                },
+            );
+        });
+        assert!(
+            seen.top() >= header.bottom(),
+            "clip leaked into header: {seen:?}"
+        );
+        assert_eq!(seen.top(), 40.0);
+        assert_eq!(seen.bottom(), 800.0);
+        assert!((opacity - 0.5).abs() < 0.001, "reveal opacity {opacity}");
     }
 
     #[test]
