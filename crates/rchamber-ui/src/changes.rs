@@ -103,11 +103,12 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     let mut close = false;
     let mut toggle_expanded = false;
     let expanded = app.ui.expanded;
+    let tabs = [surfaces::PanelTab::new("Changes", Icon::Diff).active(true)];
 
     surfaces::panel_header(
         ui,
         &p,
-        &[],
+        &tabs,
         |_| {},
         |ui| {
             if surfaces::close_button(ui, &p).clicked() {
@@ -202,24 +203,29 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         let loading = active.is_some_and(|chat| chat.loading) && files.is_empty();
 
         if shown.is_empty() {
-            if let rchamber_app::Connection::Failed(reason) = &app.model.connection {
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    ui.vertical(|ui| {
-                        ui.set_width((ui.available_width() - 12.0).max(80.0));
-                        if surfaces::error_banner(ui, &p, reason, "Retry")
-                            && let Some(id) = &session_id
-                        {
-                            app.backend.send(rchamber_app::Action::LoadDiff(id.clone()));
-                        }
-                    });
+            ScrollArea::vertical()
+                .id_salt(("changes-empty-scroll", session_id.clone()))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if let rchamber_app::Connection::Failed(reason) = &app.model.connection {
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.vertical(|ui| {
+                                ui.set_width((ui.available_width() - 12.0).max(80.0));
+                                if surfaces::error_banner(ui, &p, reason, "Retry")
+                                    && let Some(id) = &session_id
+                                {
+                                    app.backend.send(rchamber_app::Action::LoadDiff(id.clone()));
+                                }
+                            });
+                        });
+                    } else if loading {
+                        surfaces::loading_state(ui, &p, "Loading changes…");
+                    } else {
+                        empty_state(ui, &p, scope);
+                    }
                 });
-            } else if loading {
-                surfaces::loading_state(ui, &p, "Loading changes…");
-            } else {
-                empty_state(ui, &p, scope);
-            }
         } else {
             let (tree, reload) = diff_tree_mode(ui, &p, &session_id, spinning);
             if reload {
@@ -389,8 +395,6 @@ fn workbench_toolbar(
         TOOLBAR_HEIGHT
     };
     let (band, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    ui.painter()
-        .rect_filled(band, CornerRadius::ZERO, p.bg_soft);
     ui.painter().hline(
         band.x_range(),
         band.bottom() - theme::HAIRLINE * 0.5,
@@ -2161,6 +2165,125 @@ mod tests {
             }
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn empty_changes_keep_the_surface_visible_in_right_and_bottom_zones() {
+        for (width, height) in [(420.0, 760.0), (480.0, 210.0), (480.0, 160.0)] {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let p = Palette::dark();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, height));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::Frame::new().fill(p.bg).show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(width, height));
+                    surfaces::panel_header(
+                        ui,
+                        &p,
+                        &[surfaces::PanelTab::new("Changes", Icon::Diff).active(true)],
+                        |_| {},
+                        |ui| {
+                            let _ = surfaces::close_button(ui, &p);
+                            let _ = surfaces::expand_button(ui, &p, false);
+                        },
+                    );
+                    let _ = workbench_toolbar(
+                        ui,
+                        &p,
+                        Scope::Changed,
+                        0,
+                        0,
+                        0,
+                        0,
+                        DiffMode::Unified,
+                        false,
+                        false,
+                        true,
+                    );
+                    ScrollArea::vertical()
+                        .id_salt("changes-empty-test-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| empty_state(ui, &p, Scope::Changed));
+                });
+            });
+            output.textures_delta.clear();
+
+            let mut shapes = Vec::new();
+            for clipped in &output.shapes {
+                flatten(&clipped.shape, &mut shapes);
+            }
+            let panel = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Rect(rect) if rect.fill == p.bg => Some(rect.rect),
+                    _ => None,
+                })
+                .expect("panel background");
+            assert!(panel.width() >= width - 1.0);
+            assert!(panel.height() >= height - 1.0);
+            assert!(
+                !shapes.iter().any(|shape| matches!(
+                    shape,
+                    egui::Shape::Rect(rect) if rect.fill == p.bg_soft
+                )),
+                "toolbar should not paint a dark band over the panel background"
+            );
+
+            let title = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Text(text) if text.galley.job.text == "No changes yet" => {
+                        Some(text)
+                    }
+                    _ => None,
+                })
+                .expect("empty state title");
+            let title_bottom = title.pos.y + title.galley.size().y;
+            assert!(
+                title.pos.y > panel.top() + TOOLBAR_HEIGHT,
+                "title below toolbar"
+            );
+            assert!(
+                title_bottom <= panel.bottom() + 0.5,
+                "title clipped in {width}x{height}: bottom {title_bottom} > {}",
+                panel.bottom()
+            );
+            if height >= 210.0 {
+                let hint = shapes
+                    .iter()
+                    .find_map(|shape| match shape {
+                        egui::Shape::Text(text)
+                            if text.galley.job.text
+                                == "Edits made by the agent will show up here." =>
+                        {
+                            Some(text)
+                        }
+                        _ => None,
+                    })
+                    .expect("empty state hint");
+                let hint_bottom = hint.pos.y + hint.galley.size().y;
+                assert!(
+                    hint_bottom <= panel.bottom() + 0.5,
+                    "hint clipped in {width}x{height}: bottom {hint_bottom} > {}",
+                    panel.bottom()
+                );
+            }
+        }
+    }
+
+    fn flatten(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(items) => {
+                for item in items {
+                    flatten(item, out);
+                }
+            }
+            other => out.push(other.clone()),
+        }
     }
 
     #[test]

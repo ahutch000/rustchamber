@@ -877,10 +877,47 @@ pub fn status_letter(ui: &Ui, rect: Rect, _p: &Palette, letter: &str, color: Col
 }
 
 pub fn empty_state(ui: &mut Ui, p: &Palette, icon: Icon, title: &str, hint: &str) {
-    let top = (ui.available_height() * 0.3).clamp(24.0, 180.0);
+    let available = ui.available_height();
+    let compact = available < 220.0;
+    let tiny = available < 80.0;
+    let mark_size = if tiny {
+        18.0
+    } else if compact {
+        36.0
+    } else {
+        44.0
+    };
+    let glyph = if tiny {
+        12.0
+    } else if compact {
+        18.0
+    } else {
+        20.0
+    };
+    let mark_gap = if tiny {
+        2.0
+    } else if compact {
+        8.0
+    } else {
+        12.0
+    };
+    let hint_gap = if compact { 2.0 } else { 4.0 };
+    let estimated = mark_size
+        + mark_gap
+        + 18.0
+        + if hint.is_empty() {
+            0.0
+        } else {
+            hint_gap + 16.0
+        };
+    let top = if compact {
+        ((available - estimated) * 0.35).clamp(if tiny { 1.0 } else { 6.0 }, 24.0)
+    } else {
+        (available * 0.3).clamp(24.0, 180.0)
+    };
     ui.add_space(top);
     ui.vertical_centered(|ui| {
-        let (mark, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+        let (mark, _) = ui.allocate_exact_size(Vec2::splat(mark_size), Sense::hover());
         ui.painter().rect_filled(
             mark,
             CornerRadius::same(theme::radius::XL),
@@ -889,17 +926,17 @@ pub fn empty_state(ui: &mut Ui, p: &Palette, icon: Icon, title: &str, hint: &str
         icons::paint(
             ui,
             icon,
-            Rect::from_center_size(mark.center(), Vec2::splat(20.0)),
+            Rect::from_center_size(mark.center(), Vec2::splat(glyph)),
             p.fg_muted,
         );
-        ui.add_space(12.0);
+        ui.add_space(mark_gap);
         ui.label(
             RichText::new(title)
-                .font(theme::font_semibold(13.5))
+                .font(theme::font_semibold(if tiny { 12.5 } else { 13.5 }))
                 .color(p.fg),
         );
         if !hint.is_empty() {
-            ui.add_space(4.0);
+            ui.add_space(hint_gap);
             let width = (ui.available_width() - 48.0).clamp(120.0, 320.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(width, 0.0),
