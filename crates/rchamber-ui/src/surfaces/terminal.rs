@@ -208,6 +208,26 @@ impl TerminalState {
         }
     }
 
+    fn header_tabs(&self) -> Vec<surfaces::PanelTab> {
+        if self.tabs.len() == 1 {
+            let tab = &self.tabs[0];
+            vec![
+                surfaces::PanelTab::new(tab.label(TAB_LABEL_MAX_CHARS), Icon::Terminal)
+                    .active(true),
+            ]
+        } else {
+            self.tabs
+                .iter()
+                .enumerate()
+                .map(|(index, tab)| {
+                    surfaces::PanelTab::new(tab.label(TAB_LABEL_MAX_CHARS), Icon::Terminal)
+                        .active(index == self.active)
+                        .closable(true)
+                })
+                .collect()
+        }
+    }
+
     fn header(&mut self, ui: &mut Ui, p: &Palette, expanded: bool) -> bool {
         let mut new_tab = false;
         let mut restart = false;
@@ -222,16 +242,7 @@ impl TerminalState {
             .and_then(|tab| tab.selection)
             .is_some();
 
-        let tabs: Vec<surfaces::PanelTab> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(index, tab)| {
-                surfaces::PanelTab::new(tab.label(TAB_LABEL_MAX_CHARS), Icon::Terminal)
-                    .active(index == self.active)
-                    .closable(true)
-            })
-            .collect();
+        let tabs = self.header_tabs();
 
         let header = surfaces::panel_header(
             ui,
@@ -1333,6 +1344,25 @@ mod tests {
             ..Modifiers::default()
         };
         assert!(encode_key(Key::A, command, false).is_none());
+    }
+
+    #[test]
+    fn single_terminal_tab_uses_the_standard_panel_header() {
+        let mut state = TerminalState::default();
+        state.ensure_tab();
+        let tabs = state.header_tabs();
+        assert_eq!(tabs.len(), 1);
+        assert!(tabs[0].active);
+        assert!(
+            !tabs[0].closable,
+            "a lone terminal tab must use the panel title header, not the tab strip"
+        );
+
+        state.new_tab();
+        let tabs = state.header_tabs();
+        assert_eq!(tabs.len(), 2);
+        assert!(tabs.iter().all(|tab| tab.closable));
+        assert!(tabs[1].active);
     }
 
     #[test]
