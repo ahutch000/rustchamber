@@ -61,6 +61,10 @@ pub(crate) fn motion_time(ctx: &egui::Context, seconds: f32) -> f32 {
     crate::motion::duration_for(ctx, seconds)
 }
 
+fn resize_duration(dragging: bool, pointer_down: bool, time: f32) -> f32 {
+    if dragging || pointer_down { 0.0 } else { time }
+}
+
 pub(crate) fn hover_amount(ctx: &egui::Context, id: Id, hovered: bool) -> f32 {
     let time = motion_time(ctx, HOVER_MS);
     if time == 0.0 {
@@ -1720,12 +1724,13 @@ impl eframe::App for RustChamber {
         let body_height = (ctx.content_rect().height() - header::HEADER_HEIGHT).max(0.0);
 
         let time = motion_time(&ctx, SHELL_MS);
-        let sidebar_duration = if self.ui.sidebar_dragging { 0.0 } else { time };
+        let pointer_down = ctx.input(|input| input.pointer.primary_down());
+        let sidebar_duration = resize_duration(self.ui.sidebar_dragging, pointer_down, time);
         let sidebar = Motion::new("shell/sidebar-width")
             .with_duration(sidebar_duration)
             .with_easing(Curve::Standard)
             .value(&ctx, target.sidebar);
-        let zone_duration = if self.ui.zone_dragging { 0.0 } else { time };
+        let zone_duration = resize_duration(self.ui.zone_dragging, pointer_down, time);
         let zone = Motion::new("shell/zone-width")
             .with_duration(zone_duration)
             .with_easing(Curve::Standard)
@@ -1739,7 +1744,7 @@ impl eframe::App for RustChamber {
         } else {
             0.0
         };
-        let bottom_duration = if self.ui.bottom_dragging { 0.0 } else { time };
+        let bottom_duration = resize_duration(self.ui.bottom_dragging, pointer_down, time);
         let bottom = Motion::new("shell/bottom-height")
             .with_duration(bottom_duration)
             .with_easing(Curve::Standard)
@@ -2190,6 +2195,13 @@ mod tests {
         assert_eq!(zone_ceiling(500.0), 320.0);
         assert_eq!(bottom_ceiling(900.0), 700.0);
         assert_eq!(bottom_ceiling(300.0), 160.0);
+    }
+
+    #[test]
+    fn resize_motion_is_immediate_while_dragging() {
+        assert_eq!(resize_duration(false, false, 0.18), 0.18);
+        assert_eq!(resize_duration(true, false, 0.18), 0.0);
+        assert_eq!(resize_duration(false, true, 0.18), 0.0);
     }
 
     #[test]
