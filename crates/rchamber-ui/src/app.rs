@@ -1830,11 +1830,7 @@ impl eframe::App for RustChamber {
                 .frame(egui::Frame::new().fill(p.bg))
                 .show(root, |ui| {
                     let card = ui.max_rect();
-                    ui.painter().vline(
-                        card.left() + theme::BORDER,
-                        card.y_range(),
-                        Stroke::new(theme::BORDER, fade(p.border, zone_exposure)),
-                    );
+                    let divider = ui.painter().clone();
                     ui.set_opacity(zone_exposure);
                     if self.ui.zone == PanelZone::Right {
                         surfaces::set_panel_zone(ui.ctx(), PanelZone::Right);
@@ -1851,6 +1847,11 @@ impl eframe::App for RustChamber {
                             Surface::Extension => crate::extension_panel::show(ui, self),
                         }
                     }
+                    divider.vline(
+                        card.left() + theme::BORDER,
+                        card.y_range(),
+                        Stroke::new(theme::BORDER, fade(p.border, zone_exposure)),
+                    );
                 });
         }
 
