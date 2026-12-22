@@ -1360,37 +1360,44 @@ fn user_row(ui: &mut Ui, p: &Palette, md: &mut Markdown, user: &UserMessage) -> 
                     } else {
                         ui.set_max_width(inner_width);
                     }
-                    if user.files.is_empty() {
-                        if !user.text.is_empty() {
-                            user_markdown(
-                                ui,
-                                md,
-                                &linked_text,
-                                Id::unique(("user-text", user.id.as_str())),
-                                p,
-                                long,
-                            );
-                        }
-                    } else {
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                            ui.horizontal_wrapped(|ui| {
+                    // The outer row is right-to-left so the bubble hugs the right edge.
+                    // Multi-line markdown must still stack top-down inside it; otherwise
+                    // paragraphs are laid out side-by-side in shrinking columns.
+                    if user.text.contains('\n') || !user.files.is_empty() {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(inner_width, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                for file in &user.files {
-                                    file_chip(ui, p, file);
+                                if !user.files.is_empty() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                        for file in &user.files {
+                                            file_chip(ui, p, file);
+                                        }
+                                    });
                                 }
-                            });
-                            if !user.text.is_empty() {
-                                user_markdown(
-                                    ui,
-                                    md,
-                                    &linked_text,
-                                    Id::unique(("user-text", user.id.as_str())),
-                                    p,
-                                    long,
-                                );
-                            }
-                        });
+                                if !user.text.is_empty() {
+                                    user_markdown(
+                                        ui,
+                                        md,
+                                        &linked_text,
+                                        Id::unique(("user-text", user.id.as_str())),
+                                        p,
+                                        long,
+                                    );
+                                }
+                            },
+                        );
+                    } else if !user.text.is_empty() {
+                        user_markdown(
+                            ui,
+                            md,
+                            &linked_text,
+                            Id::unique(("user-text", user.id.as_str())),
+                            p,
+                            long,
+                        );
                     }
                 })
                 .response
@@ -4247,6 +4254,33 @@ mod tests {
             assert!(
                 rect.height() < 320.0,
                 "attachments squeezed the text into one character per line: {}",
+                rect.height()
+            );
+        });
+    }
+
+    #[test]
+    fn multi_paragraph_user_bubbles_stack_vertically() {
+        let palette = Palette::light();
+        let mut md = Markdown::default();
+        let text = "You are a subagent spawned by another session. Work in the Rust repo worktree at /private/var/folders/27/17v7tg313ldg51cj07f551w80000gn/T/opencode/rc-header (branch fix/header-bleed-thinking). Do not modify files outside this worktree.\n\nTask: fix a RustChamber UI bug where chat text visibly bleeds into the top app header while the AI is thinking.\n\nRelevant code: crates/rchamber-ui/src/app.rs, header.rs and chat.rs.\n\nAdd a regression test where practical and commit your changes.";
+        egui::__run_test_ui(|ui| {
+            ui.set_width(768.0);
+            ui.set_max_height(1_000_000.0);
+            let rect = user_row(ui, &palette, &mut md, &user(text));
+            assert!(
+                rect.width() <= 768.0 * USER_BUBBLE_MAX + 1.0,
+                "bubble width {}",
+                rect.width()
+            );
+            assert!(
+                rect.width() > 500.0,
+                "bubble collapsed into a narrow column: {}",
+                rect.width()
+            );
+            assert!(
+                rect.height() < 360.0,
+                "paragraphs were squeezed into narrow columns: {}",
                 rect.height()
             );
         });
