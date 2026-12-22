@@ -1259,7 +1259,9 @@ fn place_cell(ui: &mut Ui, cell: &TableCell, rect: Rect, align_right: bool, p: &
         Rect::from_min_size(rect.min, galley.size())
     };
     paint_code_chips(ui, place.min, &galley, &cell.code, p);
-    let response = ui.put(
+    // `place` keeps the parent layout cursor after the already-allocated table,
+    // whereas `put` would move it back up to this cell's bottom edge.
+    let response = ui.place(
         place,
         Label::new(WidgetText::Galley(galley.clone())).selectable(true),
     );
@@ -1564,5 +1566,66 @@ mod render_tests {
         assert_eq!(label, "Install Deploys");
         assert!(url.starts_with("rchamber://extensions/install"));
         assert!(standalone_install_link("[docs](https://example.com)").is_none());
+    }
+
+    #[test]
+    fn narrow_table_rows_do_not_overlap_following_markdown() {
+        let palette = Palette::dark();
+        let long_cell = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda \
+            mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega";
+        let mut doc =
+            String::from("| A | B | C | D | E | F |\n| --- | --- | --- | --- | --- | --- |\n");
+        for _ in 0..6 {
+            doc.push_str("| a | b | c | d | e | f |\n");
+        }
+        doc.push_str(&format!(
+            "| {long_cell} | b | c | d | e | f |\n\n## AFTERHEADING\n\nAFTERMARKER\n"
+        ));
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(800.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut md = Markdown::default();
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_width(760.0);
+            md.show(ui, &doc, &palette);
+        });
+
+        let mut heading_top = None;
+        let mut marker_top = None;
+        let mut max_cell_bottom = 0.0_f32;
+        for clipped in &output.shapes {
+            let egui::epaint::Shape::Text(text_shape) = &clipped.shape else {
+                continue;
+            };
+            let top = text_shape.pos.y;
+            let bottom = top + text_shape.galley.size().y;
+            let text = text_shape.galley.text();
+            if text.contains("AFTERHEADING") {
+                heading_top = Some(top);
+            } else if text.contains("AFTERMARKER") {
+                marker_top = Some(top);
+            } else {
+                max_cell_bottom = max_cell_bottom.max(bottom);
+            }
+        }
+        output.textures_delta.clear();
+
+        let heading_top = heading_top.expect("heading after table");
+        let marker_top = marker_top.expect("paragraph after table");
+        assert!(
+            heading_top >= max_cell_bottom + TABLE_PAD_Y - 0.5,
+            "following heading at y={heading_top} overlaps table cell ending at y={max_cell_bottom}"
+        );
+        assert!(
+            marker_top >= max_cell_bottom + TABLE_PAD_Y - 0.5,
+            "following paragraph at y={marker_top} overlaps table cell ending at y={max_cell_bottom}"
+        );
     }
 }
