@@ -3100,6 +3100,22 @@ fn queued_messages_strip(
     );
 }
 
+fn queue_dragging(ctx: &egui::Context, drag_id: Id, entries: usize, index: usize) -> bool {
+    let Some(from) = ctx.memory(|memory| memory.data.get_temp::<usize>(drag_id)) else {
+        return false;
+    };
+    if entries <= 1 || from >= entries {
+        ctx.memory_mut(|memory| {
+            memory.data.remove_temp::<usize>(drag_id);
+            memory
+                .data
+                .remove_temp::<f32>(Id::unique("queue-drag-start"));
+        });
+        return false;
+    }
+    from == index
+}
+
 fn paint_queue_row(
     ui: &mut Ui,
     app: &mut RustChamber,
@@ -3117,7 +3133,8 @@ fn paint_queue_row(
     let full = ui.max_rect();
     let rect = Rect::from_min_size(full.min, Vec2::new(full.width(), QUEUE_ROW));
     let drag_id = Id::unique(("queue-drag", session_id.unwrap_or("home")));
-    let dragging = ui.memory(|memory| memory.data.get_temp::<usize>(drag_id)) == Some(index);
+    let single = entries.len() == 1;
+    let dragging = queue_dragging(ui.ctx(), drag_id, entries.len(), index);
     let offset = if dragging {
         let start_y = ui
             .memory(|memory| memory.data.get_temp::<f32>(Id::unique("queue-drag-start")))
@@ -3137,7 +3154,6 @@ fn paint_queue_row(
         Pos2::new(row.left() + QUEUE_ROW_INSET_START + 7.0, row.center().y),
         Vec2::splat(14.0),
     );
-    let single = entries.len() == 1;
     if single {
         icons::paint(ui, Icon::Clock, grip, p.fg_muted);
     } else {
@@ -4689,6 +4705,37 @@ mod tests {
             assert!(xs_button_width(ui, "Edit", Some(Icon::Pencil)) >= 50.0);
             assert_eq!(xs_button_width(ui, "", None), 24.0);
         });
+    }
+
+    #[test]
+    fn queue_dragging_clears_stale_state_for_a_single_row() {
+        let ctx = egui::Context::default();
+        let drag_id = Id::unique("queue-drag-test");
+        let start_id = Id::unique("queue-drag-start");
+        ctx.memory_mut(|memory| {
+            memory.data.insert_temp(drag_id, 0usize);
+            memory.data.insert_temp(start_id, 10.0_f32);
+        });
+        assert!(!queue_dragging(&ctx, drag_id, 1, 0));
+        assert_eq!(
+            ctx.memory(|memory| memory.data.get_temp::<usize>(drag_id)),
+            None
+        );
+        assert_eq!(
+            ctx.memory(|memory| memory.data.get_temp::<f32>(start_id)),
+            None
+        );
+
+        ctx.memory_mut(|memory| memory.data.insert_temp(drag_id, 0usize));
+        assert!(queue_dragging(&ctx, drag_id, 2, 0));
+        assert!(!queue_dragging(&ctx, drag_id, 2, 1));
+
+        ctx.memory_mut(|memory| memory.data.insert_temp(drag_id, 3usize));
+        assert!(!queue_dragging(&ctx, drag_id, 2, 0));
+        assert_eq!(
+            ctx.memory(|memory| memory.data.get_temp::<usize>(drag_id)),
+            None
+        );
     }
 
     #[test]

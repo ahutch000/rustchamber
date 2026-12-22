@@ -1795,10 +1795,25 @@ fn changed_file_chips(ui: &mut Ui, p: &Palette, files: &[(String, usize, usize)]
                 .painter()
                 .layout_no_wrap(shorten(name, 32), font, p.fg_muted);
             let counters = additions + deletions;
-            let mut width = 8.0 + 14.0 + 6.0 + galley.size().x + 8.0;
-            if counters > 0 {
-                width += 26.0;
-            }
+            let adds = (counters > 0).then(|| {
+                ui.painter().layout_no_wrap(
+                    format!("+{additions}"),
+                    theme::font(theme::TEXT_MICRO),
+                    p.green,
+                )
+            });
+            let dels = (counters > 0).then(|| {
+                ui.painter().layout_no_wrap(
+                    format!("-{deletions}"),
+                    theme::font(theme::TEXT_MICRO),
+                    p.red,
+                )
+            });
+            let counter_width = match (&adds, &dels) {
+                (Some(adds), Some(dels)) => adds.size().x + dels.size().x + 2.0,
+                _ => 0.0,
+            };
+            let width = changed_file_chip_width(galley.size().x, counter_width);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(theme::radius::TABLE), tile_fill(p));
@@ -1816,17 +1831,7 @@ fn changed_file_chips(ui: &mut Ui, p: &Palette, files: &[(String, usize, usize)]
                 galley,
                 p.fg_muted,
             );
-            if counters > 0 {
-                let adds = ui.painter().layout_no_wrap(
-                    format!("+{additions}"),
-                    theme::font(theme::TEXT_MICRO),
-                    p.green,
-                );
-                let dels = ui.painter().layout_no_wrap(
-                    format!("-{deletions}"),
-                    theme::font(theme::TEXT_MICRO),
-                    p.red,
-                );
+            if let (Some(adds), Some(dels)) = (adds, dels) {
                 let right = rect.right() - 8.0;
                 let dels_width = dels.size().x;
                 ui.painter().galley(
@@ -1845,6 +1850,15 @@ fn changed_file_chips(ui: &mut Ui, p: &Palette, files: &[(String, usize, usize)]
             }
         }
     });
+}
+
+fn changed_file_chip_width(name_width: f32, counter_width: f32) -> f32 {
+    let base = 8.0 + 14.0 + 6.0 + name_width + 8.0;
+    if counter_width > 0.0 {
+        base + 6.0 + counter_width
+    } else {
+        base
+    }
 }
 
 fn turn_duration(ms: f64) -> String {
@@ -4284,6 +4298,72 @@ mod tests {
                 rect.height()
             );
         });
+    }
+
+    #[test]
+    fn changed_file_chip_reserves_room_for_wide_counters() {
+        let name_width = 80.0;
+        let counter_width = 64.0;
+        let width = changed_file_chip_width(name_width, counter_width);
+        let counters_left = width - 8.0 - counter_width;
+        assert!(
+            counters_left >= 28.0 + name_width + 6.0,
+            "counters overlap the filename: left={counters_left}"
+        );
+        assert_eq!(changed_file_chip_width(name_width, 0.0), 36.0 + name_width);
+    }
+
+    #[test]
+    fn code_block_user_bubbles_clip_long_lines() {
+        fn collect_text(shape: &egui::Shape, clip: Rect, out: &mut Vec<(Pos2, Vec2, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push((text.pos, text.galley.size(), clip));
+                }
+                egui::Shape::Vec(items) => {
+                    for item in items {
+                        collect_text(item, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let palette = Palette::light();
+        let mut md = Markdown::default();
+        let text = "Run this command:\n\n```bash\ncd /private/var/folders/27/17v7tg313ldg51cj07f551w80000gn/T/opencode/rc-table && cat >> crates/rchamber-ui/src/markdown.rs <<'EOF'\nlet table = \"| A | B | C | D | E | F |\\n| --- | --- | --- | --- | --- | --- |\\n| a | b | c | d | e | f |\";\nEOF\n```\n\nThis text must stay below the code block.";
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut bubble = Rect::NOTHING;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 900.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_width(768.0);
+            ui.set_max_height(1_000_000.0);
+            bubble = user_row(ui, &palette, &mut md, &user(text));
+        });
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, clipped.clip_rect, &mut texts);
+        }
+        assert!(!texts.is_empty());
+        for (pos, size, clip) in texts {
+            let visible_right = (pos.x + size.x).min(clip.right());
+            let visible_bottom = (pos.y + size.y).min(clip.bottom());
+            assert!(
+                visible_right <= bubble.right() + 1.0,
+                "text escapes the bubble on the right: {visible_right} > {}",
+                bubble.right()
+            );
+            assert!(
+                visible_bottom <= bubble.bottom() + 1.0,
+                "text escapes the bubble below: {visible_bottom} > {}",
+                bubble.bottom()
+            );
+        }
     }
 
     #[test]
