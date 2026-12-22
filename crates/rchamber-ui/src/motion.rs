@@ -267,10 +267,20 @@ impl Motion {
     }
 
     pub fn value_at(&self, ctx: &Context, target: f32, duration: f32, easing: Easing) -> f32 {
+        let now = ctx.input(|input| input.time);
         if reduced_motion(ctx) || duration <= f32::EPSILON {
+            ctx.data_mut(|data| {
+                data.insert_temp(
+                    self.id,
+                    State {
+                        from: target,
+                        target,
+                        start: now - duration as f64,
+                    },
+                )
+            });
             return target;
         }
-        let now = ctx.input(|input| input.time);
         let mut state = match ctx.data(|data| data.get_temp::<State>(self.id)) {
             Some(state) => state,
             None => {
@@ -717,6 +727,33 @@ mod tests {
         let (v5, d5) = run(1.35, 200.0);
         assert_eq!(v5, 200.0);
         assert_eq!(d5, Duration::MAX);
+    }
+
+    #[test]
+    fn zero_duration_snap_does_not_animate_back_on_release() {
+        let ctx = warmup_ctx();
+        let run = |time: f64, duration: f32, target: f32| {
+            let mut value = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    value = Motion::new("drag-snap-test")
+                        .with_duration(duration)
+                        .with_easing(Easing::Linear)
+                        .value(ui.ctx(), target);
+                },
+            );
+            output.textures_delta.clear();
+            value
+        };
+
+        assert_eq!(run(1.0, 0.2, 100.0), 100.0);
+        assert_eq!(run(1.1, 0.2, 180.0), 100.0);
+        assert_eq!(run(1.2, 0.0, 180.0), 180.0);
+        assert_eq!(run(1.3, 0.2, 180.0), 180.0);
     }
 
     #[test]
