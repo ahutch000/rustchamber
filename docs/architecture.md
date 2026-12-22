@@ -211,7 +211,9 @@ compiled into the binary.
   child process and round-trips calls, host calls, storage and logs over its pipe.
 - `cargo clippy --workspace --all-targets -- -D warnings` is clean.
 - CI checks formatting, lints, and tests, then builds the workspace on Linux, macOS, and
-  Windows. `scripts/package-linux.sh` produces the Linux release tarball used by the release
+  Windows. `scripts/package-linux.sh` produces the Linux release packages,
+  `scripts/package-macos.sh` the macOS app bundle and disk image, and
+  `scripts/package-windows.ps1` the Windows installer and portable zip used by the release
   workflow.
 
 `RCHAMBER_SCREENSHOT=/path/out.png` runs the app off-screen, captures one frame after the

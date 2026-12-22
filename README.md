@@ -92,6 +92,23 @@ The tarball includes the desktop entry, hicolor icons, AppStream metadata, and
 an X11, Wayland, OpenGL, or fontconfig library is missing. Opening files and links needs
 `xdg-open` from `xdg-utils`; the native packages install it automatically.
 
+### Windows
+
+Windows x64 builds are published on the same [Releases](https://github.com/rustchamber/rustchamber/releases)
+page.
+
+1. Download `RustChamber-<version>-windows-x64.exe` and run the installer. It installs per
+   user to `%LOCALAPPDATA%\Programs\RustChamber`, adds Start Menu shortcuts and needs no
+   administrator rights.
+2. Or download `RustChamber-<version>-windows-x86_64.zip` and run `rchamber.exe` from the
+   extracted folder without installing.
+3. Install the [OpenCode CLI](https://opencode.ai/docs) and make sure `opencode` is on your
+   `PATH`. RustChamber also looks for `opencode.cmd`/`.bat` shims and npm, Scoop, and
+   OpenChamber installs under `%USERPROFILE%` and `%APPDATA%`.
+
+Windows builds are not code-signed, so SmartScreen may warn on first launch; choose
+**More info → Run anyway**.
+
 ### Flatpak (Flathub)
 
 The Flatpak manifest lives in `packaging/flatpak/` and is prepared for Flathub. Once the
@@ -123,8 +140,7 @@ runs from a mounted disk image, an AppImage, a system package install (`/usr/bin
 folder it cannot write to, the dialog links to the release instead; package installs are
 updated by the distribution package manager.
 
-Windows packages are not published yet. Windows builds from source; they check for updates
-but open the release page instead of installing.
+Windows builds check for updates and open the release page instead of installing.
 
 ## Build from source
 
@@ -188,6 +204,16 @@ bash scripts/package-linux.sh
 ```
 
 The output is `dist/RustChamber-<version>-linux-<arch>.tar.gz`.
+
+To build the Windows installer and portable zip locally:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
+```
+
+This needs NSIS (`makensis` on `PATH`, or `MAKENSIS=/path/to/makensis`). The output lands in
+`dist/` as `RustChamber-<version>-windows-x64.exe` and
+`RustChamber-<version>-windows-x86_64.zip`.
 
 ## What it does
 
@@ -353,8 +379,8 @@ through the native widget renderer, not an embedded browser.
 
 ## Status
 
-macOS and Linux are the tested targets. Windows compiles in CI and is expected to work,
-but it has not received the same hands-on testing.
+macOS and Linux are the tested targets. Windows x64 builds are published and checked in CI,
+but have not received the same hands-on testing.
 
 Known limits:
 

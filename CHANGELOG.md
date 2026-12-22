@@ -2,6 +2,8 @@
 
 ## 0.3.0 - 2026-12-21
 
+- Windows x64 builds are published as an installer and a portable zip alongside the macOS
+  and Linux packages.
 - Saved server connections: Settings → General lists the managed local server, saved HTTP
   endpoints, and SSH hosts on one page. SSH runs `opencode serve` on the remote host and
   tunnels it through one loopback connection, with the password passed over stdin,

@@ -43,12 +43,17 @@ git tag -a v0.1.0-beta -m "RustChamber 0.1.0-beta"
 git push origin v0.1.0-beta
 ```
 
-GitHub Actions builds a universal macOS binary (arm64 + x86_64) and a Linux x86_64
-tarball, then publishes:
+GitHub Actions builds a universal macOS binary (arm64 + x86_64), a Linux x86_64
+tarball and packages, and a Windows x64 installer and portable zip, then publishes:
 
-- `RustChamber-0.1.0-beta-macos-universal.dmg`
-- `RustChamber-0.1.0-beta-macos-universal.zip`
-- `RustChamber-0.1.0-beta-linux-x86_64.tar.gz`
+- `RustChamber-<version>-macos-universal.dmg`
+- `RustChamber-<version>-macos-universal.zip`
+- `RustChamber-<version>-linux-x86_64.tar.gz`
+- `RustChamber-<version>-linux-x86_64.deb`
+- `RustChamber-<version>-linux-x86_64.rpm`
+- `RustChamber-<version>-linux-x86_64.pkg.tar.zst`
+- `RustChamber-<version>-windows-x64.exe`
+- `RustChamber-<version>-windows-x86_64.zip`
 
 The DMG contains the app and an Applications shortcut. The ZIP is there for users who
 prefer it. The Linux tarball contains the `rchamber` binary, a desktop entry, hicolor
@@ -118,6 +123,17 @@ This needs podman or docker, downloads `ubuntu:20.04` and nfpm, and refuses to f
 the resulting binary needs a glibc newer than 2.31. Override the image with
 `LINUX_BUILD_IMAGE` when testing a different floor.
 
+To build the Windows installer and portable zip locally:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
+```
+
+It needs NSIS (`makensis` on `PATH`, or `MAKENSIS=/path/to/makensis`). The script writes
+`dist/RustChamber-<version>-windows-x64.exe`, `dist/RustChamber-<version>-windows-x86_64.zip`,
+and a `.sha256` file next to them. Set `TARGET` to build another Windows target, and pass
+`-SkipBuild` to reuse an existing release binary.
+
 ## Signing and notarization
 
 An ad-hoc signature is enough to run locally, but macOS still warns on download. For a
@@ -155,9 +171,9 @@ base64 -i DeveloperID.p12 | pbcopy
 
 Paste the result into the `APPLE_CERTIFICATE` secret.
 
-## Linux packages
+## Release jobs
 
-The release workflow has three jobs:
+The release workflow has four jobs:
 
 1. `macos` builds the universal app, signs and notarizes it when the Apple secrets exist,
    and uploads the DMG and ZIP as workflow artifacts.
@@ -168,9 +184,12 @@ The release workflow has three jobs:
    script fails if the binary references a newer `GLIBC_*` symbol. Building on the runner
    directly would inherit glibc 2.39 and break Ubuntu 22.04, Debian 12, RHEL 9, and other
    supported systems.
-3. `publish` runs after both succeed, creates the GitHub release as a draft, uploads every
-   artifact, and publishes it. Keeping the release creation in one job avoids two builds
-   racing to create the same tag.
+3. `windows` installs NSIS and runs `scripts/package-windows.ps1` on `windows-2025` to
+   build `rchamber.exe`, the per-user `.exe` installer, the portable `.zip`, and a
+   `.sha256` file.
+4. `publish` runs after all builds succeed, creates the GitHub release as a draft, uploads
+   every artifact, and publishes it. Keeping the release creation in one job avoids
+   multiple builds racing to create the same tag.
 
 The published Linux assets are:
 
@@ -244,8 +263,23 @@ The app ID is `dev.rustchamber.RustChamber` and the project owns `rustchamber.de
 needed for the host OpenCode, git, shell, and file opener. See [`flatpak.md`](flatpak.md)
 for the full local build and submission instructions.
 
-Windows is still unsupported. Adding it means a `windows-2025` job that packages
-`rchamber.exe` with the icon and a ZIP, plus a `windows_zip` arm in the updater.
+## Windows packages
+
+`scripts/package-windows.ps1` builds the release binary with
+`RCHAMBER_VERSION=<version>` and produces two assets:
+
+```
+RustChamber-<version>-windows-x64.exe
+RustChamber-<version>-windows-x86_64.zip
+```
+
+The `.exe` is an NSIS installer defined in `packaging/windows/rchamber.nsi`. It installs per
+user to `%LOCALAPPDATA%\Programs\RustChamber`, needs no administrator rights, adds Start
+Menu shortcuts and an optional desktop shortcut, and registers an uninstaller. The `.zip`
+is the portable build with the binary, README, LICENSE, and NOTICE. Windows builds are not
+code-signed, so SmartScreen warns on first download. The in-app updater treats Windows as
+external and opens the release page instead of replacing the executable. The portable zip
+keeps the `windows_zip` asset lookup in the updater working.
 
 ## Checklist
 
@@ -262,6 +296,8 @@ Windows is still unsupported. Adding it means a `windows-2025` job that packages
       and `./install.sh` adds a desktop entry
 - [ ] The Linux binary reports `GLIBC_2.31` or older as its highest `GLIBC_*` symbol
 - [ ] `.deb`, `.rpm`, and `.pkg.tar.zst` install `/usr/bin/rchamber` and the desktop entry
+- [ ] `RustChamber-<version>-windows-x64.exe` installs, launches the app, and uninstalls
+- [ ] `RustChamber-<version>-windows-x86_64.zip` extracts and `rchamber.exe --version` matches
 - [ ] `check-deps.sh` names the right install command on Debian, Fedora, Arch, and openSUSE
 - [ ] `packaging/flatpak/cargo-sources.json` regenerated from `Cargo.lock`
 - [ ] `flatpak-builder` builds `dev.rustchamber.RustChamber.local.yml`

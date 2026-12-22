@@ -193,7 +193,7 @@ Rules:
 - Platform code lives behind `#[cfg(target_os = ...)]` in a small module or block.
 - macOS: full-size content view, app icon, DMG/ditto paths, quarantine handling.
 - Linux: XDG portal for system theme, host shell fallback, distribution packaging.
-- Windows: compiles and checks; updates open the release page.
+- Windows: published installer and portable zip; updates open the release page.
 - Flatpak: host tools (`opencode`, `git`, shell, `xdg-open`) go through `flatpak-spawn`;
   the in-app updater is disabled; host `HOME` and snippet paths are resolved explicitly.
 - Missing external tools produce a clear message with the expected name, path, or install
