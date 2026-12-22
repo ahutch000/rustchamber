@@ -243,10 +243,6 @@ impl TerminalState {
             .is_some();
 
         let tabs = self.header_tabs();
-        let header_row = Rect::from_min_size(
-            ui.cursor().min,
-            Vec2::new(ui.available_width(), surfaces::PANEL_HEADER_HEIGHT),
-        );
 
         let header = surfaces::panel_header(
             ui,
@@ -288,28 +284,6 @@ impl TerminalState {
                 }
             },
         );
-
-        if self.tabs.len() == 1 {
-            let galley = ui.painter().layout_no_wrap(
-                tabs[0].label.clone(),
-                theme::font(theme::TEXT_UI_LABEL),
-                p.fg,
-            );
-            let width = 12.0 + 14.0 + 6.0 + galley.size().x;
-            ui.painter().rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(header_row.left() + 12.0, header_row.bottom() - 2.0),
-                    Vec2::new(width, 2.0),
-                ),
-                CornerRadius {
-                    nw: 2,
-                    ne: 2,
-                    sw: 0,
-                    se: 0,
-                },
-                p.primary,
-            );
-        }
 
         if let Some(index) = header.select
             && index < self.tabs.len()
