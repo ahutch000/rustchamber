@@ -47,6 +47,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     let p = app.palette.clone();
     let leading = chrome::header_leading(ui, app.ui.sidebar_exposure);
     let row = ui.max_rect();
+    ui.painter().rect_filled(row, CornerRadius::ZERO, p.bg);
     ui.painter().hline(
         row.x_range(),
         row.bottom() - theme::BORDER * 0.5,
@@ -808,6 +809,13 @@ mod tests {
         assert!(!select_surface(&mut ui, Surface::Session));
         assert!(ui.context_open);
         assert_eq!(ui.surface, Surface::Session);
+    }
+
+    #[test]
+    fn header_background_stays_opaque() {
+        for palette in [Palette::dark(), Palette::light()] {
+            assert_eq!(palette.bg.a(), 255);
+        }
     }
 
     #[test]
