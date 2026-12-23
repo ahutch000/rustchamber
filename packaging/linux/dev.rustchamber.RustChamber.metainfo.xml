@@ -59,6 +59,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.1" date="2026-12-22">
+      <description>
+        <p>Chat, changes, terminal and panel polish, with immediate panel resizing and Windows x64 packages built from the release workflow.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-21">
       <description>
         <p>Saved server connections with HTTP endpoints and SSH hosts, project server badges, Windows OpenCode shim discovery, catalog settle polling, and idle repaint and modal stability fixes.</p>

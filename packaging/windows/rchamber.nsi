@@ -1,10 +1,10 @@
 Unicode true
 
 !ifndef VERSION
-  !define VERSION "0.3.0"
-!endif
+  !define VERSION "0.3.1"
+#endif
 !ifndef VERSION_NUMERIC
-  !define VERSION_NUMERIC "0.3.0.0"
+  !define VERSION_NUMERIC "0.3.1.0"
 !endif
 !ifndef SOURCE_DIR
   !define SOURCE_DIR "..\..\target\release"

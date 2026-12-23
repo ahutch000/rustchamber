@@ -3951,7 +3951,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3966,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-api"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3985,7 +3985,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4007,7 +4007,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-ext"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "directories",
  "mlua",
@@ -4025,7 +4025,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-git"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -4033,7 +4033,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-term"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "egui",
  "portable-pty",
@@ -4043,7 +4043,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-ui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arboard",
  "ashpd",
@@ -4078,7 +4078,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-update"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "directories",

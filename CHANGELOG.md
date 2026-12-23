@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1 - 2026-12-22
+
+- Chat keeps multi-line user bubbles stacked, clips content below the app header, and
+  no longer rewinds the layout cursor when placing table cells.
+- The changes panel restores its empty-state surface and compact layout, and diff counters
+  reserve their space while stale queue drags clear.
+- A single terminal tab uses the standard panel header, and the terminal header accent
+  divider is back.
+- The right panel divider paints above surface content.
+- Panel resizing is immediate without motion lag, and motion state snaps while resizing to
+  prevent release flicker.
+- The release workflow builds and publishes the Windows x64 installer and portable zip
+  alongside the macOS and Linux packages.
+
 ## 0.3.0 - 2026-12-21
 
 - Windows x64 builds are published as an installer and a portable zip alongside the macOS
