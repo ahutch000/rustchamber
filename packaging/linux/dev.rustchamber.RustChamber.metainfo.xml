@@ -59,6 +59,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.2" date="2026-12-23">
+      <description>
+        <p>Windows release builds no longer open a console window when launched from the installer or a shortcut, while the command-line flags still print to the parent console.</p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-12-22">
       <description>
         <p>Chat, changes, terminal and panel polish, with immediate panel resizing and Windows x64 packages built from the release workflow.</p>

@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use rchamber_ui::RustChamber;
 use tracing_subscriber::EnvFilter;
 
@@ -7,6 +9,13 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|arg| arg == rchamber_ext::WORKER_FLAG) {
         std::process::exit(rchamber_ext::serve_stdio());
+    }
+    let cli = args
+        .get(1)
+        .is_some_and(|arg| arg == "--version" || arg == "-V" || arg == "ext");
+    if cli {
+        #[cfg(windows)]
+        attach_parent_console();
     }
     if args
         .get(1)
@@ -101,4 +110,16 @@ fn app_version() -> &'static str {
     option_env!("RCHAMBER_VERSION")
         .filter(|value| !value.trim().is_empty())
         .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
 }

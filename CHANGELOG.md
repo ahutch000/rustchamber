@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2 - 2026-12-23
+
+- Windows release builds use the GUI subsystem, so launching RustChamber from the installer
+  or a shortcut no longer opens a console window. `--version` and `rchamber ext check`
+  still attach to the parent console and print their output.
+
 ## 0.3.1 - 2026-12-22
 
 - Chat keeps multi-line user bubbles stacked, clips content below the app header, and
