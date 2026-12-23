@@ -22,6 +22,9 @@ use crate::workspace::paths_match;
 use rchamber_ext::{HostCall, HostContext, SessionContext, WorkerEvent, WorkerRequest};
 use serde_json::json;
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 const MCP_SETTLE_ATTEMPTS: u32 = 8;
@@ -2346,6 +2349,8 @@ impl HostEnv {
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
                     .kill_on_drop(true);
+                #[cfg(windows)]
+                process.creation_flags(CREATE_NO_WINDOW);
                 let mut child = process.spawn().map_err(|error| error.to_string())?;
                 let stdout = child.stdout.take();
                 let stderr = child.stderr.take();

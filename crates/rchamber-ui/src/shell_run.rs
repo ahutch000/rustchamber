@@ -9,6 +9,9 @@ use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 use crate::widgets;
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[derive(Clone, Debug, Default)]
 pub struct RunState {
     pub running: bool,
@@ -52,6 +55,11 @@ pub fn run(ctx: &egui::Context, id: egui::Id, code: &str) {
         };
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
         }
         let output = command.stdin(Stdio::null()).output();
         let mut state = state.lock().unwrap();

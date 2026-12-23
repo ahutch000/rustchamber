@@ -59,6 +59,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.3" date="2026-12-23">
+      <description>
+        <p>Windows child processes start without a console window, so the managed OpenCode server, git and background commands no longer open or flash terminal windows.</p>
+      </description>
+    </release>
     <release version="0.3.2" date="2026-12-23">
       <description>
         <p>Windows release builds no longer open a console window when launched from the installer or a shortcut, while the command-line flags still print to the parent console.</p>

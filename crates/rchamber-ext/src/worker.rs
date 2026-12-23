@@ -243,12 +243,18 @@ pub fn spawn_process(spawn: ProcessSpawn) -> std::io::Result<WorkerHandle> {
         cancel,
     } = spawn;
     let id = manifest.id.clone();
-    let mut child = Command::new(&command)
+    let mut child_command = Command::new(&command);
+    child_command
         .arg(WORKER_FLAG)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        child_command.creation_flags(0x0800_0000);
+    }
+    let mut child = child_command.spawn()?;
     let mut stdin = child.stdin.take().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the worker has no stdin")
     })?;

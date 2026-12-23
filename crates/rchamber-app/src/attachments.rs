@@ -7,6 +7,8 @@ use base64::Engine;
 use rchamber_api::PromptFile;
 
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const MAX_INLINE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_OFFICE_TEXT_CHARS: usize = 500_000;
 const MAX_OFFICE_IMAGES: usize = 50;
@@ -167,12 +169,20 @@ fn convert_heic(path: &Path) -> Result<Vec<u8>, String> {
             }
             command.arg(path).arg(&output);
         }
-        let ok = command
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
+        let ok = {
+            command
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            command
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        };
         if ok && let Ok(bytes) = std::fs::read(&output) {
             let _ = std::fs::remove_file(&output);
             return Ok(bytes);

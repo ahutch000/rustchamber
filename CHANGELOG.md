@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.3 - 2026-12-23
+
+- On Windows, child processes such as the managed OpenCode server, git, SSH, extension
+  commands, and shell snippets now start with `CREATE_NO_WINDOW`, so they no longer open
+  or flash console windows while the app uses the GUI subsystem.
+
 ## 0.3.2 - 2026-12-23
 
 - Windows release builds use the GUI subsystem, so launching RustChamber from the installer

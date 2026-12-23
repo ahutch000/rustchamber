@@ -354,6 +354,8 @@ pub async fn launch(options: SshLaunchOptions) -> Result<ServerHandle, ApiError>
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(crate::process::CREATE_NO_WINDOW);
         tracing::debug!(
             destination = %target.destination,
             remote_port,

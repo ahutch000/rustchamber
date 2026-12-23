@@ -9,6 +9,9 @@ use tokio::process::{Child, Command};
 use crate::client::{ApiError, Client, ClientConfig};
 use crate::models::ServerInfo;
 
+#[cfg(windows)]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[derive(Clone, Debug, Default)]
 pub struct LaunchOptions {
     pub directory: Option<PathBuf>,
@@ -132,6 +135,8 @@ pub async fn launch(options: LaunchOptions) -> Result<ServerHandle, ApiError> {
     {
         command.current_dir(dir);
     }
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
 
     let mut child = command
         .spawn()
@@ -477,12 +482,17 @@ fn select_candidate(
 }
 
 fn opencode_major(binary: &Path) -> Option<u64> {
-    let output = std::process::Command::new(binary)
+    let mut command = std::process::Command::new(binary);
+    command
         .arg("--version")
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }
