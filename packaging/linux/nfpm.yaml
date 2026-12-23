@@ -11,7 +11,7 @@ platform: linux
 version: ${VERSION}
 section: devel
 priority: optional
-maintainer: Felipe Silva Machado <silvalipe765@gmail.com>
+maintainer: lipecode <silvalipe765@gmail.com>
 description: |
   Native desktop workspace for OpenCode, written in Rust with egui.
 

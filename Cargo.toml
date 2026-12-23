@@ -16,7 +16,7 @@ version = "0.3.3"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
-authors = ["Felipe Silva Machado"]
+authors = ["lipecode"]
 repository = "https://github.com/rustchamber/rustchamber"
 homepage = "https://github.com/rustchamber/rustchamber"
 

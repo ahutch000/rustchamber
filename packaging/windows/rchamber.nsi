@@ -25,7 +25,7 @@ VIAddVersionKey "ProductName" "RustChamber"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "RustChamber installer"
-VIAddVersionKey "CompanyName" "Felipe Silva Machado"
+VIAddVersionKey "CompanyName" "RustChamber"
 VIAddVersionKey "LegalCopyright" "MIT License"
 
 !include "MUI2.nsh"
@@ -66,7 +66,7 @@ Section "RustChamber" SecMain
 
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustChamber" "DisplayName" "RustChamber"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustChamber" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustChamber" "Publisher" "Felipe Silva Machado"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustChamber" "Publisher" "lipecode"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustChamber" "DisplayIcon" "$INSTDIR\RustChamber.ico"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustChamber" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustChamber" "UninstallString" '"$INSTDIR\uninstall.exe"'
