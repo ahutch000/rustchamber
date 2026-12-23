@@ -2,7 +2,7 @@ Unicode true
 
 !ifndef VERSION
   !define VERSION "0.3.1"
-#endif
+!endif
 !ifndef VERSION_NUMERIC
   !define VERSION_NUMERIC "0.3.1.0"
 !endif

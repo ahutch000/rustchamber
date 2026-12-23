@@ -32,6 +32,7 @@ lipo -create \
   "$STAGE/rchamber-$ARM_TARGET" \
   "$STAGE/rchamber-$INTEL_TARGET" \
   -output "$APP/Contents/MacOS/rchamber"
+rm -rf "$STAGE"
 
 cp packaging/macos/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 sed -e "s/__VERSION__/$VERSION/g" -e "s/__BUILD__/$BUILD/g" \
@@ -60,6 +61,7 @@ ditto -c -k --keepParent "$APP" "$ZIP"
 
 STAGING="$(mktemp -d)"
 cp -R "$APP" "$STAGING/"
+rm -rf "$APP"
 ln -s /Applications "$STAGING/Applications"
 hdiutil create -volname "RustChamber" -srcfolder "$STAGING" -ov -format UDZO "$DMG"
 rm -rf "$STAGING"
