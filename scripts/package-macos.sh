@@ -63,8 +63,20 @@ STAGING="$(mktemp -d)"
 cp -R "$APP" "$STAGING/"
 rm -rf "$APP"
 ln -s /Applications "$STAGING/Applications"
-hdiutil create -volname "RustChamber" -srcfolder "$STAGING" -ov -format UDZO "$DMG"
-rm -rf "$STAGING"
+RW_DIR="$(mktemp -d)"
+RW_IMAGE="$RW_DIR/RustChamber-rw.dmg"
+MOUNT_POINT="$RW_DIR/mnt"
+mkdir -p "$MOUNT_POINT"
+SIZE_MB=$(( $(du -sm "$STAGING" | cut -f1) + 128 ))
+if (( SIZE_MB < 512 )); then
+  SIZE_MB=512
+fi
+hdiutil create -size "${SIZE_MB}m" -fs HFS+ -volname "RustChamber" -ov "$RW_IMAGE" >/dev/null
+hdiutil attach "$RW_IMAGE" -nobrowse -readwrite -mountpoint "$MOUNT_POINT" >/dev/null
+cp -R "$STAGING/." "$MOUNT_POINT/"
+hdiutil detach "$MOUNT_POINT" >/dev/null
+hdiutil convert "$RW_IMAGE" -format UDZO -o "$DMG" >/dev/null
+rm -rf "$STAGING" "$RW_DIR"
 
 if [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
   xcrun notarytool submit "$DMG" \
