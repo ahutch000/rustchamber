@@ -54,5 +54,5 @@ modules:
       - type: git
         url: https://github.com/rustchamber/rustchamber.git
         tag: v0.3.4
-        commit: b1e6c680f756a589545828da5689093d26ef784e
+        commit: ba671176f32f12edda35371e383ea3c647f1dd4b
       - cargo-sources.json
