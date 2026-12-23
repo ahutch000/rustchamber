@@ -59,6 +59,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.4" date="2026-12-23">
+      <description>
+        <p>Publisher metadata updated to lipecode, with RustChamber as the Windows installer company name.</p>
+      </description>
+    </release>
     <release version="0.3.3" date="2026-12-23">
       <description>
         <p>Windows child processes start without a console window, so the managed OpenCode server, git and background commands no longer open or flash terminal windows.</p>

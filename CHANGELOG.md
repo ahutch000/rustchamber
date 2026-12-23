@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4 - 2026-12-23
+
+- Publisher metadata now uses `lipecode` as author, maintainer, copyright holder and
+  Windows publisher, while the Windows installer keeps `RustChamber` as its company name.
+
 ## 0.3.3 - 2026-12-23
 
 - On Windows, child processes such as the managed OpenCode server, git, SSH, extension
