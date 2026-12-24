@@ -45,13 +45,13 @@ const FOOTER_HEIGHT: f32 = SEND_HEIGHT + FOOTER_PAD_Y * 2.0;
 const FOOTER_CHIP: f32 = 22.0;
 const SHIELD_RESERVE: f32 = 142.0;
 const SEND_RESERVE: f32 = 96.0;
-const LABEL_MAX_WIDTH: f32 = 220.0;
+const LABEL_MAX_WIDTH: f32 = 900.0;
 const FLIP_LABEL_CAP: f32 = 96.0;
 const THINK_LABEL_CAP: f32 = 96.0;
 const AGENT_CHROME: f32 = 24.0;
 const MODEL_CHROME: f32 = 36.0;
 const EFFORT_CHROME: f32 = 24.0;
-const MODEL_LABEL_MIN: f32 = 48.0;
+const MODEL_LABEL_MIN: f32 = 420.0;
 
 const MODEL_ROW: f32 = 31.0;
 const MODEL_ROW_PAD: f32 = 6.0;
@@ -1722,7 +1722,7 @@ fn composer_footer(
             );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(FOOTER_GAP, 0.0);
-                let compact = ui.available_width() < 560.0;
+                let compact = ui.available_width() < 820.0;
                 composer_attachment_controls(ui, app, p, key);
                 if !compact {
                     if footer_chip(ui, p, "@ Files", None).clicked() {
@@ -1758,7 +1758,7 @@ fn composer_footer(
                     FooterCaps {
                         agent: 0.0,
                         effort: 0.0,
-                        model: 0.0,
+                        model: right_space,
                     }
                 } else {
                     footer_caps(

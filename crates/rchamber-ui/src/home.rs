@@ -78,48 +78,7 @@ struct BuiltinStarter {
     prompt: &'static str,
 }
 
-const BUILTIN_STARTERS: [BuiltinStarter; 8] = [
-    BuiltinStarter {
-        label: "Explore the codebase",
-        icon: Icon::Folder,
-        prompt: "/explore",
-    },
-    BuiltinStarter {
-        label: "Catch me up",
-        icon: Icon::Refresh,
-        prompt: "/catch-up",
-    },
-    BuiltinStarter {
-        label: "Weigh my options",
-        icon: Icon::Diff,
-        prompt: "/weigh",
-    },
-    BuiltinStarter {
-        label: "Start feature planning",
-        icon: Icon::Check,
-        prompt: "/plan-feature",
-    },
-    BuiltinStarter {
-        label: "Craft a Goal",
-        icon: Icon::Spark,
-        prompt: "/craft-goal",
-    },
-    BuiltinStarter {
-        label: "Schedule a Task",
-        icon: Icon::Clock,
-        prompt: "/schedule-task",
-    },
-    BuiltinStarter {
-        label: "Debug an issue",
-        icon: Icon::Warning,
-        prompt: "/debug",
-    },
-    BuiltinStarter {
-        label: "Review my changes",
-        icon: Icon::Search,
-        prompt: "/workspace-review",
-    },
-];
+const BUILTIN_STARTERS: [BuiltinStarter; 0] = [];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StarterSection {
