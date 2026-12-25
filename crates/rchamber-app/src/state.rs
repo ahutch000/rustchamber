@@ -926,6 +926,15 @@ impl AppModel {
                     if assistant.time.completed.is_none() {
                         assistant.time.completed = Some(now_ms());
                     }
+                    let live_cost: f64 = chat
+                        .messages
+                        .iter()
+                        .map(|message| match message {
+                            Message::Assistant(assistant) => assistant.cost,
+                            _ => 0.0,
+                        })
+                        .sum();
+                    chat.session.cost = chat.session.cost.max(live_cost);
                     chat.scroll_to_bottom = true;
                 }
             }

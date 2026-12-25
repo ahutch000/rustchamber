@@ -1764,8 +1764,9 @@ fn composer_footer(
                     footer_caps(
                         right_space,
                         text_width(ui, &agent_label(app), theme::font_mono(11.5)),
-                        effort_label(app)
-                            .map(|label| text_width(ui, &label, theme::font_mono(11.5))),
+                        // Effort now rides in the model label ("model/effort");
+                        // reserve only the icon chrome for the picker button.
+                        effort_label(app).map(|_| 0.0),
                     )
                 };
                 model_control(ui, app, p, home, actions, caps.model, text_id);
@@ -2110,8 +2111,12 @@ fn model_control(
     let provider_id = model
         .as_ref()
         .map(|reference| reference.provider_id.as_str());
-    let name_response =
-        model_button(ui, &name_label, provider_id, p, max_width).on_hover_text(name_label.clone());
+    let display_label = match effort_label(app) {
+        Some(effort) => format!("{name_label}/{effort}"),
+        None => name_label.clone(),
+    };
+    let name_response = model_button(ui, &display_label, provider_id, p, max_width)
+        .on_hover_text(display_label.clone());
     let id = Id::unique("model-picker");
     let mut open = app.ui.model_menu;
     menu_popup(
@@ -2517,7 +2522,8 @@ fn thinking_control(
         tint,
         p,
         max_width,
-    );
+    )
+    .on_hover_text(format!("Effort: {}", display_effort(current.as_deref())));
     thinking_menu(
         ui,
         app,

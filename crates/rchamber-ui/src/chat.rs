@@ -137,13 +137,14 @@ fn assistant_text(assistant: &AssistantMessage) -> String {
         let Part::Text(part) = part else {
             continue;
         };
-        if part.text.trim().is_empty() {
+        let cleaned = strip_system_markers(&part.text);
+        if cleaned.trim().is_empty() {
             continue;
         }
         if !text.is_empty() {
             text.push_str("\n\n");
         }
-        text.push_str(&part.text);
+        text.push_str(&cleaned);
     }
     text
 }
@@ -888,14 +889,15 @@ fn turn_view(
         let start = ui.cursor().min;
         for part in &assistant.content {
             if let Part::Text(text) = part {
-                if text.text.trim().is_empty() {
+                let cleaned = strip_system_markers(&text.text);
+                if cleaned.trim().is_empty() {
                     continue;
                 }
                 ui.add_space(4.0);
                 md.show_at(
                     ui,
-                    Id::unique(("answer", assistant.id.as_str(), text.text.len())),
-                    &text.text,
+                    Id::unique(("answer", assistant.id.as_str(), cleaned.len())),
+                    &cleaned,
                     p,
                 );
                 ui.add_space(4.0);
@@ -1127,14 +1129,17 @@ fn activity_fold(
             }
             match row {
                 Activity::Text(text) => {
-                    ui.add_space(4.0);
-                    md.show_at(
-                        ui,
-                        Id::unique(("activity-text", turn.key, text.len())),
-                        text,
-                        p,
-                    );
-                    ui.add_space(4.0);
+                    let cleaned = strip_system_markers(text);
+                    if !cleaned.trim().is_empty() {
+                        ui.add_space(4.0);
+                        md.show_at(
+                            ui,
+                            Id::unique(("activity-text", turn.key, cleaned.len())),
+                            &cleaned,
+                            p,
+                        );
+                        ui.add_space(4.0);
+                    }
                 }
                 Activity::Reasoning {
                     text,
@@ -1315,6 +1320,156 @@ fn user_markdown(ui: &mut Ui, md: &mut Markdown, text: &str, id: Id, p: &Palette
     }
 }
 
+/// Tags the server/harness injects into message text for the model; they are
+/// not part of the conversation a reader should see.
+const SYSTEM_MARKER_TAGS: &[&str] = &["system-update", "system-reminder", "dcp-system-reminder"];
+
+/// A `<background-result>` block injected when a background shell/subagent finishes.
+#[derive(Debug, Clone, PartialEq)]
+struct BackgroundResult {
+    kind: String,
+    state: String,
+    command: Option<String>,
+    description: Option<String>,
+    output: String,
+    start: usize,
+    end: usize,
+}
+
+fn parse_background_result(text: &str) -> Option<BackgroundResult> {
+    let start = text.find("<background-result")?;
+    let tag = &text[start..];
+    // Scan to the real tag end, skipping `>` inside quoted attribute values
+    // (shell commands commonly contain `2>&1`).
+    let mut quote: Option<char> = None;
+    let mut tag_end = None;
+    for (index, ch) in tag
+        .char_indices()
+        .skip("<background-result".len())
+    {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '>' => {
+                tag_end = Some(index);
+                break;
+            }
+            None => {}
+        }
+    }
+    let gt = tag_end?;
+    let attrs_src = tag["<background-result".len()..gt].trim();
+    let mut attrs: HashMap<&str, String> = HashMap::new();
+    let mut rest = attrs_src;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let Some(eq) = rest.find('=') else { break };
+        let key = rest[..eq].trim();
+        let after = rest[eq + 1..].trim_start();
+        if let Some(stripped) = after.strip_prefix('"') {
+            match stripped.find('"') {
+                Some(end) => {
+                    attrs.insert(key, stripped[..end].to_string());
+                    rest = &stripped[end + 1..];
+                }
+                None => break,
+            }
+        } else if let Some(stripped) = after.strip_prefix('\'') {
+            match stripped.find('\'') {
+                Some(end) => {
+                    attrs.insert(key, stripped[..end].to_string());
+                    rest = &stripped[end + 1..];
+                }
+                None => break,
+            }
+        } else {
+            let end = after
+                .find(|ch: char| ch.is_whitespace())
+                .unwrap_or(after.len());
+            attrs.insert(key, after[..end].to_string());
+            rest = &after[end..];
+        }
+    }
+    let close = "</background-result>";
+    let body_start = start + gt + 1;
+    let (body_end, end) = match text[body_start..].find(close) {
+        Some(idx) => (body_start + idx, body_start + idx + close.len()),
+        None => (text.len(), text.len()),
+    };
+    let output = text[body_start..body_end]
+        .trim_start_matches(['\r', '\n'])
+        .trim_end()
+        .to_string();
+    Some(BackgroundResult {
+        kind: attrs.get("kind").cloned().unwrap_or_default(),
+        state: attrs.get("state").cloned().unwrap_or_default(),
+        command: attrs.get("command").cloned(),
+        description: attrs.get("description").cloned(),
+        output,
+        start,
+        end,
+    })
+}
+
+fn strip_system_markers(text: &str) -> String {
+    if !SYSTEM_MARKER_TAGS
+        .iter()
+        .any(|tag| text.contains(tag))
+    {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        let after = &rest[start + 1..];
+        let (closing, name_src) = match after.strip_prefix('/') {
+            Some(inner) => (true, inner),
+            None => (false, after),
+        };
+        let name_end = name_src
+            .find(|ch: char| ch == '>' || ch == '/' || ch.is_whitespace())
+            .unwrap_or(name_src.len());
+        let name = &name_src[..name_end];
+        if !SYSTEM_MARKER_TAGS.contains(&name) {
+            out.push('<');
+            rest = &rest[start + 1..];
+            continue;
+        }
+        out.push_str(&rest[..start]);
+        let body = &rest[start..];
+        if closing {
+            match body.find('>') {
+                Some(end) => rest = &body[end + 1..],
+                None => break,
+            }
+        } else {
+            let close_pat = format!("</{name}>");
+            match body.find(&close_pat) {
+                Some(end) => rest = &body[end + close_pat.len()..],
+                None => match body.find('>') {
+                    Some(end) => rest = &body[end + 1..],
+                    None => break,
+                },
+            }
+        }
+        if let Some(stripped) = rest.strip_prefix("\r\n") {
+            rest = stripped;
+        } else if let Some(stripped) = rest.strip_prefix('\n') {
+            rest = stripped;
+        }
+    }
+    out.push_str(rest);
+    while out.contains("\n\n\n") {
+        let shrunk = out.replace("\n\n\n", "\n\n");
+        out = shrunk;
+    }
+    out
+}
+
 fn linkify_session_ids(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -1341,8 +1496,22 @@ fn linkify_session_ids(text: &str) -> String {
 
 fn user_row(ui: &mut Ui, p: &Palette, md: &mut Markdown, user: &UserMessage) -> Rect {
     ui.add_space(16.0);
-    let linked_text = linkify_session_ids(&user.text);
-    let long = user.text.chars().count() > 4_000 || user.text.lines().count() > 40;
+    let display_text = if let Some(bg) = parse_background_result(&user.text) {
+        let outside = format!(
+            "{}{}",
+            &user.text[..bg.start],
+            &user.text[bg.end..]
+        );
+        let cleaned = strip_system_markers(&outside);
+        if cleaned.trim().is_empty() {
+            return background_result_row(ui, p, user, &bg);
+        }
+        cleaned
+    } else {
+        strip_system_markers(&user.text)
+    };
+    let linked_text = linkify_session_ids(&display_text);
+    let long = display_text.chars().count() > 4_000 || display_text.lines().count() > 40;
     let max = (ui.available_width() * USER_BUBBLE_MAX).max(120.0);
     let inner_width = (max - 2.0 * USER_PAD_X - 2.0).max(40.0);
     let frame = egui::Frame::new()
@@ -1368,7 +1537,7 @@ fn user_row(ui: &mut Ui, p: &Palette, md: &mut Markdown, user: &UserMessage) -> 
                     // The outer row is right-to-left so the bubble hugs the right edge.
                     // Multi-line markdown must still stack top-down inside it; otherwise
                     // paragraphs are laid out side-by-side in shrinking columns.
-                    if user.text.contains('\n') || !user.files.is_empty() {
+                    if display_text.contains('\n') || !user.files.is_empty() {
                         ui.allocate_ui_with_layout(
                             Vec2::new(inner_width, 0.0),
                             Layout::top_down(Align::Min),
@@ -1382,7 +1551,7 @@ fn user_row(ui: &mut Ui, p: &Palette, md: &mut Markdown, user: &UserMessage) -> 
                                         }
                                     });
                                 }
-                                if !user.text.is_empty() {
+                                if !display_text.is_empty() {
                                     user_markdown(
                                         ui,
                                         md,
@@ -1394,7 +1563,7 @@ fn user_row(ui: &mut Ui, p: &Palette, md: &mut Markdown, user: &UserMessage) -> 
                                 }
                             },
                         );
-                    } else if !user.text.is_empty() {
+                    } else if !display_text.is_empty() {
                         user_markdown(
                             ui,
                             md,
@@ -1469,6 +1638,151 @@ fn user_row(ui: &mut Ui, p: &Palette, md: &mut Markdown, user: &UserMessage) -> 
     }
 
     bubble.rect
+}
+
+fn background_result_row(
+    ui: &mut Ui,
+    p: &Palette,
+    user: &UserMessage,
+    bg: &BackgroundResult,
+) -> Rect {
+    let is_shell = bg.kind != "subagent";
+    let title = if is_shell {
+        "Background command"
+    } else {
+        "Background task"
+    };
+    let state = if bg.state.is_empty() {
+        "completed"
+    } else {
+        bg.state.as_str()
+    };
+    let failed = matches!(state, "failed" | "error" | "cancelled" | "canceled");
+    let stroke_color = if failed { p.error_border } else { p.border };
+    let frame = egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(theme::BORDER, stroke_color))
+        .corner_radius(CornerRadius::same(theme::radius::XL))
+        .inner_margin(Margin {
+            left: 12,
+            right: 12,
+            top: 10,
+            bottom: 10,
+        });
+    let card = frame
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            ui.horizontal(|ui| {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                icons::paint(
+                    ui,
+                    if is_shell { Icon::Terminal } else { Icon::Bot },
+                    icon_rect,
+                    if failed { p.error_text } else { p.tool_icon },
+                );
+                ui.label(
+                    RichText::new(title)
+                        .font(theme::font_semibold(theme::TEXT_UI_LABEL))
+                        .color(p.fg),
+                );
+                let pill_color = if failed {
+                    p.error_text
+                } else if state == "completed" {
+                    p.green
+                } else {
+                    p.primary_text
+                };
+                let galley = ui.painter().layout_no_wrap(
+                    state.to_string(),
+                    theme::font_mono(10.5),
+                    pill_color,
+                );
+                let pill = Rect::from_min_size(
+                    ui.cursor().min,
+                    Vec2::new(galley.size().x + 12.0, 18.0),
+                );
+                ui.allocate_exact_size(pill.size(), Sense::hover());
+                ui.painter().rect_filled(
+                    pill,
+                    CornerRadius::same(theme::radius::SM),
+                    pill_color.gamma_multiply(0.15),
+                );
+                ui.painter().galley(
+                    Pos2::new(
+                        pill.left() + 6.0,
+                        pill.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    pill_color,
+                );
+                if let Some(exit) = user
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("exit"))
+                    .and_then(|v| v.as_i64())
+                {
+                    ui.label(
+                        RichText::new(format!("exit {exit}"))
+                            .font(theme::font_mono(10.5))
+                            .color(p.fg_muted),
+                    );
+                }
+                if user
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("truncated"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    ui.label(
+                        RichText::new("output truncated")
+                            .font(theme::font_mono(10.5))
+                            .color(p.fg_muted),
+                    );
+                }
+            });
+            let detail = bg
+                .command
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| bg.description.as_deref().filter(|s| !s.trim().is_empty()));
+            if let Some(detail) = detail {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(detail)
+                            .font(theme::font_mono(theme::TEXT_CODE))
+                            .color(p.tool_description),
+                    )
+                    .selectable(true)
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            }
+            if !bg.output.trim().is_empty() {
+                ScrollArea::vertical()
+                    .id_salt(("bg-output", user.id.as_str()))
+                    .max_height(300.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&bg.output)
+                                    .font(theme::font_mono(theme::TEXT_CODE))
+                                    .color(p.fg_muted)
+                                    .line_height(Some(theme::LINE_CODE)),
+                            )
+                            .selectable(true)
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    });
+            }
+        })
+        .response
+        .rect;
+    ui.allocate_exact_size(Vec2::new(ui.available_width(), ACTIONS_ROW), Sense::hover());
+    card
 }
 
 fn file_chip(ui: &mut Ui, p: &Palette, file: &Attachment) {
@@ -2283,7 +2597,8 @@ fn notice_row(ui: &mut Ui, p: &Palette, md: &mut Markdown, message: &Message) {
                     ))
                     .layout(Layout::top_down(Align::Min)),
             );
-            md.show_at(&mut body, ui_id.with("md"), text, p);
+            let cleaned = strip_system_markers(text);
+            md.show_at(&mut body, ui_id.with("md"), &cleaned, p);
             ui.add_space(8.0);
         });
     }
@@ -2546,6 +2861,22 @@ fn notice_content(p: &Palette, message: &Message) -> Notice {
             accent: None,
         },
     }
+}
+
+fn tool_is_background(tool: &ToolPart) -> bool {
+    if tool.name != "shell" && tool.name != "bash" {
+        return false;
+    }
+    let input = match &tool.state {
+        ToolState::Running(state) => Some(&state.input),
+        ToolState::Completed(state) => Some(&state.input),
+        ToolState::Error(state) => Some(&state.input),
+        ToolState::Streaming(_) | ToolState::Unknown => None,
+    };
+    input
+        .and_then(|v| v.get("background"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 fn tool_visible(tool: &ToolPart) -> bool {
@@ -2848,6 +3179,27 @@ fn tool_row(
         title_color,
     );
     x += title_galley.size().x;
+
+    if tool_is_background(tool) {
+        let badge_galley = ui
+            .painter()
+            .layout_no_wrap("background".to_string(), theme::font_mono(10.5), p.primary_text);
+        let pill = Rect::from_min_size(
+            Pos2::new(x + 7.0, center - 9.0),
+            Vec2::new(badge_galley.size().x + 12.0, 18.0),
+        );
+        ui.painter().rect_filled(
+            pill,
+            CornerRadius::same(theme::radius::SM),
+            p.hover,
+        );
+        ui.painter().galley(
+            Pos2::new(pill.left() + 6.0, pill.center().y - badge_galley.size().y * 0.5),
+            badge_galley,
+            p.primary_text,
+        );
+        x = pill.right();
+    }
 
     let description = tool_description(tool, error, renderer.as_ref());
     let (additions, deletions) = tool_patch_total(tool);
@@ -4596,6 +4948,44 @@ fn fade_mesh(rect: Rect, from: Color32, to: Color32) -> Option<Mesh> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_system_markers() {
+        assert_eq!(
+            strip_system_markers(
+                "hello\n<system-update>\nignore me\n</system-update>\nworld"
+            ),
+            "hello\nworld"
+        );
+        assert_eq!(strip_system_markers("plain <b>text</b>"), "plain <b>text</b>");
+        assert_eq!(
+            strip_system_markers("<dcp-system-reminder>only</dcp-system-reminder>"),
+            ""
+        );
+        // background-result is kept for rendering as a card, not stripped.
+        let bg_text = "<background-result kind=\"shell\" id=\"sh_1\" state=\"completed\" command=\"just test 2>&1 | tail -40\">\nhello\n</background-result>";
+        assert_eq!(strip_system_markers(bg_text), bg_text);
+    }
+
+    #[test]
+    fn parses_background_result() {
+        let text = "pre<background-result kind=\"shell\" id=\"sh_1\" state=\"completed\" command=\"just test 2>&1 | tail -40\">\nhello world\n</background-result>post";
+        let bg = parse_background_result(text).expect("background result");
+        assert_eq!(bg.kind, "shell");
+        assert_eq!(bg.state, "completed");
+        assert_eq!(bg.command.as_deref(), Some("just test 2>&1 | tail -40"));
+        assert_eq!(bg.output, "hello world");
+        assert_eq!(&text[..bg.start], "pre");
+        assert_eq!(&text[bg.end..], "post");
+        let sub = parse_background_result(
+            "<background-result kind=\"subagent\" sessionID=\"ses_x\" state=\"completed\" description=\"did things\">done</background-result>",
+        )
+        .expect("subagent result");
+        assert_eq!(sub.kind, "subagent");
+        assert_eq!(sub.description.as_deref(), Some("did things"));
+        assert_eq!(sub.output, "done");
+        assert!(parse_background_result("nothing here").is_none());
+    }
 
     fn user(text: &str) -> UserMessage {
         UserMessage {

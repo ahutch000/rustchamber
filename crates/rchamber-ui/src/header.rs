@@ -458,11 +458,19 @@ fn reading(app: &RustChamber) -> Option<Reading> {
         .unwrap_or(200_000) as f64;
     let used = tokens.context_used();
     let fraction = (used / limit.max(1.0)) as f32;
+    let live_cost: f64 = chat
+        .messages
+        .iter()
+        .map(|message| match message {
+            Message::Assistant(assistant) => assistant.cost,
+            _ => 0.0,
+        })
+        .sum();
     Some(Reading {
         fraction: Some(fraction),
         used,
         limit,
-        cost: chat.session.cost,
+        cost: chat.session.cost.max(live_cost),
     })
 }
 
@@ -491,13 +499,22 @@ fn tone(p: &Palette, percent: Option<f32>) -> Color32 {
     }
 }
 
+fn cost_label(reading: &Reading) -> String {
+    money(reading.cost)
+}
+
 fn usage_width(ui: &Ui, p: &Palette, reading: &Reading) -> f32 {
     let galley = ui.painter().layout_no_wrap(
         percent_label(reading),
         theme::font_medium(theme::TEXT_META),
         p.fg_muted,
     );
-    4.0 + RING + 6.0 + galley.size().x + 4.0
+    let cost = ui.painter().layout_no_wrap(
+        cost_label(reading),
+        theme::font_mono(theme::TEXT_META),
+        p.fg_muted,
+    );
+    4.0 + RING + 6.0 + galley.size().x + 8.0 + cost.size().x + 4.0
 }
 
 fn select_surface(ui: &mut crate::app::UiState, surface: Surface) -> bool {
@@ -559,12 +576,24 @@ fn usage(ui: &mut Ui, app: &mut RustChamber, p: &Palette, rect: Rect, reading: &
         theme::font_medium(theme::TEXT_META),
         color,
     );
+    let percent_x = rect.left() + 4.0 + RING + 6.0;
+    let percent_width = galley.size().x;
+    ui.painter().galley(
+        Pos2::new(percent_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    let cost_galley = ui.painter().layout_no_wrap(
+        cost_label(reading),
+        theme::font_mono(theme::TEXT_META),
+        color,
+    );
     ui.painter().galley(
         Pos2::new(
-            rect.left() + 4.0 + RING + 6.0,
-            rect.center().y - galley.size().y * 0.5,
+            percent_x + percent_width + 8.0,
+            rect.center().y - cost_galley.size().y * 0.5,
         ),
-        galley,
+        cost_galley,
         color,
     );
     let mut tip = String::new();

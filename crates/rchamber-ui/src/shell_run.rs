@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use eframe::egui::{self, CornerRadius, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{
+    self, CornerRadius, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+};
 use rchamber_app::format::duration;
 
 use crate::icons::{self, Icon};
@@ -35,6 +37,7 @@ pub fn run(ctx: &egui::Context, id: egui::Id, code: &str) {
         let mut store: Store = data.get_temp(store_id()).unwrap_or_default();
         store.insert(id, state.clone());
         data.insert_temp(store_id(), store);
+        data.remove_temp::<bool>(id.with("expanded"));
     });
     let cwd = ctx
         .data(|data| data.get_temp::<String>(egui::Id::unique("shell-cwd")))
@@ -99,6 +102,16 @@ pub fn show(ui: &mut Ui, id: egui::Id, p: &Palette) {
         return;
     };
     let state = state.lock().unwrap().clone();
+    let running = state.running;
+    let failed = !running && matches!(state.status, Some(code) if code != 0);
+    // Like OpenCode's shell rows: open while running and on failure, folded
+    // into a single summary line once a run succeeds. Manual toggles stick
+    // until the command is run again.
+    let toggle_id = id.with("expanded");
+    let default_open = running || failed;
+    let mut open = ui
+        .memory(|memory| memory.data.get_temp::<bool>(toggle_id))
+        .unwrap_or(default_open);
     ui.add_space(6.0);
     egui::Frame::new()
         .fill(p.code_bg)
@@ -112,9 +125,21 @@ pub fn show(ui: &mut Ui, id: egui::Id, p: &Palette) {
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            let full_width = ui.available_width();
+            let row = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-                let (label, ink, icon) = if state.running {
+                let (chevron, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                icons::paint(
+                    ui,
+                    if open {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    chevron,
+                    p.fg_muted,
+                );
+                let (label, ink, icon) = if running {
                     ("Running", p.primary_text, Some(Icon::Clock))
                 } else {
                     match state.status {
@@ -129,7 +154,7 @@ pub fn show(ui: &mut Ui, id: egui::Id, p: &Palette) {
                 }
                 ui.add_space(2.0);
                 ui.label(RichText::new(label).font(theme::font_mono(11.5)).color(ink));
-                if !state.running {
+                if !running {
                     match state.status {
                         Some(code) if code != 0 => {
                             ui.label(
@@ -141,7 +166,7 @@ pub fn show(ui: &mut Ui, id: egui::Id, p: &Palette) {
                         _ => {}
                     }
                 }
-                if !state.running && state.elapsed_ms > 0.0 {
+                if !running && state.elapsed_ms > 0.0 {
                     ui.label(
                         RichText::new(duration(state.elapsed_ms))
                             .font(theme::font_mono(11.5))
@@ -149,7 +174,19 @@ pub fn show(ui: &mut Ui, id: egui::Id, p: &Palette) {
                     );
                 }
             });
-            if !state.output.trim().is_empty() {
+            let header = Rect::from_min_size(
+                row.response.rect.min,
+                Vec2::new(full_width.max(row.response.rect.width()), row.response.rect.height()),
+            );
+            let hit = ui.interact(header, id.with("toggle"), Sense::click());
+            if hit.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if hit.clicked() {
+                open = !open;
+                ui.memory_mut(|memory| memory.data.insert_temp(toggle_id, open));
+            }
+            if open && !state.output.trim().is_empty() {
                 ui.add_space(6.0);
                 ScrollArea::vertical()
                     .id_salt(id.with("output"))
