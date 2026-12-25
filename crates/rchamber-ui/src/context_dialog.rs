@@ -24,7 +24,6 @@ const SECTION_GAP: f32 = 14.0;
 const TOP_PAD: f32 = 12.0;
 const SIDE_PAD: f32 = 12.0;
 const BOTTOM_PAD: f32 = 14.0;
-const CONTEXT_CARD: f32 = 74.0;
 const STAT_CARD: f32 = 56.0;
 const TOKENS_CARD: f32 = 108.0;
 const BAR_HEIGHT: f32 = 6.0;
@@ -44,7 +43,6 @@ const RAW_OPEN_ID: &str = "context-raw-open";
 struct Reading {
     used: Option<f64>,
     limit: f64,
-    fraction: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -204,16 +202,18 @@ fn content(ui: &mut Ui, p: &Palette, view: &View) {
                 ui.add_space(SIDE_PAD);
                 ui.vertical(|ui| {
                     ui.set_width((ui.available_width() - SIDE_PAD).max(120.0));
-                    summary(ui, p, view);
-                    ui.add_space(SECTION_GAP);
+                    meta_line(ui, p, view);
+                    ui.add_space(8.0);
                     usage_section(ui, p, view);
+                    ui.add_space(SECTION_GAP);
+                    summary(ui, p, view);
                     ui.add_space(BOTTOM_PAD);
                 });
             });
         });
 }
 
-fn summary(ui: &mut Ui, p: &Palette, view: &View) {
+fn meta_line(ui: &mut Ui, p: &Palette, view: &View) {
     ui.add(
         egui::Label::new(
             RichText::new(&view.meta)
@@ -222,9 +222,9 @@ fn summary(ui: &mut Ui, p: &Palette, view: &View) {
         )
         .truncate(),
     );
-    ui.add_space(8.0);
-    context_card(ui, p, &view.reading);
-    ui.add_space(CARD_GAP);
+}
+
+fn summary(ui: &mut Ui, p: &Palette, view: &View) {
     stat_grid(ui, p, view);
     ui.add_space(CARD_GAP);
     tokens_card(ui, p, view);
@@ -259,9 +259,6 @@ fn assemble(chat: &Chat, meta: String, mut reading: Reading) -> View {
         if usage.measured > 0.0 {
             reading.used = Some(usage.measured);
         }
-        reading.fraction = reading
-            .used
-            .map(|used| (used / reading.limit.max(1.0)) as f32);
     }
     let split = context_split(&chat.messages, reading.used.unwrap_or(0.0));
     let users = chat
@@ -348,13 +345,18 @@ fn parse_usage(value: &Value) -> Option<Usage> {
     })
 }
 
+fn boxed_card(ui: &mut Ui, p: &Palette, add_contents: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(p.card)
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
 fn usage_section(ui: &mut Ui, p: &Palette, view: &View) {
-    ui.label(
-        RichText::new("Usage")
-            .font(theme::font_micro())
-            .color(p.fg_muted),
-    );
-    ui.add_space(6.0);
     if let Some(usage) = &view.usage {
         let used = if usage.measured > 0.0 {
             usage.measured
@@ -366,60 +368,83 @@ fn usage_section(ui: &mut Ui, p: &Palette, view: &View) {
         } else {
             view.reading.limit
         };
-        share_bar(ui, p, used, limit, usage.trigger);
-        if let Some(cache) = &usage.cache {
-            ui.add_space(6.0);
-            let total = cache.input + cache.read + cache.write;
-            let hit = if total > 0.0 {
-                cache.read / total * 100.0
-            } else {
-                0.0
-            };
-            let mut line = format!(
-                "Cost {} · Cache hit {:.1}% · {} read",
-                money(view.cost),
-                hit,
-                grouped(cache.read)
-            );
-            if let Some(misses) = cache.misses {
-                line.push_str(&format!(" · {} misses", grouped(misses)));
-            }
+        boxed_card(ui, p, |ui| {
             ui.label(
-                RichText::new(line)
-                    .font(theme::font(11.0))
+                RichText::new("Usage")
+                    .font(theme::font_micro())
                     .color(p.fg_muted),
             );
-        }
+            ui.add_space(6.0);
+            share_bar(ui, p, used, limit, usage.trigger);
+            if let Some(cache) = &usage.cache {
+                ui.add_space(6.0);
+                let total = cache.input + cache.read + cache.write;
+                let hit = if total > 0.0 {
+                    cache.read / total * 100.0
+                } else {
+                    0.0
+                };
+                let mut line = format!(
+                    "Cost {} · Cache hit {:.1}% · {} read",
+                    money(view.cost),
+                    hit,
+                    grouped(cache.read)
+                );
+                if let Some(misses) = cache.misses {
+                    line.push_str(&format!(" · {} misses", grouped(misses)));
+                }
+                ui.label(
+                    RichText::new(line)
+                        .font(theme::font(11.0))
+                        .color(p.fg_muted),
+                );
+            }
+        });
         if !usage.buckets.is_empty() {
             ui.add_space(CARD_GAP);
-            bucket_map(ui, p, &usage.buckets);
+            boxed_card(ui, p, |ui| {
+                bucket_map(ui, p, &usage.buckets);
+            });
             ui.add_space(CARD_GAP);
-            usage_ledger(ui, p, &usage.buckets);
+            boxed_card(ui, p, |ui| {
+                usage_ledger(ui, p, &usage.buckets);
+            });
         }
     } else {
-        share_bar(
-            ui,
-            p,
-            view.reading.used.unwrap_or(0.0),
-            view.reading.limit,
-            None,
-        );
-        ui.add_space(6.0);
-        if view.usage_loading {
+        boxed_card(ui, p, |ui| {
             ui.label(
-                RichText::new("Reading active context…")
-                    .font(theme::font(11.5))
+                RichText::new("Usage")
+                    .font(theme::font_micro())
                     .color(p.fg_muted),
             );
-        } else if view.messages == 0 {
-            ui.label(
-                RichText::new("No context yet. Send a message to see what fills the window.")
-                    .font(theme::font(11.5))
-                    .color(p.fg_muted),
+            ui.add_space(6.0);
+            share_bar(
+                ui,
+                p,
+                view.reading.used.unwrap_or(0.0),
+                view.reading.limit,
+                None,
             );
-        }
+            if view.usage_loading {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Reading active context…")
+                        .font(theme::font(11.5))
+                        .color(p.fg_muted),
+                );
+            } else if view.messages == 0 {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("No context yet. Send a message to see what fills the window.")
+                        .font(theme::font(11.5))
+                        .color(p.fg_muted),
+                );
+            }
+        });
         ui.add_space(CARD_GAP);
-        local_ledger(ui, p, view);
+        boxed_card(ui, p, |ui| {
+            local_ledger(ui, p, view);
+        });
     }
 }
 
@@ -868,12 +893,7 @@ fn reading(app: &RustChamber, chat: &Chat) -> Reading {
         .current_model()
         .and_then(|model| model.context_limit())
         .unwrap_or(200_000) as f64;
-    let fraction = used.map(|value| (value / limit.max(1.0)) as f32);
-    Reading {
-        used,
-        limit,
-        fraction,
-    }
+    Reading { used, limit }
 }
 
 fn latest_tokens(chat: &Chat) -> Option<&TokenUsage> {
@@ -926,66 +946,6 @@ fn session_created(chat: &Chat) -> Option<String> {
         .single()
         .filter(|_| stamp > 0.0)
         .map(|datetime| datetime.format("%b %-d, %Y, %-I:%M").to_string())
-}
-
-fn context_card(ui: &mut Ui, p: &Palette, reading: &Reading) {
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), CONTEXT_CARD),
-        Sense::hover(),
-    );
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(CARD_RADIUS), p.card);
-    let inner = Rect::from_min_max(
-        Pos2::new(rect.left() + 12.0, rect.top() + 11.0),
-        Pos2::new(rect.right() - 12.0, rect.bottom() - 10.0),
-    );
-    ui.painter().text(
-        inner.left_top(),
-        Align2::LEFT_TOP,
-        "Context",
-        theme::font_micro(),
-        p.fg_muted,
-    );
-    let readout = match reading.used {
-        Some(used) => format!("{} / {}", grouped(used), grouped(reading.limit)),
-        None => "—".into(),
-    };
-    ui.painter().text(
-        Pos2::new(inner.right(), inner.top()),
-        Align2::RIGHT_TOP,
-        readout,
-        theme::font_mono(11.5),
-        p.fg_muted,
-    );
-
-    let bar = Rect::from_min_size(
-        Pos2::new(inner.left(), inner.top() + 28.0),
-        Vec2::new(inner.width(), BAR_HEIGHT),
-    );
-    ui.painter()
-        .rect_filled(bar, CornerRadius::same(2), p.over(p.card, p.hover));
-    if let Some(fraction) = reading.fraction {
-        let fraction = fraction.clamp(0.0, 1.0);
-        if fraction > 0.0 {
-            let filled = Rect::from_min_size(
-                bar.min,
-                Vec2::new((bar.width() * fraction).max(3.0), bar.height()),
-            );
-            ui.painter()
-                .rect_filled(filled, CornerRadius::same(2), tone(p, fraction * 100.0));
-        }
-    }
-    let percent = match reading.fraction {
-        Some(fraction) => format!("{:.1}% used", fraction * 100.0),
-        None => "—".into(),
-    };
-    ui.painter().text(
-        Pos2::new(inner.left(), inner.top() + 42.0),
-        Align2::LEFT_TOP,
-        percent,
-        theme::font_micro_medium(),
-        p.fg,
-    );
 }
 
 fn tone(p: &Palette, percent: f32) -> Color32 {
@@ -1693,7 +1653,6 @@ mod tests {
         let reading = Reading {
             used: None,
             limit: 200_000.0,
-            fraction: None,
         };
         let view = assemble(&chat, "—".into(), reading);
         assert_eq!(view.messages, 0);
@@ -1733,7 +1692,6 @@ mod tests {
         let reading = Reading {
             used: Some(54_321.0),
             limit: 200_000.0,
-            fraction: Some(0.2716),
         };
         let view = assemble(
             &chat,
