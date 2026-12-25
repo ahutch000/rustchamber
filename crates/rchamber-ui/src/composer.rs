@@ -656,12 +656,33 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
     let mut send = false;
     let mut send_now = false;
     let text_id = Id::unique(("composer-text", &session_id));
+    let shell_id = Id::unique(("composer-shell-mode", &key));
+    let mut shell_mode = ui.memory(|memory| {
+        memory
+            .data
+            .get_temp::<bool>(shell_id)
+            .unwrap_or(false)
+    });
+    if !shell_mode && draft == "!" {
+        draft.clear();
+        shell_mode = true;
+        set_cursor_to_end(ui.ctx(), text_id, &draft);
+    }
     let attachments = app.model.attachment_items_for(&key).to_vec();
     let has_attachments = !attachments.is_empty();
     let mut remove_attachment: Option<usize> = None;
 
     let focused = ui.memory(|memory| memory.has_focus(text_id));
     let composing = is_composing(ui);
+    if shell_mode && focused && !composing {
+        let exit = ui.input_mut(|input| {
+            input.consume_key(Modifiers::NONE, Key::Escape)
+                || (draft.is_empty() && input.consume_key(Modifiers::NONE, Key::Backspace))
+        });
+        if exit {
+            shell_mode = false;
+        }
+    }
 
     let box_rect_id = Id::unique(("composer-box-rect", &key));
     let previous_box = ui.memory(|memory| memory.data.get_temp::<Rect>(box_rect_id));
@@ -679,8 +700,12 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
     let paste_offer_id = Id::unique(("composer-paste-offer", &key));
     let mut paste_offer = ui.memory(|memory| memory.data.get_temp::<(u64, String)>(paste_offer_id));
 
-    let mut picker = composer_picker(ui.ctx(), app, &draft, text_id);
-    if focused && !composing && picker.is_none() && paste_offer.is_none() {
+    let mut picker = if shell_mode {
+        None
+    } else {
+        composer_picker(ui.ctx(), app, &draft, text_id)
+    };
+    if !shell_mode && focused && !composing && picker.is_none() && paste_offer.is_none() {
         let shift = ui.input(|input| input.modifiers.shift);
         let tab = ui.input_mut(|input| {
             input.consume_key(Modifiers::NONE, Key::Tab)
@@ -862,7 +887,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                 ))
             })
         };
-        let hint = placeholder_text(ui, home, busy);
+        let hint = placeholder_text(ui, home, busy, shell_mode);
         if ui
             .ctx()
             .data_mut(|data| data.remove_temp::<bool>(Id::unique("focus-composer-once")))
@@ -961,7 +986,9 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
         ) {
             set_cursor_to_end(ui.ctx(), text_id, &draft);
         }
-        paint_chips(ui, &output, &draft, text_id, scroll.inner_rect);
+        if !shell_mode {
+            paint_chips(ui, &output, &draft, text_id, scroll.inner_rect);
+        }
         caret_anchor = caret_anchor_of(&output, &draft, text_id);
         if let Some(anchor) = caret_anchor {
             ui.memory_mut(|memory| {
@@ -990,6 +1017,8 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             &key,
             &mut actions,
             &mut send,
+            &mut shell_mode,
+            shell_id,
         );
     });
     let composer_rect = box_response.response.rect;
@@ -1059,7 +1088,24 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
         app.model.remove_attachment(&key, index);
     }
 
-    if send && (!draft.trim().is_empty() || app.model.has_attachments(&key)) {
+    if shell_mode {
+        if send && !draft.trim().is_empty() {
+            if let Some(id) = &session_id {
+                actions.push(Action::RunShell {
+                    session_id: id.clone(),
+                    command: draft.trim().to_string(),
+                });
+                draft.clear();
+                app.model.clear_attachments(&key);
+                shell_mode = false;
+            } else {
+                app.model.toast(
+                    rchamber_app::ToastKind::Warning,
+                    "Open a session to run a shell command",
+                );
+            }
+        }
+    } else if send && (!draft.trim().is_empty() || app.model.has_attachments(&key)) {
         let raw = draft.clone();
         let mut handled = false;
         if let Some((id, name, args)) = extension_command(app, &raw) {
@@ -1128,6 +1174,9 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             app.model.clear_attachments(&key);
         }
     }
+    ui.memory_mut(|memory| {
+        memory.data.insert_temp(shell_id, shell_mode);
+    });
 
     if home {
         app.ui.home_draft = draft.clone();
@@ -1467,9 +1516,11 @@ fn paste_choice_button(ui: &mut Ui, label: &str, p: &Palette) -> bool {
     response.clicked()
 }
 
-fn placeholder_text(ui: &Ui, home: bool, busy: bool) -> String {
+fn placeholder_text(ui: &Ui, home: bool, busy: bool, shell_mode: bool) -> String {
     let _ = home;
-    let (long, short) = if busy {
+    let (long, short) = if shell_mode {
+        ("Enter shell command…", "Shell command…")
+    } else if busy {
         (
             "Agent is running — press Enter to queue next message…",
             "Queue next message…",
@@ -1690,6 +1741,8 @@ fn composer_footer(
     key: &str,
     actions: &mut Vec<Action>,
     send: &mut bool,
+    shell_mode: &mut bool,
+    shell_id: Id,
 ) {
     let can_send = !draft.trim().is_empty() || has_attachments;
     egui::Frame::new()
@@ -1708,8 +1761,17 @@ fn composer_footer(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(FOOTER_GAP, 0.0);
                 let compact = ui.available_width() < 820.0;
-                composer_attachment_controls(ui, app, p, key);
-                if !compact {
+                composer_attachment_controls(
+                    ui,
+                    app,
+                    p,
+                    key,
+                    text_id,
+                    draft,
+                    shell_mode,
+                    shell_id,
+                );
+                if !compact && !*shell_mode {
                     if footer_chip(ui, p, "@ Files", None).clicked() {
                         insert_text_at_caret(ui.ctx(), text_id, draft, "@");
                         ui.memory_mut(|memory| memory.request_focus(text_id));
@@ -2034,30 +2096,81 @@ fn permission_pill(
     response
 }
 
-fn composer_attachment_controls(ui: &mut Ui, app: &mut RustChamber, p: &Palette, key: &str) {
-    let response = footer_chip(ui, p, "+ Attach", None);
-    let id = Id::unique(("attach-menu", key.to_string()));
+fn composer_attachment_controls(
+    ui: &mut Ui,
+    app: &mut RustChamber,
+    p: &Palette,
+    key: &str,
+    text_id: Id,
+    draft: &mut String,
+    shell_mode: &mut bool,
+    shell_id: Id,
+) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    crate::widgets::pointer(ui, &response);
     let mut open = app.ui.attach_menu;
+    let highlighted = response.hovered() || open;
+    if highlighted {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::radius::SM), p.hover);
+    }
+    icons::paint(
+        ui,
+        Icon::Plus,
+        Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+        if highlighted { p.fg } else { p.fg_muted },
+    );
+    let response = response.on_hover_text("Add");
+    let id = Id::unique(("attach-menu", key.to_string()));
     let mut items: Vec<Response> = Vec::new();
+    let mut close_menu = false;
     menu_popup(ui.ctx(), &response, id, &mut open, p, 0.0, |ui, _| {
-        ui.set_width(190.0);
-        let attach = widgets::menu_item(ui, "Attach files", Some(Icon::Paperclip), None, p);
-        if attach.clicked()
-            && let Some(paths) = rfd::FileDialog::new().pick_files()
-        {
-            let (prepared, errors) =
-                attachments::prepare_paths(&paths, app.model.workspace.as_deref());
-            for item in prepared {
-                app.model.add_attachment(key, item);
-            }
-            for error in errors {
-                app.model.toast(rchamber_app::ToastKind::Warning, error);
+        ui.set_width(210.0);
+        let attach = widgets::menu_item(ui, "Images & files", Some(Icon::Paperclip), None, p);
+        if attach.clicked() {
+            close_menu = true;
+            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                let (prepared, errors) =
+                    attachments::prepare_paths(&paths, app.model.workspace.as_deref());
+                for item in prepared {
+                    app.model.add_attachment(key, item);
+                }
+                for error in errors {
+                    app.model.toast(rchamber_app::ToastKind::Warning, error);
+                }
             }
         }
         items.push(attach);
+        let commands = widgets::menu_item(ui, "Commands", Some(Icon::Command), Some("/"), p);
+        if commands.clicked() {
+            close_menu = true;
+            insert_text_at_caret(ui.ctx(), text_id, draft, "/");
+            ui.memory_mut(|memory| memory.request_focus(text_id));
+        }
+        items.push(commands);
+        let context = widgets::menu_item(ui, "Context", Some(Icon::File), Some("@"), p);
+        if context.clicked() {
+            close_menu = true;
+            insert_text_at_caret(ui.ctx(), text_id, draft, "@");
+            ui.memory_mut(|memory| memory.request_focus(text_id));
+        }
+        items.push(context);
+        let shell = widgets::menu_item(ui, "Shell command", Some(Icon::Terminal), Some("!"), p);
+        if shell.clicked() {
+            close_menu = true;
+            draft.clear();
+            *shell_mode = true;
+            ui.memory_mut(|memory| {
+                memory.data.insert_temp(shell_id, true);
+                memory.request_focus(text_id);
+            });
+        }
+        items.push(shell);
     });
     menu_nav_focus(ui.ctx(), id, open, &items);
-    if response.clicked() {
+    if close_menu {
+        app.ui.attach_menu = false;
+    } else if response.clicked() {
         app.ui.attach_menu = !app.ui.attach_menu;
     } else if !open {
         app.ui.attach_menu = false;

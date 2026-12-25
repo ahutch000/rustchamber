@@ -577,6 +577,26 @@ impl Inner {
                 self.send_prompt(&client, &session_id, &text, &files, &delivery)
                     .await;
             }
+            Action::RunShell {
+                session_id,
+                command,
+            } => {
+                let command = command.trim();
+                if command.is_empty() {
+                    return Control::Continue;
+                }
+                match client.shell(&session_id, command).await {
+                    Ok(()) => {
+                        self.active = Some(session_id.clone());
+                        self.emit(BackendEvent::PromptQueued {
+                            session_id: session_id.clone(),
+                        });
+                        tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+                        self.refresh_messages(&client, &session_id).await;
+                    }
+                    Err(err) => self.error("Could not run shell command", err),
+                }
+            }
             Action::LoadInbox(session_id) => {
                 self.refresh_inbox(&client, &session_id).await;
             }

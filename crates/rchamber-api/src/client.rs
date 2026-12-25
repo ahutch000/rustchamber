@@ -552,6 +552,19 @@ impl Client {
         .await
     }
 
+    pub async fn shell(&self, session: &str, command: &str) -> Result<(), ApiError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            command: &'a str,
+        }
+        self.post_optional(
+            &format!("/api/session/{session}/shell"),
+            &Body { command },
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn interrupt(&self, session: &str) -> Result<(), ApiError> {
         self.send_optional(self.request(
             reqwest::Method::POST,

@@ -31,6 +31,10 @@ pub enum Action {
         files: Vec<PromptFile>,
         delivery: String,
     },
+    RunShell {
+        session_id: String,
+        command: String,
+    },
     LoadInbox(String),
     CancelInbox {
         session_id: String,

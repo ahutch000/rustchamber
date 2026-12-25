@@ -984,41 +984,116 @@ struct TurnSummary {
     files: usize,
     additions: usize,
     deletions: usize,
-    explored: bool,
+    files_read: usize,
+    searches: usize,
+    pages: usize,
     commands: usize,
-    researched: bool,
+    failed_commands: usize,
+    shells_started: usize,
+    compressed: usize,
     subagents: usize,
+}
+
+fn is_command_tool(tool: &ToolPart) -> bool {
+    matches!(
+        tool.name.to_ascii_lowercase().as_str(),
+        "bash" | "shell" | "cmd" | "terminal"
+    )
+}
+
+fn tool_exit_code(tool: &ToolPart) -> Option<i64> {
+    let metadata = match &tool.state {
+        ToolState::Running(state) => state.metadata.as_ref(),
+        ToolState::Completed(state) => state.metadata.as_ref(),
+        ToolState::Error(state) => state.metadata.as_ref(),
+        ToolState::Streaming(_) | ToolState::Unknown => None,
+    }?;
+    let value = metadata.get("exit").or_else(|| metadata.get("exitCode"))?;
+    match value {
+        serde_json::Value::Number(number) => number.as_i64(),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn tool_failed(tool: &ToolPart) -> bool {
+    matches!(tool_status(&tool.state), ToolStatus::Error)
+        || tool_exit_code(tool).is_some_and(|code| code != 0)
+}
+
+fn command_count_label(count: usize) -> String {
+    if count == 1 {
+        "Ran 1 command".into()
+    } else {
+        format!("Ran {count} commands")
+    }
+}
+
+fn command_error_label(errors: usize) -> String {
+    if errors == 1 {
+        "1 error".into()
+    } else {
+        format!("{errors} errors")
+    }
+}
+
+fn command_group_label(count: usize, errors: usize) -> String {
+    let mut label = command_count_label(count);
+    if errors > 0 {
+        label.push_str(" · ");
+        label.push_str(&command_error_label(errors));
+    }
+    label
 }
 
 fn summarize(turn: &Turn<'_>) -> TurnSummary {
     let mut summary = TurnSummary::default();
     let mut changed: Vec<String> = Vec::new();
+    let mut read_paths: Vec<String> = Vec::new();
+    for notice in &turn.notices {
+        if matches!(notice, Message::Compaction(_)) {
+            summary.compressed += 1;
+        }
+    }
     for step in &turn.steps {
         for part in &step.content {
             let Part::Tool(tool) = part else {
                 continue;
             };
             let name = tool.name.to_ascii_lowercase();
-            if is_file_tool(&name)
+            if is_edit_tool(&name)
                 && let Some(path) = tool_path(tool)
                 && !changed.iter().any(|known| known == &path)
             {
                 changed.push(path);
             }
+            if matches!(name.as_str(), "read" | "read_file" | "view" | "cat") {
+                match tool_path(tool) {
+                    Some(path) if !read_paths.iter().any(|known| known == &path) => {
+                        read_paths.push(path);
+                    }
+                    Some(_) => {}
+                    None => summary.files_read += 1,
+                }
+            }
             if matches!(
                 name.as_str(),
-                "read" | "read_file" | "view" | "grep" | "search" | "glob" | "list"
+                "grep" | "search" | "glob" | "list" | "find" | "websearch" | "search_web"
             ) {
-                summary.explored = true;
+                summary.searches += 1;
             }
-            if matches!(name.as_str(), "bash" | "shell" | "cmd" | "terminal") {
+            if matches!(name.as_str(), "webfetch" | "fetch") {
+                summary.pages += 1;
+            }
+            if matches!(name.as_str(), "compress" | "compact" | "dcp-compress") {
+                summary.compressed += 1;
+            }
+            if is_command_tool(tool) {
                 summary.commands += 1;
-            }
-            if matches!(
-                name.as_str(),
-                "webfetch" | "fetch" | "websearch" | "search_web"
-            ) {
-                summary.researched = true;
+                summary.shells_started += 1;
+                if tool_failed(tool) {
+                    summary.failed_commands += 1;
+                }
             }
             if matches!(name.as_str(), "task" | "agent") {
                 summary.subagents += 1;
@@ -1026,35 +1101,81 @@ fn summarize(turn: &Turn<'_>) -> TurnSummary {
         }
     }
     summary.files = changed.len();
+    summary.files_read += read_paths.len();
     let (additions, deletions) = tool_diff_total(turn);
     summary.additions = additions;
     summary.deletions = deletions;
     summary
 }
 
+fn count_label(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
 fn fold_label(summary: &TurnSummary) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if summary.explored {
-        parts.push("Explored codebase".into());
+    if summary.compressed > 0 {
+        parts.push(if summary.compressed == 1 {
+            "Compressed context".into()
+        } else {
+            format!("Compressed {} times", summary.compressed)
+        });
+    }
+    if summary.files_read > 0 {
+        parts.push(format!(
+            "Read {}",
+            count_label(summary.files_read, "file", "files")
+        ));
+    }
+    if summary.searches > 0 {
+        parts.push(format!(
+            "Ran {}",
+            count_label(summary.searches, "search", "searches")
+        ));
+    }
+    if summary.pages > 0 {
+        parts.push(format!(
+            "Fetched {}",
+            count_label(summary.pages, "page", "pages")
+        ));
     }
     if summary.commands > 0 {
-        parts.push(if summary.commands == 1 {
-            "Ran 1 command".into()
-        } else {
-            format!("Ran {} commands", summary.commands)
-        });
-    }
-    if summary.researched {
-        parts.push("Researched the web".into());
+        parts.push(command_count_label(summary.commands));
+        if summary.failed_commands > 0 {
+            parts.push(command_error_label(summary.failed_commands));
+        }
+        parts.push(format!(
+            "Started {}",
+            count_label(summary.shells_started, "shell", "shells")
+        ));
     }
     if summary.subagents > 0 {
-        parts.push(if summary.subagents == 1 {
-            "Used 1 subagent".into()
-        } else {
-            format!("Used {} subagents", summary.subagents)
-        });
+        parts.push(format!(
+            "Used {}",
+            count_label(summary.subagents, "subagent", "subagents")
+        ));
+    }
+    if summary.files == 0 {
+        parts.push("No edits".into());
     }
     parts.join(" · ")
+}
+
+fn command_group_end(rows: &[Activity<'_>], start: usize) -> Option<usize> {
+    let Activity::Tool(first) = rows.get(start)? else {
+        return None;
+    };
+    if !is_command_tool(first) {
+        return None;
+    }
+    let mut end = start + 1;
+    while let Some(Activity::Tool(tool)) = rows.get(end) {
+        if !is_command_tool(tool) {
+            break;
+        }
+        end += 1;
+    }
+    (end - start > 1).then_some(end)
 }
 
 fn activity_fold(
@@ -1084,13 +1205,7 @@ fn activity_fold(
     let files = summary
         .as_ref()
         .filter(|summary| summary.files > 0)
-        .map(|summary| {
-            if summary.files == 1 {
-                "Changed 1 file".to_string()
-            } else {
-                format!("Changed {} files", summary.files)
-            }
-        })
+        .map(|summary| format!("Edited {}", count_label(summary.files, "file", "files")))
         .unwrap_or_default();
     let additions = summary
         .as_ref()
@@ -1123,11 +1238,26 @@ fn activity_fold(
 
     let start = if hidden > 0 { hidden } else { 0 };
     collapsible_body(ui, id.with("rows"), open, None, |ui| {
-        for (index, row) in activity.iter().enumerate() {
-            if index < start {
+        let rows = &activity[start..];
+        let mut index = 0;
+        while index < rows.len() {
+            if let Some(end) = command_group_end(rows, index) {
+                let mut tools: Vec<&ToolPart> = Vec::with_capacity(end - index);
+                for row in &rows[index..end] {
+                    if let Activity::Tool(tool) = row {
+                        tools.push(*tool);
+                    }
+                }
+                if let Some(first) = tools.first() {
+                    let group_id = Id::unique(("command-group", first.id.as_str()));
+                    ui.add_space(3.0);
+                    command_group_row(ui, p, md, group_id, &tools, open_file);
+                    ui.add_space(3.0);
+                }
+                index = end;
                 continue;
             }
-            match row {
+            match &rows[index] {
                 Activity::Text(text) => {
                     let cleaned = strip_system_markers(text);
                     if !cleaned.trim().is_empty() {
@@ -1150,7 +1280,7 @@ fn activity_fold(
                         ui,
                         p,
                         md,
-                        id.with(("reasoning", index)),
+                        id.with(("reasoning", start + index)),
                         text,
                         *streaming,
                         *seconds,
@@ -1162,6 +1292,7 @@ fn activity_fold(
                     ui.add_space(3.0);
                 }
             }
+            index += 1;
         }
     });
 }
@@ -1300,6 +1431,126 @@ fn fold_header(
     }
 
     response
+}
+
+fn command_group_row(
+    ui: &mut Ui,
+    p: &Palette,
+    md: &mut Markdown,
+    id: Id,
+    tools: &[&ToolPart],
+    open_file: &mut Option<String>,
+) {
+    let count = tools.len();
+    let errors = tools.iter().filter(|tool| tool_failed(tool)).count();
+    let running = tools.iter().any(|tool| {
+        matches!(
+            tool_status(&tool.state),
+            ToolStatus::Running | ToolStatus::Pending
+        )
+    });
+    let mut open = ui
+        .memory(|memory| memory.data.get_temp::<bool>(id.with("open")))
+        .unwrap_or(running);
+
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), row_height_of(ui)),
+        Sense::click(),
+    );
+    let response = response.on_hover_text(command_group_label(count, errors));
+    let hover = motion::Animated::from_id(id.with("hover"))
+        .with_duration(motion::HOVER)
+        .bool(ui.ctx(), response.hovered() || open);
+
+    let center = rect.center().y;
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 1.0 + ROW_ICON * 0.5, center),
+        Vec2::splat(ROW_ICON),
+    );
+    if hover < 0.999 && !open {
+        icons::paint(
+            ui,
+            Icon::Terminal,
+            icon_rect,
+            if errors > 0 {
+                p.error_text
+            } else {
+                p.tool_icon
+            }
+            .gamma_multiply(1.0 - hover),
+        );
+    }
+    if hover > 0.001 || open {
+        icons::paint(
+            ui,
+            if open {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            icon_rect,
+            p.tool_icon.gamma_multiply(if open { 1.0 } else { hover }),
+        );
+    }
+
+    let mut x = icon_rect.right() + 7.0;
+    let title = ui.painter().layout_no_wrap(
+        command_count_label(count),
+        theme::font_semibold(ROW_TITLE),
+        p.tool_title,
+    );
+    let title_width = title.size().x;
+    ui.painter().galley(
+        Pos2::new(x, center - title.size().y * 0.5),
+        title,
+        p.tool_title,
+    );
+    x += title_width;
+    if errors > 0 && x + 6.0 < rect.right() - 30.0 {
+        let error = ui.painter().layout_no_wrap(
+            format!("· {}", command_error_label(errors)),
+            theme::font(ROW_TEXT),
+            p.error_text,
+        );
+        ui.painter().galley(
+            Pos2::new(x + 6.0, center - error.size().y * 0.5),
+            error,
+            p.error_text,
+        );
+    }
+
+    let check = Rect::from_center_size(
+        Pos2::new(rect.right() - 10.0 - 6.0, center),
+        Vec2::splat(12.0),
+    );
+    if running {
+        busy_dots(ui, Pos2::new(check.left() - 16.0, center), p.primary);
+    } else if errors > 0 {
+        icons::paint(ui, Icon::Warning, check, p.error_text);
+    } else {
+        icons::paint(ui, Icon::Check, check, p.green);
+    }
+
+    if response.clicked() {
+        open = !open;
+        ui.memory_mut(|memory| memory.data.insert_temp(id.with("open"), open));
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if open {
+        collapsible_body(ui, id.with("rows"), open, None, |ui| {
+            for tool in tools {
+                ui.add_space(3.0);
+                tool_row(ui, p, md, tool, open_file);
+                ui.add_space(3.0);
+            }
+        });
+    }
+    if running {
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
 }
 
 fn user_markdown(ui: &mut Ui, md: &mut Markdown, text: &str, id: Id, p: &Palette, long: bool) {
@@ -3107,25 +3358,30 @@ fn tool_row(
         .with_duration(motion::HOVER)
         .bool(ui.ctx(), response.hovered() || open);
 
-    let border = if error {
-        p.error_border
-    } else if running {
-        p.accent_border
-    } else {
-        p.border
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::radius::MD), p.card);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(theme::radius::MD),
-        Stroke::new(theme::BORDER, border),
-        StrokeKind::Inside,
-    );
+    if !is_command_tool(tool) {
+        let border = if error {
+            p.error_border
+        } else if running {
+            p.accent_border
+        } else {
+            p.border
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::radius::MD), p.card);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(theme::radius::MD),
+            Stroke::new(theme::BORDER, border),
+            StrokeKind::Inside,
+        );
+    }
 
     let center = rect.center().y;
     let icon_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + 10.0 + 7.0, center),
+        Pos2::new(
+            rect.left() + if is_command_tool(tool) { 1.0 } else { 10.0 } + ROW_ICON * 0.5,
+            center,
+        ),
         Vec2::splat(ROW_ICON),
     );
     if hover < 0.999 && !open {
@@ -3792,6 +4048,21 @@ fn tool_path(tool: &ToolPart) -> Option<String> {
                 .and_then(|value| value.as_str())
         })
         .map(str::to_string)
+}
+
+fn is_edit_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "write"
+            | "write_file"
+            | "create"
+            | "edit"
+            | "edit_file"
+            | "multi_edit"
+            | "patch"
+            | "apply_patch"
+            | "str_replace"
+    )
 }
 
 fn is_file_tool(name: &str) -> bool {
@@ -5569,6 +5840,205 @@ mod tests {
         let summary = summarize(&turn);
         assert_eq!(summary.commands, 1);
         assert!(fold_label(&summary).contains("Ran 1 command"));
+    }
+
+    #[test]
+    fn groups_consecutive_commands_and_counts_errors() {
+        fn command_tool(id: &str, exit: Option<i64>) -> ToolPart {
+            ToolPart {
+                id: id.into(),
+                name: "bash".into(),
+                executed: true,
+                state: ToolState::Completed(rchamber_api::models::CompletedTool {
+                    input: serde_json::json!({ "command": "ls" }),
+                    content: Vec::new(),
+                    metadata: exit.map(|exit| serde_json::json!({ "exit": exit })),
+                }),
+                time: Default::default(),
+                native: None,
+            }
+        }
+        let ok = command_tool("t1", Some(0));
+        let failed = command_tool("t2", Some(1));
+        let errored = ToolPart {
+            id: "t3".into(),
+            name: "shell".into(),
+            executed: true,
+            state: ToolState::Error(rchamber_api::models::ErrorTool {
+                input: serde_json::json!({ "command": "false" }),
+                error: None,
+                content: Vec::new(),
+                metadata: None,
+            }),
+            time: Default::default(),
+            native: None,
+        };
+        let read = ToolPart {
+            id: "t4".into(),
+            name: "read".into(),
+            executed: true,
+            state: ToolState::Completed(rchamber_api::models::CompletedTool {
+                input: serde_json::json!({ "filePath": "a.rs" }),
+                content: Vec::new(),
+                metadata: None,
+            }),
+            time: Default::default(),
+            native: None,
+        };
+        assert!(!tool_failed(&ok));
+        assert!(tool_failed(&failed));
+        assert!(tool_failed(&errored));
+        assert_eq!(command_group_label(1, 0), "Ran 1 command");
+        assert_eq!(command_group_label(2, 1), "Ran 2 commands · 1 error");
+        assert_eq!(command_group_label(5, 2), "Ran 5 commands · 2 errors");
+
+        let rows = [
+            Activity::Tool(&ok),
+            Activity::Tool(&failed),
+            Activity::Tool(&errored),
+            Activity::Tool(&read),
+            Activity::Tool(&ok),
+        ];
+        assert_eq!(command_group_end(&rows, 0), Some(3));
+        assert_eq!(command_group_end(&rows, 1), Some(3));
+        assert_eq!(command_group_end(&rows, 2), None);
+        assert_eq!(command_group_end(&rows, 3), None);
+        assert_eq!(command_group_end(&rows, 4), None);
+
+        let assistant = AssistantMessage {
+            id: "a1".into(),
+            time: Default::default(),
+            agent: None,
+            model: None,
+            content: vec![
+                Part::Tool(Box::new(ok)),
+                Part::Tool(Box::new(failed)),
+                Part::Tool(Box::new(errored)),
+            ],
+            snapshot: None,
+            finish: None,
+            raw_finish: None,
+            cost: 0.0,
+            tokens: None,
+            error: None,
+            retry: None,
+        };
+        let turn = Turn {
+            key: "a1",
+            user: None,
+            steps: vec![&assistant],
+            notices: Vec::new(),
+        };
+        let summary = summarize(&turn);
+        assert_eq!(summary.commands, 3);
+        assert_eq!(summary.failed_commands, 2);
+        assert!(fold_label(&summary).contains("Ran 3 commands · 2 errors"));
+    }
+
+    #[test]
+    fn fold_summary_counts_activity_and_compaction() {
+        fn completed(id: &str, name: &str, input: serde_json::Value) -> ToolPart {
+            ToolPart {
+                id: id.into(),
+                name: name.into(),
+                executed: true,
+                state: ToolState::Completed(rchamber_api::models::CompletedTool {
+                    input,
+                    content: Vec::new(),
+                    metadata: None,
+                }),
+                time: Default::default(),
+                native: None,
+            }
+        }
+        let assistant = AssistantMessage {
+            id: "a2".into(),
+            time: Default::default(),
+            agent: None,
+            model: None,
+            content: vec![
+                Part::Tool(Box::new(completed(
+                    "r1",
+                    "read",
+                    serde_json::json!({ "filePath": "a.rs" }),
+                ))),
+                Part::Tool(Box::new(completed(
+                    "r2",
+                    "read",
+                    serde_json::json!({ "filePath": "a.rs" }),
+                ))),
+                Part::Tool(Box::new(completed(
+                    "r3",
+                    "read",
+                    serde_json::json!({ "filePath": "b.rs" }),
+                ))),
+                Part::Tool(Box::new(completed(
+                    "s1",
+                    "grep",
+                    serde_json::json!({ "pattern": "x" }),
+                ))),
+                Part::Tool(Box::new(completed(
+                    "s2",
+                    "glob",
+                    serde_json::json!({ "pattern": "*.rs" }),
+                ))),
+                Part::Tool(Box::new(completed(
+                    "p1",
+                    "webfetch",
+                    serde_json::json!({ "url": "https://example.com" }),
+                ))),
+                Part::Tool(Box::new(completed(
+                    "c1",
+                    "bash",
+                    serde_json::json!({ "command": "ls" }),
+                ))),
+            ],
+            snapshot: None,
+            finish: None,
+            raw_finish: None,
+            cost: 0.0,
+            tokens: None,
+            error: None,
+            retry: None,
+        };
+        let compact = Message::Compaction(rchamber_api::models::CompactionMessage {
+            id: "cmp1".into(),
+            time: Default::default(),
+            status: Some("completed".into()),
+            reason: None,
+            summary: None,
+            text: None,
+            error: None,
+            model: None,
+            cost: 0.0,
+            tokens: None,
+        });
+        let turn = Turn {
+            key: "a2",
+            user: None,
+            steps: vec![&assistant],
+            notices: vec![&compact],
+        };
+        let summary = summarize(&turn);
+        assert_eq!(summary.files_read, 2);
+        assert_eq!(summary.searches, 2);
+        assert_eq!(summary.pages, 1);
+        assert_eq!(summary.commands, 1);
+        assert_eq!(summary.shells_started, 1);
+        assert_eq!(summary.compressed, 1);
+        assert_eq!(summary.files, 0);
+        let label = fold_label(&summary);
+        for expected in [
+            "Compressed context",
+            "Read 2 files",
+            "Ran 2 searches",
+            "Fetched 1 page",
+            "Ran 1 command",
+            "Started 1 shell",
+            "No edits",
+        ] {
+            assert!(label.contains(expected), "missing {expected:?} in {label:?}");
+        }
     }
 
     #[test]

@@ -114,8 +114,6 @@ pub fn show(ui: &mut Ui, id: egui::Id, p: &Palette) {
         .unwrap_or(default_open);
     ui.add_space(6.0);
     egui::Frame::new()
-        .fill(p.code_bg)
-        .stroke(Stroke::new(theme::BORDER, p.border))
         .corner_radius(CornerRadius::same(theme::radius::TABLE))
         .inner_margin(Margin {
             left: 12,
