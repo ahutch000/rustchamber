@@ -38,6 +38,9 @@ pub struct Chat {
     pub pending: Vec<PermissionRequest>,
     pub forms: Vec<rchamber_api::models::FormRequest>,
     pub diff: Vec<FileDiff>,
+    pub context_usage: Option<serde_json::Value>,
+    pub context_usage_loading: bool,
+    pub context_usage_stamp: usize,
     pub inbox: Vec<serde_json::Value>,
     pub error: Option<String>,
     pub has_more: bool,
@@ -62,6 +65,9 @@ impl Chat {
             pending: Vec::new(),
             forms: Vec::new(),
             diff: Vec::new(),
+            context_usage: None,
+            context_usage_loading: false,
+            context_usage_stamp: 0,
             inbox: Vec::new(),
             error: None,
             has_more: false,
@@ -564,6 +570,15 @@ impl AppModel {
                     && chat.session.id == session_id
                 {
                     chat.diff = files;
+                }
+            }
+            BackendEvent::ContextUsage { session_id, usage } => {
+                if let Some(chat) = &mut self.active
+                    && chat.session.id == session_id
+                {
+                    chat.context_usage = usage;
+                    chat.context_usage_loading = false;
+                    chat.context_usage_stamp = chat.messages.len();
                 }
             }
             BackendEvent::Vcs(vcs) => self.vcs = vcs,

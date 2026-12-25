@@ -2,16 +2,18 @@ use std::sync::Arc;
 
 use chrono::{Local, TimeZone};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Pos2, Rect, RichText, ScrollArea, Sense, TextStyle, Ui,
-    Vec2, WidgetText,
+    self, Align2, Color32, CornerRadius, Id, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
+    Stroke, TextStyle, Ui, Vec2, WidgetText,
 };
 use rchamber_api::models::{Message, Part, TokenUsage, UserMessage};
-use rchamber_app::Chat;
 use rchamber_app::format::{money, time_label};
+use rchamber_app::{Action, Chat};
+use serde_json::Value;
 
 use crate::app::RustChamber;
 use crate::icons::Icon;
 use crate::theme::{self, Palette};
+use crate::widgets;
 
 const CARD_RADIUS: u8 = 9;
 const ROW_RADIUS: u8 = 6;
@@ -32,8 +34,11 @@ const LEGEND_GAP: f32 = 16.0;
 const LEGEND_DOT: f32 = 6.0;
 const LEGEND_TEXT_GAP: f32 = 4.0;
 const RAW_LABEL_HEIGHT: f32 = 20.0;
-const SHORT_CONTENT: f32 = 470.0;
-const SHORT_RAW_HEIGHT: f32 = 240.0;
+const MAP_HEIGHT: f32 = 108.0;
+const SHARE_HEIGHT: f32 = 10.0;
+const LEDGER_ROW: f32 = 34.0;
+const LEDGER_LABEL: f32 = 18.0;
+const RAW_OPEN_ID: &str = "context-raw-open";
 
 #[derive(Clone, Debug, Default)]
 struct Reading {
@@ -79,6 +84,33 @@ struct View {
     tokens: Option<TokenUsage>,
     split: [f32; 4],
     rows: Vec<RawRow>,
+    usage: Option<Usage>,
+    usage_loading: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Usage {
+    measured: f64,
+    limit: f64,
+    trigger: Option<f64>,
+    reserve: Option<f64>,
+    buckets: Vec<UsageBucket>,
+    cache: Option<CacheUsage>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct UsageBucket {
+    id: String,
+    tokens: f64,
+    count: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CacheUsage {
+    input: f64,
+    read: f64,
+    write: f64,
+    misses: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -92,13 +124,20 @@ pub fn show_panel(ui: &mut Ui, app: &mut RustChamber) {
     let p = app.palette.clone();
     let mut close = false;
     let mut toggle_expanded = false;
+    let mut toggle_raw = false;
     let expanded = app.ui.expanded;
+    let raw_id = Id::unique(RAW_OPEN_ID);
+    let mut raw_open = ui.memory(|memory| memory.data.get_temp::<bool>(raw_id).unwrap_or(false));
     let tabs = [crate::surfaces::PanelTab::new("Context", Icon::Circle).active(true)];
     crate::surfaces::panel_header(
         ui,
         &p,
         &tabs,
-        |_| {},
+        |ui| {
+            if widgets::chip_button(ui, "Raw", None, &p).clicked() {
+                toggle_raw = true;
+            }
+        },
         |ui| {
             if crate::surfaces::close_button(ui, &p).clicked() {
                 close = true;
@@ -114,6 +153,24 @@ pub fn show_panel(ui: &mut Ui, app: &mut RustChamber) {
     if toggle_expanded {
         app.ui.expanded = !app.ui.expanded;
     }
+    if toggle_raw {
+        raw_open = !raw_open;
+        ui.memory_mut(|memory| memory.data.insert_temp(raw_id, raw_open));
+    }
+
+    let load = app.model.active.as_ref().and_then(|chat| {
+        if !chat.context_usage_loading && chat.context_usage_stamp != chat.messages.len() {
+            Some(chat.session.id.clone())
+        } else {
+            None
+        }
+    });
+    if let Some(session_id) = load {
+        if let Some(chat) = app.model.active.as_mut() {
+            chat.context_usage_loading = true;
+        }
+        app.backend.send(Action::LoadContextUsage(session_id));
+    }
 
     let Some(chat) = app.model.active.as_ref() else {
         crate::surfaces::empty_state(
@@ -127,46 +184,33 @@ pub fn show_panel(ui: &mut Ui, app: &mut RustChamber) {
     };
     let view = view(app, chat);
     content(ui, &p, &view);
+
+    if raw_open {
+        let closed = raw_modal(ui.ctx(), &p, &view.rows);
+        if closed {
+            raw_open = false;
+            ui.memory_mut(|memory| memory.data.insert_temp(raw_id, raw_open));
+        }
+    }
 }
 
 fn content(ui: &mut Ui, p: &Palette, view: &View) {
-    if ui.available_height() < SHORT_CONTENT {
-        ScrollArea::vertical()
-            .id_salt("context-surface-scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(TOP_PAD);
-                ui.horizontal(|ui| {
-                    ui.add_space(SIDE_PAD);
-                    ui.vertical(|ui| {
-                        ui.set_width((ui.available_width() - SIDE_PAD).max(120.0));
-                        summary(ui, p, view);
-                        ui.add_space(SECTION_GAP);
-                        raw_messages(ui, p, &view.rows, SHORT_RAW_HEIGHT);
-                        ui.add_space(BOTTOM_PAD);
-                    });
+    ScrollArea::vertical()
+        .id_salt("context-surface-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(TOP_PAD);
+            ui.horizontal(|ui| {
+                ui.add_space(SIDE_PAD);
+                ui.vertical(|ui| {
+                    ui.set_width((ui.available_width() - SIDE_PAD).max(120.0));
+                    summary(ui, p, view);
+                    ui.add_space(SECTION_GAP);
+                    usage_section(ui, p, view);
+                    ui.add_space(BOTTOM_PAD);
                 });
             });
-        return;
-    }
-
-    let rect = Rect::from_min_max(
-        Pos2::new(ui.cursor().min.x + SIDE_PAD, ui.cursor().min.y + TOP_PAD),
-        Pos2::new(
-            (ui.max_rect().right() - SIDE_PAD).max(ui.cursor().min.x + SIDE_PAD + 120.0),
-            (ui.max_rect().bottom() - BOTTOM_PAD).max(ui.cursor().min.y + TOP_PAD),
-        ),
-    );
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-        |ui| {
-            summary(ui, p, view);
-            ui.add_space(SECTION_GAP);
-            raw_messages(ui, p, &view.rows, ui.available_height());
-        },
-    );
+        });
 }
 
 fn summary(ui: &mut Ui, p: &Palette, view: &View) {
@@ -201,8 +245,24 @@ fn view(app: &RustChamber, chat: &Chat) -> View {
     assemble(chat, meta, reading)
 }
 
-fn assemble(chat: &Chat, meta: String, reading: Reading) -> View {
+fn assemble(chat: &Chat, meta: String, mut reading: Reading) -> View {
     let tokens = latest_tokens(chat).cloned();
+    let usage = chat
+        .context_usage
+        .as_ref()
+        .and_then(parse_usage)
+        .filter(|usage| usage.limit > 0.0 || !usage.buckets.is_empty());
+    if let Some(usage) = &usage {
+        if usage.limit > 0.0 {
+            reading.limit = usage.limit;
+        }
+        if usage.measured > 0.0 {
+            reading.used = Some(usage.measured);
+        }
+        reading.fraction = reading
+            .used
+            .map(|used| (used / reading.limit.max(1.0)) as f32);
+    }
     let split = context_split(&chat.messages, reading.used.unwrap_or(0.0));
     let users = chat
         .messages
@@ -226,7 +286,576 @@ fn assemble(chat: &Chat, meta: String, reading: Reading) -> View {
         tokens,
         split: split.percentages(),
         rows,
+        usage,
+        usage_loading: chat.context_usage_loading,
     }
+}
+
+fn parse_usage(value: &Value) -> Option<Usage> {
+    let root = value.get("data").unwrap_or(value);
+    if !root.is_object() {
+        return None;
+    }
+    let window = root.get("window");
+    let number = |value: Option<&Value>| value.and_then(Value::as_f64).unwrap_or(0.0);
+    let measured = number(window.and_then(|window| window.get("measured")));
+    let limit = number(window.and_then(|window| window.get("limit")));
+    let trigger = number(window.and_then(|window| window.get("compactionTrigger")));
+    let reserve = number(window.and_then(|window| window.get("reserve")));
+    let buckets: Vec<UsageBucket> = root
+        .get("buckets")
+        .and_then(Value::as_array)
+        .map(|buckets| {
+            buckets
+                .iter()
+                .filter_map(|bucket| {
+                    let id = bucket.get("id")?.as_str()?.to_string();
+                    let tokens = bucket.get("tokens").and_then(Value::as_f64).unwrap_or(0.0);
+                    let count = bucket
+                        .get("count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    Some(UsageBucket { id, tokens, count })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let cache = root.get("cache").and_then(|cache| {
+        let last = cache.get("last")?;
+        let input = number(last.get("input"));
+        let read = number(last.get("cacheRead"));
+        let write = number(last.get("cacheWrite"));
+        if input + read + write <= 0.0 {
+            return None;
+        }
+        Some(CacheUsage {
+            input,
+            read,
+            write,
+            misses: cache.get("misses").and_then(Value::as_f64),
+        })
+    });
+    if window.is_none() && buckets.is_empty() {
+        return None;
+    }
+    Some(Usage {
+        measured,
+        limit,
+        trigger: (trigger > 0.0).then_some(trigger),
+        reserve: (reserve > 0.0).then_some(reserve),
+        buckets,
+        cache,
+    })
+}
+
+fn usage_section(ui: &mut Ui, p: &Palette, view: &View) {
+    ui.label(
+        RichText::new("Usage")
+            .font(theme::font_micro())
+            .color(p.fg_muted),
+    );
+    ui.add_space(6.0);
+    if let Some(usage) = &view.usage {
+        let used = if usage.measured > 0.0 {
+            usage.measured
+        } else {
+            view.reading.used.unwrap_or(0.0)
+        };
+        let limit = if usage.limit > 0.0 {
+            usage.limit
+        } else {
+            view.reading.limit
+        };
+        share_bar(ui, p, used, limit, usage.trigger);
+        if let Some(cache) = &usage.cache {
+            ui.add_space(6.0);
+            let total = cache.input + cache.read + cache.write;
+            let hit = if total > 0.0 {
+                cache.read / total * 100.0
+            } else {
+                0.0
+            };
+            let mut line = format!(
+                "Cost {} · Cache hit {:.1}% · {} read",
+                money(view.cost),
+                hit,
+                grouped(cache.read)
+            );
+            if let Some(misses) = cache.misses {
+                line.push_str(&format!(" · {} misses", grouped(misses)));
+            }
+            ui.label(
+                RichText::new(line)
+                    .font(theme::font(11.0))
+                    .color(p.fg_muted),
+            );
+        }
+        if !usage.buckets.is_empty() {
+            ui.add_space(CARD_GAP);
+            bucket_map(ui, p, &usage.buckets);
+            ui.add_space(CARD_GAP);
+            usage_ledger(ui, p, &usage.buckets);
+        }
+    } else {
+        share_bar(
+            ui,
+            p,
+            view.reading.used.unwrap_or(0.0),
+            view.reading.limit,
+            None,
+        );
+        ui.add_space(6.0);
+        if view.usage_loading {
+            ui.label(
+                RichText::new("Reading active context…")
+                    .font(theme::font(11.5))
+                    .color(p.fg_muted),
+            );
+        } else if view.messages == 0 {
+            ui.label(
+                RichText::new("No context yet. Send a message to see what fills the window.")
+                    .font(theme::font(11.5))
+                    .color(p.fg_muted),
+            );
+        }
+        ui.add_space(CARD_GAP);
+        local_ledger(ui, p, view);
+    }
+}
+
+fn share_bar(
+    ui: &mut Ui,
+    p: &Palette,
+    used: f64,
+    limit: f64,
+    trigger: Option<f64>,
+) {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, 34.0),
+        Sense::hover(),
+    );
+    let percent = if limit > 0.0 {
+        (used / limit * 100.0) as f32
+    } else {
+        0.0
+    };
+    let over = limit > 0.0 && used > limit;
+    let color = if over { p.red } else { tone(p, percent) };
+    let left = format!("Context used {:.1}%", percent);
+    ui.painter().text(
+        Pos2::new(rect.left(), rect.top() + 4.0),
+        Align2::LEFT_TOP,
+        left,
+        theme::font_micro_medium(),
+        if over { p.red } else { p.fg },
+    );
+    let right = if limit > 0.0 {
+        format!("{} / {}", grouped(used), grouped(limit))
+    } else {
+        grouped(used)
+    };
+    ui.painter().text(
+        Pos2::new(rect.right(), rect.top() + 4.0),
+        Align2::RIGHT_TOP,
+        right,
+        theme::font_mono(11.0),
+        p.fg_muted,
+    );
+    let bar = Rect::from_min_size(
+        Pos2::new(rect.left(), rect.top() + 22.0),
+        Vec2::new(rect.width(), SHARE_HEIGHT),
+    );
+    ui.painter()
+        .rect_filled(bar, CornerRadius::same(4), p.hover);
+    if limit > 0.0 && used > 0.0 {
+        let fraction = (used / limit).clamp(0.0, 1.0) as f32;
+        let filled = Rect::from_min_size(
+            bar.min,
+            Vec2::new((bar.width() * fraction).max(3.0), bar.height()),
+        );
+        ui.painter()
+            .rect_filled(filled, CornerRadius::same(4), color);
+    }
+    if let Some(trigger) = trigger
+        && limit > 0.0
+    {
+        let x = bar.left() + bar.width() * (trigger / limit).clamp(0.0, 1.0) as f32;
+        ui.painter().line_segment(
+            [
+                Pos2::new(x, bar.top() - 2.0),
+                Pos2::new(x, bar.bottom() + 2.0),
+            ],
+            Stroke::new(1.5, p.fg),
+        );
+    }
+    let tip = if over {
+        format!(
+            "Over limit · {} / {} · autocompact at {}",
+            grouped(used),
+            grouped(limit),
+            grouped(trigger.unwrap_or(limit))
+        )
+    } else {
+        format!(
+            "{} / {} tokens{}",
+            grouped(used),
+            grouped(limit),
+            trigger
+                .map(|trigger| format!(" · autocompact at {}", grouped(trigger)))
+                .unwrap_or_default()
+        )
+    };
+    response.on_hover_text(tip);
+}
+
+fn bucket_color(p: &Palette, index: usize) -> Color32 {
+    let colors = [
+        p.primary,
+        p.blue,
+        p.green,
+        p.coral,
+        p.purple,
+        p.red,
+        p.info_text,
+        p.warning_text,
+        p.success_text,
+        p.fg_faint,
+    ];
+    colors[index % colors.len()]
+}
+
+fn bucket_label(id: &str) -> String {
+    let label = match id {
+        "shell" => "Shell",
+        "files" => "Files",
+        "codemode" => "Code Mode",
+        "compaction" => "Compaction",
+        "cm_catalog" | "catalog" | "tool_catalog" => "Tool catalog",
+        "chat" => "Messages",
+        "reasoning" => "Thinking",
+        "baseline" => "Baseline",
+        "mcp" => "MCP",
+        "skills" => "Skills",
+        "notices" => "Notices",
+        "subagents" => "Subagents",
+        "system" => "System",
+        "tools" => "Tools",
+        "media" => "Media",
+        "images" => "Images",
+        "checkpoint" => "Checkpoint",
+        "reserve" => "Reserve",
+        "free" => "Free",
+        "other" => "Other",
+        _ => id,
+    };
+    if label == id {
+        let mut chars = id.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => String::new(),
+        }
+    } else {
+        label.to_string()
+    }
+}
+
+fn is_setup_bucket(id: &str) -> bool {
+    matches!(
+        id,
+        "system"
+            | "tools"
+            | "cm_catalog"
+            | "catalog"
+            | "tool_catalog"
+            | "mcp"
+            | "skills"
+            | "baseline"
+            | "checkpoint"
+    )
+}
+
+fn bucket_map(ui: &mut Ui, p: &Palette, buckets: &[UsageBucket]) {
+    let mut ordered: Vec<&UsageBucket> =
+        buckets.iter().filter(|bucket| bucket.tokens > 0.0).collect();
+    if ordered.is_empty() {
+        return;
+    }
+    ordered.sort_by(|a, b| {
+        b.tokens
+            .partial_cmp(&a.tokens)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    ordered.truncate(10);
+    let items: Vec<(f64, usize)> = ordered
+        .iter()
+        .enumerate()
+        .map(|(index, bucket)| (bucket.tokens, index))
+        .collect();
+    let width = ui.available_width();
+    let (tray, _) = ui.allocate_exact_size(Vec2::new(width, MAP_HEIGHT), Sense::hover());
+    ui.painter()
+        .rect_filled(tray, CornerRadius::same(CARD_RADIUS), p.over(p.bg, p.hover));
+    let inner = tray.shrink(3.0);
+    let mut rects = Vec::new();
+    treemap_layout(&items, inner, &mut rects);
+    for (index, rect) in rects {
+        if rect.width() <= 1.0 || rect.height() <= 1.0 {
+            continue;
+        }
+        let bucket = ordered[index];
+        let color = bucket_color(p, index);
+        let block = rect.shrink(1.0);
+        ui.painter()
+            .rect_filled(block, CornerRadius::same(theme::radius::SM), color);
+        if block.width() > 54.0 && block.height() > 22.0 {
+            let label = bucket_label(&bucket.id);
+            let galley = ui.painter().layout_no_wrap(
+                label,
+                theme::font_mono(10.0),
+                p.bg,
+            );
+            if galley.size().x + 12.0 <= block.width() {
+                ui.painter().galley(
+                    Pos2::new(block.left() + 6.0, block.top() + 5.0),
+                    galley,
+                    p.bg,
+                );
+            }
+        }
+    }
+}
+
+fn treemap_layout(items: &[(f64, usize)], rect: Rect, out: &mut Vec<(usize, Rect)>) {
+    if items.is_empty() || rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
+    if items.len() == 1 {
+        out.push((items[0].1, rect));
+        return;
+    }
+    let total: f64 = items.iter().map(|item| item.0.max(0.0)).sum();
+    if total <= 0.0 {
+        return;
+    }
+    let mut best = items.len() - 1;
+    let mut best_diff = f64::MAX;
+    let mut acc = 0.0;
+    for index in 0..items.len() - 1 {
+        acc += items[index].0.max(0.0);
+        let diff = (acc / total - 0.5).abs();
+        if diff < best_diff {
+            best_diff = diff;
+            best = index + 1;
+        }
+    }
+    let split: f64 = items[..best].iter().map(|item| item.0.max(0.0)).sum();
+    let frac = (split / total).clamp(0.08, 0.92) as f32;
+    let (first, rest) = if rect.width() >= rect.height() {
+        let x = rect.left() + rect.width() * frac;
+        (
+            Rect::from_min_max(rect.min, Pos2::new(x, rect.bottom())),
+            Rect::from_min_max(Pos2::new(x, rect.top()), rect.max),
+        )
+    } else {
+        let y = rect.top() + rect.height() * frac;
+        (
+            Rect::from_min_max(rect.min, Pos2::new(rect.right(), y)),
+            Rect::from_min_max(Pos2::new(rect.left(), y), rect.max),
+        )
+    };
+    treemap_layout(&items[..best], first, out);
+    treemap_layout(&items[best..], rest, out);
+}
+
+fn usage_ledger(ui: &mut Ui, p: &Palette, buckets: &[UsageBucket]) {
+    let total: f64 = buckets.iter().map(|bucket| bucket.tokens.max(0.0)).sum();
+    if total <= 0.0 {
+        return;
+    }
+    let mut session: Vec<&UsageBucket> = buckets
+        .iter()
+        .filter(|bucket| bucket.tokens > 0.0 && !is_setup_bucket(&bucket.id))
+        .collect();
+    let mut setup: Vec<&UsageBucket> = buckets
+        .iter()
+        .filter(|bucket| bucket.tokens > 0.0 && is_setup_bucket(&bucket.id))
+        .collect();
+    session.sort_by(|a, b| {
+        b.tokens
+            .partial_cmp(&a.tokens)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    setup.sort_by(|a, b| {
+        b.tokens
+            .partial_cmp(&a.tokens)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if !session.is_empty() {
+        ledger_group(ui, p, "Session", &session, total, 0);
+    }
+    if !setup.is_empty() {
+        if !session.is_empty() {
+            ui.add_space(CARD_GAP);
+        }
+        ledger_group(ui, p, "Setup & rules", &setup, total, session.len());
+    }
+}
+
+fn ledger_group(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    buckets: &[&UsageBucket],
+    total: f64,
+    color_offset: usize,
+) {
+    ui.label(
+        RichText::new(title)
+            .font(theme::font_micro())
+            .color(p.fg_muted),
+    );
+    ui.add_space(4.0);
+    for (index, bucket) in buckets.iter().enumerate() {
+        let share = (bucket.tokens / total).clamp(0.0, 1.0);
+        let percent = share * 100.0;
+        let color = bucket_color(p, color_offset + index);
+        let width = ui.available_width();
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::new(width, LEDGER_ROW), Sense::hover());
+        let dot = Rect::from_center_size(
+            Pos2::new(rect.left() + 4.0, rect.top() + 12.0),
+            Vec2::splat(8.0),
+        );
+        ui.painter()
+            .rect_filled(dot, CornerRadius::same(2), color);
+        ui.painter().text(
+            Pos2::new(rect.left() + 16.0, rect.top() + 12.0),
+            Align2::LEFT_CENTER,
+            bucket_label(&bucket.id),
+            theme::font(11.5),
+            p.fg,
+        );
+        let right = format!("{} · {:.1}%", grouped(bucket.tokens), percent);
+        ui.painter().text(
+            Pos2::new(rect.right(), rect.top() + 12.0),
+            Align2::RIGHT_CENTER,
+            right,
+            theme::font_mono(11.0),
+            p.fg_muted,
+        );
+        let bar = Rect::from_min_size(
+            Pos2::new(rect.left() + 16.0, rect.top() + 24.0),
+            Vec2::new((rect.width() - 16.0).max(1.0), 3.0),
+        );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), p.over(p.bg, p.hover));
+        let filled = Rect::from_min_size(
+            bar.min,
+            Vec2::new((bar.width() * share as f32).max(2.0), bar.height()),
+        );
+        ui.painter()
+            .rect_filled(filled, CornerRadius::same(1), color);
+        let mut tip = format!(
+            "{} · {} tokens ({:.1}%)",
+            bucket_label(&bucket.id),
+            grouped(bucket.tokens),
+            percent
+        );
+        if bucket.count > 0 {
+            tip.push_str(&format!(" · {} items", bucket.count));
+        }
+        response.on_hover_text(tip);
+    }
+}
+
+fn local_ledger(ui: &mut Ui, p: &Palette, view: &View) {
+    let labels = ["User", "Assistant", "Tool calls", "System & tools"];
+    let colors = [p.green, p.primary, p.coral, p.fg_faint];
+    let total: f32 = view.split.iter().sum::<f32>().max(1.0);
+    ui.label(
+        RichText::new("Breakdown")
+            .font(theme::font_micro())
+            .color(p.fg_muted),
+    );
+    ui.add_space(4.0);
+    for (index, label) in labels.iter().enumerate() {
+        let percent = view.split[index];
+        let share = (percent / total).clamp(0.0, 1.0);
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LEDGER_ROW), Sense::hover());
+        ui.painter().rect_filled(
+            Rect::from_center_size(
+                Pos2::new(rect.left() + 4.0, rect.top() + 12.0),
+                Vec2::splat(8.0),
+            ),
+            CornerRadius::same(2),
+            colors[index],
+        );
+        ui.painter().text(
+            Pos2::new(rect.left() + 16.0, rect.top() + 12.0),
+            Align2::LEFT_CENTER,
+            *label,
+            theme::font(11.5),
+            p.fg,
+        );
+        ui.painter().text(
+            Pos2::new(rect.right(), rect.top() + 12.0),
+            Align2::RIGHT_CENTER,
+            format!("{percent:.1}%"),
+            theme::font_mono(11.0),
+            p.fg_muted,
+        );
+        let bar = Rect::from_min_size(
+            Pos2::new(rect.left() + 16.0, rect.top() + 24.0),
+            Vec2::new((rect.width() - 16.0).max(1.0), 3.0),
+        );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), p.over(p.bg, p.hover));
+        let filled = Rect::from_min_size(
+            bar.min,
+            Vec2::new((bar.width() * share).max(2.0), bar.height()),
+        );
+        ui.painter()
+            .rect_filled(filled, CornerRadius::same(1), colors[index]);
+    }
+}
+
+fn raw_modal(ctx: &egui::Context, p: &Palette, rows: &[RawRow]) -> bool {
+    let mut close = false;
+    let width = (ctx.content_rect().width() * 0.72).clamp(360.0, 720.0);
+    let height = (ctx.content_rect().height() * 0.7).clamp(320.0, 560.0);
+    let frame = egui::Frame::new()
+        .fill(p.bg)
+        .stroke(Stroke::new(theme::BORDER, p.border))
+        .corner_radius(CornerRadius::same(theme::radius::XL))
+        .inner_margin(Margin::same(16));
+    let modal = egui::Modal::new(Id::unique("context-raw-modal"))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Raw context")
+                        .font(theme::font_semibold(theme::TEXT_UI_LABEL))
+                        .color(p.fg),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::chip_button(ui, "Close", None, p).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("{} messages", rows.len()))
+                    .font(theme::font_micro())
+                    .color(p.fg_muted),
+            );
+            ui.add_space(8.0);
+            raw_messages(ui, p, rows, (height - 76.0).max(120.0));
+        });
+    close || modal.should_close()
 }
 
 fn reading(app: &RustChamber, chat: &Chat) -> Reading {

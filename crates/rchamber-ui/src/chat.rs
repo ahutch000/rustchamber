@@ -771,8 +771,8 @@ fn build_turns<'a>(messages: &[&'a Message]) -> Vec<Turn<'a>> {
                 notices: Vec::new(),
             }),
             Message::Assistant(assistant) => match turns.last_mut() {
-                Some(turn) if turn.user.is_some() => turn.steps.push(assistant.as_ref()),
-                _ => turns.push(Turn {
+                Some(turn) => turn.steps.push(assistant.as_ref()),
+                None => turns.push(Turn {
                     key: assistant.id.as_str(),
                     user: None,
                     steps: vec![assistant.as_ref()],
@@ -780,10 +780,8 @@ fn build_turns<'a>(messages: &[&'a Message]) -> Vec<Turn<'a>> {
                 }),
             },
             other => match turns.last_mut() {
-                Some(turn) if turn.user.is_some() && turn.steps.is_empty() => {
-                    turn.notices.push(other)
-                }
-                _ => turns.push(Turn {
+                Some(turn) => turn.notices.push(other),
+                None => turns.push(Turn {
                     key: other.id().unwrap_or("notice"),
                     user: None,
                     steps: Vec::new(),
@@ -1161,21 +1159,56 @@ fn fold_label(summary: &TurnSummary) -> String {
     parts.join(" · ")
 }
 
-fn command_group_end(rows: &[Activity<'_>], start: usize) -> Option<usize> {
-    let Activity::Tool(first) = rows.get(start)? else {
-        return None;
-    };
-    if !is_command_tool(first) {
-        return None;
-    }
-    let mut end = start + 1;
-    while let Some(Activity::Tool(tool)) = rows.get(end) {
-        if !is_command_tool(tool) {
-            break;
+enum ActivityItem<'a> {
+    Text(&'a str),
+    Reasoning {
+        text: &'a str,
+        streaming: bool,
+        seconds: Option<f64>,
+        index: usize,
+    },
+    Tool(&'a ToolPart),
+    Commands(Vec<&'a ToolPart>),
+}
+
+/// Collapse command tool calls into one display item, merging across reasoning
+/// rows between steps so a run of shell calls becomes one "Ran N commands" row.
+fn activity_items<'a>(rows: &[Activity<'a>], offset: usize) -> Vec<ActivityItem<'a>> {
+    let mut items: Vec<ActivityItem<'a>> = Vec::new();
+    for (row_index, row) in rows.iter().enumerate() {
+        match row {
+            Activity::Text(text) => items.push(ActivityItem::Text(text)),
+            Activity::Reasoning {
+                text,
+                streaming,
+                seconds,
+            } => items.push(ActivityItem::Reasoning {
+                text,
+                streaming: *streaming,
+                seconds: *seconds,
+                index: offset + row_index,
+            }),
+            Activity::Tool(tool) if is_command_tool(tool) => {
+                let mut merged = false;
+                for item in items.iter_mut().rev() {
+                    match item {
+                        ActivityItem::Reasoning { .. } => continue,
+                        ActivityItem::Commands(tools) => {
+                            tools.push(*tool);
+                            merged = true;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if !merged {
+                    items.push(ActivityItem::Commands(vec![*tool]));
+                }
+            }
+            Activity::Tool(tool) => items.push(ActivityItem::Tool(tool)),
         }
-        end += 1;
     }
-    (end - start > 1).then_some(end)
+    items
 }
 
 fn activity_fold(
@@ -1198,23 +1231,17 @@ fn activity_fold(
     } else {
         0
     };
-    let summary = if settled { Some(summarize(turn)) } else { None };
+    let summary = summarize(turn);
 
     ui.add_space(4.0);
-    let details = summary.as_ref().map(fold_label).unwrap_or_default();
-    let files = summary
-        .as_ref()
-        .filter(|summary| summary.files > 0)
-        .map(|summary| format!("Edited {}", count_label(summary.files, "file", "files")))
-        .unwrap_or_default();
-    let additions = summary
-        .as_ref()
-        .map(|summary| summary.additions)
-        .unwrap_or(0);
-    let deletions = summary
-        .as_ref()
-        .map(|summary| summary.deletions)
-        .unwrap_or(0);
+    let details = fold_label(&summary);
+    let files = if summary.files > 0 {
+        format!("Edited {}", count_label(summary.files, "file", "files"))
+    } else {
+        String::new()
+    };
+    let additions = summary.additions;
+    let deletions = summary.deletions;
 
     let response = fold_header(
         ui,
@@ -1237,28 +1264,12 @@ fn activity_fold(
     }
 
     let start = if hidden > 0 { hidden } else { 0 };
+    let rows = &activity[start..];
+    let items = activity_items(rows, start);
     collapsible_body(ui, id.with("rows"), open, None, |ui| {
-        let rows = &activity[start..];
-        let mut index = 0;
-        while index < rows.len() {
-            if let Some(end) = command_group_end(rows, index) {
-                let mut tools: Vec<&ToolPart> = Vec::with_capacity(end - index);
-                for row in &rows[index..end] {
-                    if let Activity::Tool(tool) = row {
-                        tools.push(*tool);
-                    }
-                }
-                if let Some(first) = tools.first() {
-                    let group_id = Id::unique(("command-group", first.id.as_str()));
-                    ui.add_space(3.0);
-                    command_group_row(ui, p, md, group_id, &tools, open_file);
-                    ui.add_space(3.0);
-                }
-                index = end;
-                continue;
-            }
-            match &rows[index] {
-                Activity::Text(text) => {
+        for item in &items {
+            match item {
+                ActivityItem::Text(text) => {
                     let cleaned = strip_system_markers(text);
                     if !cleaned.trim().is_empty() {
                         ui.add_space(4.0);
@@ -1271,28 +1282,38 @@ fn activity_fold(
                         ui.add_space(4.0);
                     }
                 }
-                Activity::Reasoning {
+                ActivityItem::Reasoning {
                     text,
                     streaming,
                     seconds,
+                    index,
                 } => {
                     reasoning_row(
                         ui,
                         p,
                         md,
-                        id.with(("reasoning", start + index)),
+                        id.with(("reasoning", *index)),
                         text,
                         *streaming,
                         *seconds,
                     );
                 }
-                Activity::Tool(tool) => {
+                ActivityItem::Tool(tool) => {
                     ui.add_space(3.0);
                     tool_row(ui, p, md, tool, open_file);
                     ui.add_space(3.0);
                 }
+                ActivityItem::Commands(tools) => {
+                    ui.add_space(3.0);
+                    if let [tool] = tools.as_slice() {
+                        tool_row(ui, p, md, tool, open_file);
+                    } else if let Some(first) = tools.first() {
+                        let group_id = Id::unique(("command-group", first.id.as_str()));
+                        command_group_row(ui, p, md, group_id, tools, open_file);
+                    }
+                    ui.add_space(3.0);
+                }
             }
-            index += 1;
         }
     });
 }
@@ -3358,30 +3379,9 @@ fn tool_row(
         .with_duration(motion::HOVER)
         .bool(ui.ctx(), response.hovered() || open);
 
-    if !is_command_tool(tool) {
-        let border = if error {
-            p.error_border
-        } else if running {
-            p.accent_border
-        } else {
-            p.border
-        };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(theme::radius::MD), p.card);
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(theme::radius::MD),
-            Stroke::new(theme::BORDER, border),
-            StrokeKind::Inside,
-        );
-    }
-
     let center = rect.center().y;
     let icon_rect = Rect::from_center_size(
-        Pos2::new(
-            rect.left() + if is_command_tool(tool) { 1.0 } else { 10.0 } + ROW_ICON * 0.5,
-            center,
-        ),
+        Pos2::new(rect.left() + 1.0 + ROW_ICON * 0.5, center),
         Vec2::splat(ROW_ICON),
     );
     if hover < 0.999 && !open {
@@ -5763,10 +5763,10 @@ mod tests {
 
         let messages = vec![&user_message, &assistant, &notice, &assistant];
         let turns = build_turns(&messages);
-        assert_eq!(turns.len(), 3);
-        assert_eq!(turns[0].steps.len(), 1);
-        assert_eq!(turns[1].notices.len(), 1);
-        assert_eq!(turns[2].steps.len(), 1);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].steps.len(), 2);
+        assert_eq!(turns[0].notices.len(), 1);
+        assert_eq!(final_step(&turns[0]), Some(1));
     }
 
     #[test]
@@ -5895,15 +5895,31 @@ mod tests {
         let rows = [
             Activity::Tool(&ok),
             Activity::Tool(&failed),
+            Activity::Reasoning {
+                text: "thinking",
+                streaming: false,
+                seconds: Some(1.0),
+            },
             Activity::Tool(&errored),
             Activity::Tool(&read),
             Activity::Tool(&ok),
         ];
-        assert_eq!(command_group_end(&rows, 0), Some(3));
-        assert_eq!(command_group_end(&rows, 1), Some(3));
-        assert_eq!(command_group_end(&rows, 2), None);
-        assert_eq!(command_group_end(&rows, 3), None);
-        assert_eq!(command_group_end(&rows, 4), None);
+        let items = activity_items(&rows, 0);
+        // Three shell calls separated only by reasoning collapse into one group;
+        // the read breaks the run, so the last command starts a new one.
+        let groups: Vec<Vec<&str>> = items
+            .iter()
+            .filter_map(|item| match item {
+                ActivityItem::Commands(tools) => {
+                    Some(tools.iter().map(|tool| tool.id.as_str()).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(groups, vec![vec!["t1", "t2", "t3"], vec!["t1"]]);
+        assert!(items
+            .iter()
+            .any(|item| matches!(item, ActivityItem::Reasoning { text, .. } if *text == "thinking")));
 
         let assistant = AssistantMessage {
             id: "a1".into(),

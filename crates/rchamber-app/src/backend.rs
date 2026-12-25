@@ -866,6 +866,18 @@ impl Inner {
                 Ok(files) => self.emit(BackendEvent::Diff { session_id, files }),
                 Err(err) => self.error("Could not load changes", err),
             },
+            Action::LoadContextUsage(session_id) => {
+                match client.context_usage(&session_id).await {
+                    Ok(usage) => self.emit(BackendEvent::ContextUsage {
+                        session_id,
+                        usage: Some(usage),
+                    }),
+                    Err(_) => self.emit(BackendEvent::ContextUsage {
+                        session_id,
+                        usage: None,
+                    }),
+                }
+            }
             Action::LoadDirectory(path) => match client.fs_list(&path).await {
                 Ok(entries) => self.emit(BackendEvent::Files { path, entries }),
                 Err(err) => self.error("Could not read directory", err),
@@ -2514,6 +2526,7 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::Permissions { .. } => "permissions",
         BackendEvent::Forms { .. } => "forms",
         BackendEvent::Diff { .. } => "diff",
+        BackendEvent::ContextUsage { .. } => "context-usage",
         BackendEvent::Vcs(_) => "vcs",
         BackendEvent::Files { .. } => "files",
         BackendEvent::FileContents { .. } => "file-contents",

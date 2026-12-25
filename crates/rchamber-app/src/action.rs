@@ -108,6 +108,7 @@ pub enum Action {
     LoadOlder(String),
     LoadSessionPreview(String),
     LoadDiff(String),
+    LoadContextUsage(String),
     LoadDirectory(String),
     LoadFile(String),
     SearchFiles(String),
@@ -214,6 +215,10 @@ pub enum BackendEvent {
     Diff {
         session_id: String,
         files: Vec<FileDiff>,
+    },
+    ContextUsage {
+        session_id: String,
+        usage: Option<Value>,
     },
     Vcs(Option<VcsInfo>),
     Files {

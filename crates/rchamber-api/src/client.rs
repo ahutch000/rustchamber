@@ -552,6 +552,13 @@ impl Client {
         .await
     }
 
+    pub async fn context_usage(&self, session: &str) -> Result<Value, ApiError> {
+        let envelope: Data<Value> = self
+            .get(&format!("/api/experimental/session/{session}/context/usage"))
+            .await?;
+        Ok(envelope.data)
+    }
+
     pub async fn shell(&self, session: &str, command: &str) -> Result<(), ApiError> {
         #[derive(Serialize)]
         struct Body<'a> {
