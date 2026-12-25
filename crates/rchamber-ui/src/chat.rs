@@ -8,8 +8,8 @@ use eframe::egui::{
     Response, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 use rchamber_api::models::{
-    AssistantMessage, Attachment, Message, ModelRef, Part, Provider, RetryInfo, ToolPart,
-    ToolState, UserMessage,
+    AssistantMessage, Attachment, FormField, FormRequest, Message, ModelRef, Part, Provider,
+    RetryInfo, ToolPart, ToolState, UserMessage,
 };
 use rchamber_app::format::{time_label, tool_detail, tool_label};
 use rchamber_app::{Action, now_ms};
@@ -417,6 +417,11 @@ fn transcript(
                 for (index, request) in pending.iter().take(2).enumerate() {
                     ui.add_space(12.0);
                     approval_card(ui, p, request, index, pending.len(), &mut approvals);
+                }
+                let forms = &chat.forms;
+                for (index, form) in forms.iter().enumerate() {
+                    ui.add_space(12.0);
+                    form_card(ui, p, form, index, forms.len(), &mut approvals);
                 }
                 tail_space(ui, session_id, area_rect, busy);
                 if pinned {
@@ -2752,10 +2757,13 @@ fn tool_row(
     open_file: &mut Option<String>,
 ) -> Rect {
     let id = Id::unique(("tool", tool.id.as_str()));
+    let status = tool_status(&tool.state);
     let mut open = ui
         .memory(|memory| memory.data.get_temp::<bool>(id.with("open")))
-        .unwrap_or(false);
-    let status = tool_status(&tool.state);
+        .unwrap_or(
+            tool.name == "question"
+                && matches!(status, ToolStatus::Running | ToolStatus::Pending),
+        );
     let error = status == ToolStatus::Error;
     let running = matches!(status, ToolStatus::Running | ToolStatus::Pending);
     let renderer = tool_renderer(ui.ctx(), &tool.name);
@@ -3034,7 +3042,18 @@ fn tool_body(
             ui.add_space(4.0);
         }
     }
-    if !output.trim().is_empty() {
+    let question = if tool.name == "question" {
+        question_text(tool)
+    } else {
+        String::new()
+    };
+    if !question.trim().is_empty() {
+        tool_output(ui, p, md, &question, id.with("question"));
+        if !output.trim().is_empty() {
+            ui.add_space(4.0);
+            tool_output(ui, p, md, &output, id.with("output"));
+        }
+    } else if !output.trim().is_empty() {
         if shell {
             output_block(ui, p, &output, id.with("output"));
         } else {
@@ -3189,6 +3208,64 @@ fn draw_diff_line(ui: &mut Ui, p: &Palette, line: &str) {
     );
 }
 
+fn question_text(tool: &ToolPart) -> String {
+    let Some(input) = tool.state.input() else {
+        return String::new();
+    };
+    let Some(items) = input.get("questions").and_then(|value| value.as_array()) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let text = |key: &str| {
+            item.get(key)
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .trim()
+        };
+        let header = text("header");
+        let question = text("question");
+        if !header.is_empty() {
+            out.push_str(&format!("**{}. {}**\n\n", index + 1, header));
+        } else {
+            out.push_str(&format!("**Question {}**\n\n", index + 1));
+        }
+        if !question.is_empty() {
+            out.push_str(question);
+            out.push('\n');
+        }
+        if item.get("multiple").and_then(|value| value.as_bool()) == Some(true) {
+            out.push_str("\n_(Multiple selections allowed)_\n");
+        }
+        if let Some(options) = item.get("options").and_then(|value| value.as_array()) {
+            for option in options {
+                let label = option
+                    .get("label")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if label.is_empty() {
+                    continue;
+                }
+                let description = option
+                    .get("description")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                out.push_str(&format!("\n- **{label}**"));
+                if !description.is_empty() {
+                    out.push_str(&format!(" — {description}"));
+                }
+            }
+        }
+        out.push('\n');
+    }
+    out.trim().to_string()
+}
+
 fn tool_input_text(tool: &ToolPart) -> String {
     if let ToolState::Streaming(stream) = &tool.state {
         return stream.input.clone();
@@ -3197,6 +3274,14 @@ fn tool_input_text(tool: &ToolPart) -> String {
         return String::new();
     };
     match tool.name.as_str() {
+        "question" => {
+            let text = question_text(tool);
+            if text.trim().is_empty() {
+                pretty(input)
+            } else {
+                text
+            }
+        }
         "bash" | "shell" => input
             .get("command")
             .and_then(|value| value.as_str())
@@ -3743,6 +3828,302 @@ pub(crate) fn approval_card(
             decision: decision.into(),
         });
     }
+}
+
+fn form_memory_string(ui: &Ui, id: Id) -> String {
+    ui.memory(|memory| memory.data.get_temp::<String>(id))
+        .unwrap_or_default()
+}
+
+fn form_memory_strings(ui: &Ui, id: Id) -> Vec<String> {
+    ui.memory(|memory| memory.data.get_temp::<Vec<String>>(id))
+        .unwrap_or_default()
+}
+
+pub(crate) fn form_card(
+    ui: &mut Ui,
+    p: &Palette,
+    form: &FormRequest,
+    index: usize,
+    total: usize,
+    actions: &mut Vec<Action>,
+) {
+    let is_question = form
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("kind"))
+        .and_then(|value| value.as_str())
+        .is_some_and(|kind| kind == "question");
+    let mut submit = false;
+    let mut dismiss = false;
+    let frame = egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(theme::BORDER, p.accent_border))
+        .corner_radius(CornerRadius::same(theme::radius::PANEL))
+        .inner_margin(Margin {
+            left: 12,
+            right: 12,
+            top: 10,
+            bottom: 10,
+        });
+    let response = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+            let (icon, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+            icons::paint(ui, Icon::MessageSquare, icon, p.primary_text);
+            let mut title = if is_question {
+                "Questions from the model".to_string()
+            } else if !form.title.trim().is_empty() {
+                form.title.clone()
+            } else {
+                "Input requested".to_string()
+            };
+            if total > 1 {
+                title.push_str(&format!(" ({}/{total})", index + 1));
+            }
+            ui.label(
+                RichText::new(title)
+                    .font(theme::font_semibold(theme::TEXT_UI_LABEL))
+                    .color(p.fg),
+            );
+        });
+        for field in form.fields.iter().filter(|field| !field.hidden) {
+            form_field(ui, p, form, field);
+        }
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+            if approval_button(ui, p, "Submit answer", "", ApprovalKind::Primary) {
+                submit = true;
+            }
+            if approval_button(ui, p, "Dismiss", "Esc", ApprovalKind::Danger) {
+                dismiss = true;
+            }
+        });
+    });
+    let rect = response.response.rect;
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
+            Vec2::new(3.0, (rect.height() - 2.0).max(0.0)),
+        ),
+        CornerRadius::same(1),
+        p.primary_text,
+    );
+    if dismiss {
+        actions.push(Action::CancelForm {
+            session_id: form.session_id.clone(),
+            form_id: form.id.clone(),
+        });
+    } else if submit {
+        actions.push(Action::ReplyForm {
+            session_id: form.session_id.clone(),
+            form_id: form.id.clone(),
+            answer: form_answer(ui, form),
+        });
+    }
+}
+
+fn form_field(ui: &mut Ui, p: &Palette, form: &FormRequest, field: &FormField) {
+    let single_id = Id::new(("form-single", form.id.as_str(), field.key.as_str()));
+    let multi_id = Id::new(("form-multi", form.id.as_str(), field.key.as_str()));
+    let text_id = Id::new(("form-text", form.id.as_str(), field.key.as_str()));
+    if let Some(title) = field.title.as_deref().filter(|text| !text.trim().is_empty()) {
+        ui.label(
+            RichText::new(title)
+                .font(theme::font_semibold(theme::TEXT_UI_LABEL))
+                .color(p.fg),
+        );
+    }
+    if let Some(description) = field
+        .description
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        ui.add(
+            egui::Label::new(
+                RichText::new(description)
+                    .font(theme::font(theme::TEXT_UI_LABEL))
+                    .color(p.fg),
+            )
+            .wrap_mode(egui::TextWrapMode::Wrap)
+            .selectable(true),
+        );
+    }
+    match field.field_type.as_str() {
+        "boolean" => {
+            let mut selected = form_memory_string(ui, single_id);
+            ui.horizontal(|ui| {
+                if ui.selectable_label(selected == "true", "Yes").clicked() {
+                    selected = "true".into();
+                }
+                if ui.selectable_label(selected == "false", "No").clicked() {
+                    selected = "false".into();
+                }
+            });
+            ui.memory_mut(|memory| memory.data.insert_temp(single_id, selected));
+        }
+        "external" => {
+            let url = field
+                .default_value
+                .as_ref()
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            if !url.is_empty() {
+                ui.label(
+                    RichText::new(url)
+                        .font(theme::font_mono(theme::TEXT_MICRO))
+                        .color(p.fg_muted),
+                );
+            }
+        }
+        "multiselect" => {
+            let mut selected = form_memory_strings(ui, multi_id);
+            for option in &field.options {
+                let active = selected.iter().any(|value| value == &option.value);
+                if ui.selectable_label(active, &option.label).clicked() {
+                    if active {
+                        selected.retain(|value| value != &option.value);
+                    } else {
+                        selected.push(option.value.clone());
+                    }
+                }
+                form_option_description(ui, p, option);
+            }
+            ui.memory_mut(|memory| memory.data.insert_temp(multi_id, selected));
+        }
+        _ => {
+            let mut selected = form_memory_string(ui, single_id);
+            for option in &field.options {
+                let active = selected == option.value;
+                if ui.selectable_label(active, &option.label).clicked() {
+                    selected = option.value.clone();
+                }
+                form_option_description(ui, p, option);
+            }
+            ui.memory_mut(|memory| memory.data.insert_temp(single_id, selected));
+        }
+    }
+    if field.custom || field.options.is_empty() {
+        let mut text = form_memory_string(ui, text_id);
+        let hint = field
+            .placeholder
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("Custom answer…");
+        let edit = egui::TextEdit::singleline(&mut text)
+            .id(text_id)
+            .hint_text(
+                RichText::new(hint)
+                    .font(theme::font(theme::TEXT_UI_LABEL))
+                    .color(p.fg_muted),
+            )
+            .font(theme::font(theme::TEXT_UI_LABEL))
+            .text_color(p.fg)
+            .desired_width(f32::INFINITY);
+        ui.add(edit);
+        ui.memory_mut(|memory| memory.data.insert_temp(text_id.clone(), text));
+    }
+}
+
+fn form_option_description(
+    ui: &mut Ui,
+    p: &Palette,
+    option: &rchamber_api::models::FormOption,
+) {
+    let Some(description) = option
+        .description
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    else {
+        return;
+    };
+    ui.scope(|ui| {
+        ui.add_space(1.0);
+        ui.horizontal(|ui| {
+            ui.add_space(22.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(description)
+                        .font(theme::font(theme::TEXT_MICRO))
+                        .color(p.fg_muted),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        });
+    });
+}
+
+fn form_answer(ui: &Ui, form: &FormRequest) -> serde_json::Value {
+    let mut answer = serde_json::Map::new();
+    for field in form.fields.iter().filter(|field| !field.hidden) {
+        let single_id = Id::new(("form-single", form.id.as_str(), field.key.as_str()));
+        let multi_id = Id::new(("form-multi", form.id.as_str(), field.key.as_str()));
+        let text_id = Id::new(("form-text", form.id.as_str(), field.key.as_str()));
+        let custom = form_memory_string(ui, text_id);
+        let custom = custom.trim();
+        let value = match field.field_type.as_str() {
+            "multiselect" => {
+                let mut selected = form_memory_strings(ui, multi_id);
+                if !custom.is_empty() && !selected.iter().any(|value| value == custom) {
+                    selected.push(custom.to_string());
+                }
+                (!selected.is_empty()).then(|| {
+                    serde_json::Value::Array(
+                        selected
+                            .into_iter()
+                            .map(serde_json::Value::String)
+                            .collect(),
+                    )
+                })
+            }
+            "boolean" => match form_memory_string(ui, single_id).as_str() {
+                "true" => Some(serde_json::Value::Bool(true)),
+                "false" => Some(serde_json::Value::Bool(false)),
+                _ => None,
+            },
+            "number" => {
+                let text = if custom.is_empty() {
+                    form_memory_string(ui, single_id)
+                } else {
+                    custom.to_string()
+                };
+                text.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map(serde_json::Value::Number)
+            }
+            "integer" => {
+                let text = if custom.is_empty() {
+                    form_memory_string(ui, single_id)
+                } else {
+                    custom.to_string()
+                };
+                text.trim()
+                    .parse::<i64>()
+                    .ok()
+                    .map(|value| serde_json::Value::Number(value.into()))
+            }
+            "external" => None,
+            _ => {
+                let selected = form_memory_string(ui, single_id);
+                if !selected.trim().is_empty() {
+                    Some(serde_json::Value::String(selected))
+                } else if !custom.is_empty() {
+                    Some(serde_json::Value::String(custom.to_string()))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(value) = value {
+            answer.insert(field.key.clone(), value);
+        }
+    }
+    serde_json::Value::Object(answer)
 }
 
 fn scroll_pill(

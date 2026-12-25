@@ -134,6 +134,7 @@ pub fn tool_label(name: &str) -> &str {
         "task" | "agent" => "Subagent",
         "todowrite" | "todo" => "Plan",
         "patch" => "Patch",
+        "question" => "Question",
         _ => name,
     }
 }
@@ -175,6 +176,14 @@ pub fn tool_detail(name: &str, input: Option<&serde_json::Value>) -> String {
         "webfetch" | "fetch" => pick(&["url"]).unwrap_or_default(),
         "websearch" | "search_web" => pick(&["query"]).unwrap_or_default(),
         "task" | "agent" => pick(&["description", "prompt", "agent"]).unwrap_or_default(),
+        "question" => input
+            .get("questions")
+            .and_then(|value| value.as_array())
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("question"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .unwrap_or_default(),
         _ => pick(&["description", "command", "query", "path", "file", "url"]).unwrap_or_default(),
     }
 }

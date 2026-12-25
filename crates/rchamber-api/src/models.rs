@@ -376,6 +376,50 @@ pub struct PermissionRequest {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FormOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FormField {
+    pub key: String,
+    #[serde(rename = "type", default)]
+    pub field_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub custom: bool,
+    #[serde(default)]
+    pub options: Vec<FormOption>,
+    #[serde(rename = "default", default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormRequest {
+    pub id: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    #[serde(default)]
+    pub title: String,
+    pub metadata: Option<Value>,
+    #[serde(default)]
+    pub fields: Vec<FormField>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct VcsInfo {
     pub provider: Option<String>,
     pub branch: Option<VcsBranch>,

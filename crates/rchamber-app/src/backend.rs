@@ -770,6 +770,30 @@ impl Inner {
                 }
                 Err(err) => self.error("Could not answer permission", err),
             },
+            Action::ReplyForm {
+                session_id,
+                form_id,
+                answer,
+            } => match client.reply_form(&session_id, &form_id, &answer).await {
+                Ok(()) => {
+                    self.emit(BackendEvent::Live(LiveEvent::FormReplied {
+                        session_id,
+                        form_id,
+                    }));
+                }
+                Err(err) => self.error("Could not submit answer", err),
+            },
+            Action::CancelForm { session_id, form_id } => {
+                match client.cancel_form(&session_id, &form_id, None).await {
+                    Ok(()) => {
+                        self.emit(BackendEvent::Live(LiveEvent::FormReplied {
+                            session_id,
+                            form_id,
+                        }));
+                    }
+                    Err(err) => self.error("Could not dismiss question", err),
+                }
+            }
             Action::SetWorkspace(directory) => {
                 if self.config.ssh.is_some() {
                     self.emit(BackendEvent::Toast {
@@ -1463,8 +1487,10 @@ impl Inner {
         }
         let messages = client.messages_page(&id, 100);
         let permissions = client.pending_permissions(&id);
+        let forms = client.pending_forms(&id);
         let diff = client.session_diff(&id);
-        let (messages, permissions, diff) = tokio::join!(messages, permissions, diff);
+        let (messages, permissions, forms, diff) =
+            tokio::join!(messages, permissions, forms, diff);
         match messages {
             Ok(page) => {
                 self.cursors
@@ -1482,6 +1508,13 @@ impl Inner {
                 requests,
             }),
             Err(err) => self.error("Could not load permissions", err),
+        }
+        match forms {
+            Ok(forms) => self.emit(BackendEvent::Forms {
+                session_id: id.clone(),
+                forms,
+            }),
+            Err(err) => self.error("Could not load questions", err),
         }
         match diff {
             Ok(files) => self.emit(BackendEvent::Diff {
@@ -2459,6 +2492,7 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::SessionViewed { .. } => "session-viewed",
         BackendEvent::SessionPreview { .. } => "session-preview",
         BackendEvent::Permissions { .. } => "permissions",
+        BackendEvent::Forms { .. } => "forms",
         BackendEvent::Diff { .. } => "diff",
         BackendEvent::Vcs(_) => "vcs",
         BackendEvent::Files { .. } => "files",

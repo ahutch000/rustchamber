@@ -182,6 +182,22 @@ pub fn read(event: &RawEvent) -> LiveEvent {
             session_id: string(data, "sessionID").unwrap_or_default(),
             request_id: string(data, "requestID").unwrap_or_default(),
         },
+        "form.created" => match data.get("form") {
+            Some(form) => match serde_json::from_value::<rchamber_api::models::FormRequest>(
+                form.clone(),
+            ) {
+                Ok(request) => LiveEvent::FormAsked(request),
+                Err(err) => {
+                    tracing::warn!(%err, "could not parse form request");
+                    LiveEvent::Unknown
+                }
+            },
+            None => LiveEvent::Unknown,
+        },
+        "form.replied" | "form.cancelled" => LiveEvent::FormReplied {
+            session_id: string(data, "sessionID").unwrap_or_default(),
+            form_id: string(data, "id").unwrap_or_default(),
+        },
         "session.inbox.delivered" => LiveEvent::InboxDelivered {
             session_id: string(data, "sessionID").unwrap_or_default(),
         },

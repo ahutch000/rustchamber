@@ -36,6 +36,7 @@ pub struct Chat {
     pub awaiting_permission: bool,
     pub draft: String,
     pub pending: Vec<PermissionRequest>,
+    pub forms: Vec<rchamber_api::models::FormRequest>,
     pub diff: Vec<FileDiff>,
     pub inbox: Vec<serde_json::Value>,
     pub error: Option<String>,
@@ -59,6 +60,7 @@ impl Chat {
             awaiting_permission: false,
             draft: String::new(),
             pending: Vec::new(),
+            forms: Vec::new(),
             diff: Vec::new(),
             inbox: Vec::new(),
             error: None,
@@ -548,6 +550,13 @@ impl AppModel {
                 {
                     chat.awaiting_permission = !requests.is_empty();
                     chat.pending = requests;
+                }
+            }
+            BackendEvent::Forms { session_id, forms } => {
+                if let Some(chat) = &mut self.active
+                    && chat.session.id == session_id
+                {
+                    chat.forms = forms;
                 }
             }
             BackendEvent::Diff { session_id, files } => {
@@ -1120,6 +1129,28 @@ impl AppModel {
                 if let Some(chat) = self.active.as_mut().filter(|c| c.session.id == session_id) {
                     chat.pending.retain(|p| p.id != request_id);
                     chat.awaiting_permission = !chat.pending.is_empty();
+                }
+            }
+            LiveEvent::FormAsked(request) => {
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|chat| chat.session.id == request.session_id)
+                {
+                    if let Some(chat) = &mut self.active
+                        && !chat.forms.iter().any(|f| f.id == request.id)
+                    {
+                        chat.forms.push(request);
+                    }
+                    self.toast(ToastKind::Warning, "The model asked a question");
+                }
+            }
+            LiveEvent::FormReplied {
+                session_id,
+                form_id,
+            } => {
+                if let Some(chat) = self.active.as_mut().filter(|c| c.session.id == session_id) {
+                    chat.forms.retain(|f| f.id != form_id);
                 }
             }
             LiveEvent::MessagesDirty { session_id } => {

@@ -611,6 +611,55 @@ impl Client {
         Ok(envelope.data)
     }
 
+    pub async fn pending_forms(
+        &self,
+        session: &str,
+    ) -> Result<Vec<crate::models::FormRequest>, ApiError> {
+        let envelope: Data<Vec<crate::models::FormRequest>> =
+            self.get(&format!("/api/session/{session}/form")).await?;
+        Ok(envelope.data)
+    }
+
+    pub async fn reply_form(
+        &self,
+        session: &str,
+        form: &str,
+        answer: &Value,
+    ) -> Result<(), ApiError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            answer: &'a Value,
+        }
+        self.post_optional(
+            &format!("/api/session/{session}/form/{form}/reply"),
+            &Body { answer },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn cancel_form(
+        &self,
+        session: &str,
+        form: &str,
+        message: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let mut request = self.request(
+            reqwest::Method::DELETE,
+            &format!("/api/session/{session}/form/{form}"),
+        );
+        if let Some(message) = message.filter(|text| !text.trim().is_empty()) {
+            request = request.query(&[("message", message)]);
+        }
+        let response = request.send().await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(parse_error(status.as_u16(), &body))
+    }
+
     pub async fn inbox(&self, session: &str) -> Result<Vec<Value>, ApiError> {
         let envelope: Data<Vec<Value>> = self.get(&format!("/api/session/{session}/inbox")).await?;
         Ok(envelope.data)

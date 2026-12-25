@@ -91,6 +91,15 @@ pub enum Action {
         request_id: String,
         decision: String,
     },
+    ReplyForm {
+        session_id: String,
+        form_id: String,
+        answer: Value,
+    },
+    CancelForm {
+        session_id: String,
+        form_id: String,
+    },
     SetWorkspace(String),
     LoadOlder(String),
     LoadSessionPreview(String),
@@ -193,6 +202,10 @@ pub enum BackendEvent {
     Permissions {
         session_id: String,
         requests: Vec<PermissionRequest>,
+    },
+    Forms {
+        session_id: String,
+        forms: Vec<rchamber_api::models::FormRequest>,
     },
     Diff {
         session_id: String,
@@ -420,6 +433,11 @@ pub enum LiveEvent {
     PermissionReplied {
         session_id: String,
         request_id: String,
+    },
+    FormAsked(rchamber_api::models::FormRequest),
+    FormReplied {
+        session_id: String,
+        form_id: String,
     },
     MessagesDirty {
         session_id: String,
