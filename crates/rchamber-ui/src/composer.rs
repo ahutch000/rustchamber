@@ -47,10 +47,8 @@ const SHIELD_RESERVE: f32 = 142.0;
 const SEND_RESERVE: f32 = 96.0;
 const LABEL_MAX_WIDTH: f32 = 900.0;
 const FLIP_LABEL_CAP: f32 = 96.0;
-const THINK_LABEL_CAP: f32 = 96.0;
 const AGENT_CHROME: f32 = 24.0;
 const MODEL_CHROME: f32 = 36.0;
-const EFFORT_CHROME: f32 = 24.0;
 const MODEL_LABEL_MIN: f32 = 420.0;
 
 const MODEL_ROW: f32 = 31.0;
@@ -1605,33 +1603,20 @@ fn popover_frame(p: &Palette) -> egui::Frame {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FooterCaps {
     agent: f32,
-    effort: f32,
     model: f32,
 }
 
-fn footer_caps(available: f32, agent_text: f32, effort_text: Option<f32>) -> FooterCaps {
+fn footer_caps(available: f32, agent_text: f32) -> FooterCaps {
     let mut agent = agent_text.clamp(0.0, FLIP_LABEL_CAP - AGENT_CHROME);
-    let mut effort = effort_text
-        .map(|width| width.clamp(0.0, THINK_LABEL_CAP - EFFORT_CHROME))
-        .unwrap_or(0.0);
-    let effort_chrome = if effort_text.is_some() {
-        EFFORT_CHROME
-    } else {
-        0.0
-    };
-    let fixed =
-        FOOTER_BUTTON + FOOTER_GROUP_GAP * 3.0 + AGENT_CHROME + MODEL_CHROME + effort_chrome;
-    let mut room = available - fixed - agent - effort;
+    let fixed = FOOTER_BUTTON + FOOTER_GROUP_GAP * 3.0 + AGENT_CHROME + MODEL_CHROME;
+    let mut room = available - fixed - agent;
     if room < MODEL_LABEL_MIN {
         let need = MODEL_LABEL_MIN - room;
-        let taken = need.min(effort);
-        effort -= taken;
-        agent -= (need - taken).min(agent).max(0.0);
-        room = available - fixed - agent - effort;
+        agent -= need.min(agent).max(0.0);
+        room = available - fixed - agent;
     }
     FooterCaps {
         agent,
-        effort,
         model: room.clamp(0.0, LABEL_MAX_WIDTH),
     }
 }
@@ -1757,21 +1742,16 @@ fn composer_footer(
                 let caps = if compact {
                     FooterCaps {
                         agent: 0.0,
-                        effort: 0.0,
                         model: right_space,
                     }
                 } else {
                     footer_caps(
                         right_space,
                         text_width(ui, &agent_label(app), theme::font_mono(11.5)),
-                        // Effort now rides in the model label ("model/effort");
-                        // reserve only the icon chrome for the picker button.
-                        effort_label(app).map(|_| 0.0),
                     )
                 };
                 model_control(ui, app, p, home, actions, caps.model, text_id);
                 agent_control(ui, app, p, home, actions, caps.agent);
-                thinking_control(ui, app, p, home, actions, caps.effort, text_id);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(FOOTER_GROUP_GAP, 0.0);
                     match composer_action_buttons(ui, p, can_send, busy, compact) {
@@ -2231,6 +2211,30 @@ fn model_control(
                         ui.add_space(12.0);
                     }
                 });
+            let has_variants = current_model(app)
+                .and_then(|reference| {
+                    app.model
+                        .model_for(&reference)
+                        .map(|entry| !entry.variants.is_empty())
+                })
+                .unwrap_or(false);
+            if has_variants {
+                ui.add_space(4.0);
+                widgets::hline(ui, p, 10.0);
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Effort")
+                            .font(theme::font_medium(theme::TEXT_META))
+                            .color(p.fg_muted),
+                    );
+                    ui.add_space(2.0);
+                    model_effort_chips(ui, app, p, home, actions);
+                });
+                ui.add_space(6.0);
+            }
         },
     );
     if name_response.clicked() {
@@ -2253,6 +2257,44 @@ fn model_control(
     }
     if was_open && !app.ui.model_menu {
         ui.ctx().memory_mut(|memory| memory.request_focus(text_id));
+    }
+}
+
+fn model_effort_chips(
+    ui: &mut Ui,
+    app: &mut RustChamber,
+    p: &Palette,
+    home: bool,
+    actions: &mut Vec<Action>,
+) {
+    let Some(reference) = current_model(app) else {
+        return;
+    };
+    let variants: Vec<String> = app
+        .model
+        .model_for(&reference)
+        .map(|entry| entry.variants.iter().map(|variant| variant.id.clone()).collect())
+        .unwrap_or_default();
+    if variants.is_empty() {
+        return;
+    }
+    let current = reference.variant.clone();
+    let is_default = current
+        .as_deref()
+        .is_none_or(|value| value.is_empty() || value == "default");
+    let mut chosen: Option<Option<String>> = None;
+    if widgets::chip(ui, "Default", None, is_default, p).clicked() {
+        chosen = Some(None);
+    }
+    for variant in &variants {
+        let selected = current.as_deref() == Some(variant.as_str());
+        let label = display_effort(Some(variant));
+        if widgets::chip(ui, &label, None, selected, p).clicked() {
+            chosen = Some(Some(variant.clone()));
+        }
+    }
+    if let Some(variant) = chosen {
+        select_model(app, ModelRef { variant, ..reference }, home, actions);
     }
 }
 
@@ -2483,60 +2525,6 @@ fn display_effort(variant: Option<&str>) -> String {
     }
 }
 
-fn thinking_control(
-    ui: &mut Ui,
-    app: &mut RustChamber,
-    p: &Palette,
-    home: bool,
-    actions: &mut Vec<Action>,
-    max_width: f32,
-    text_id: Id,
-) {
-    let model = current_model(app);
-    let Some(entry) = model
-        .as_ref()
-        .and_then(|reference| app.model.model_for(reference))
-    else {
-        return;
-    };
-    let variants: Vec<String> = entry
-        .variants
-        .iter()
-        .map(|variant| variant.id.clone())
-        .collect();
-    if variants.is_empty() {
-        return;
-    }
-    let current = model
-        .as_ref()
-        .and_then(|reference| reference.variant.clone());
-    let active = current
-        .as_deref()
-        .is_some_and(|value| !value.is_empty() && value != "default");
-    let tint = if active { p.primary_text } else { p.fg_muted };
-    let trigger = icon_label_button(
-        ui,
-        Icon::Spark,
-        &display_effort(current.as_deref()),
-        tint,
-        tint,
-        p,
-        max_width,
-    )
-    .on_hover_text(format!("Effort: {}", display_effort(current.as_deref())));
-    thinking_menu(
-        ui,
-        app,
-        p,
-        &trigger,
-        &variants,
-        current.as_deref(),
-        home,
-        actions,
-        text_id,
-    );
-}
-
 fn favorite_key(provider: &str, id: &str) -> String {
     format!("{provider}/{id}")
 }
@@ -2755,118 +2743,6 @@ fn select_model(app: &mut RustChamber, reference: ModelRef, home: bool, actions:
     }
 }
 
-fn thinking_menu(
-    ui: &mut Ui,
-    app: &mut RustChamber,
-    p: &Palette,
-    trigger: &Response,
-    variants: &[String],
-    current: Option<&str>,
-    home: bool,
-    actions: &mut Vec<Action>,
-    text_id: Id,
-) {
-    let id = Id::unique("variant-menu");
-    if std::env::var_os("RCHAMBER_DEBUG_THINK").is_some() {
-        ui.memory_mut(|memory| memory.data.insert_temp(id, true));
-    }
-    let mut open = ui
-        .memory(|memory| memory.data.get_temp::<bool>(id))
-        .unwrap_or(false);
-    let had_open = open;
-    let is_default = current.is_none_or(|value| value.is_empty() || value == "default");
-    let mut items: Vec<Response> = Vec::new();
-    if open {
-        let mut held = true;
-        let mut close = false;
-        let width = thinking_menu_width(ui, variants);
-        egui::Popup::from_response(trigger)
-            .id(id)
-            .open_bool(&mut held)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .align(egui::RectAlign::TOP_END)
-            .align_alternatives(&[])
-            .gap(POPUP_GAP)
-            .frame(popover_frame(p))
-            .show(|ui| {
-                ui.set_width(width);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                menu_section(ui, "Thinking", p);
-                let default_item =
-                    widgets::menu_item_ex(ui, "Default", None, None, is_default, true, p);
-                if default_item.clicked() {
-                    if let Some(reference) = current_model(app) {
-                        select_model(
-                            app,
-                            ModelRef {
-                                variant: None,
-                                ..reference
-                            },
-                            home,
-                            actions,
-                        );
-                    }
-                    close = true;
-                }
-                items.push(default_item);
-                ui.add_space(2.0);
-                widgets::hline(ui, p, 4.0);
-                ui.add_space(2.0);
-                for variant in variants {
-                    let selected = current == Some(variant.as_str());
-                    let label = display_effort(Some(variant));
-                    let item = widgets::menu_item_ex(ui, &label, None, None, selected, true, p);
-                    if item.clicked() {
-                        if let Some(reference) = current_model(app) {
-                            select_model(
-                                app,
-                                ModelRef {
-                                    variant: Some(variant.clone()),
-                                    ..reference
-                                },
-                                home,
-                                actions,
-                            );
-                        }
-                        close = true;
-                    }
-                    items.push(item);
-                }
-            });
-        if !held {
-            open = false;
-        }
-        if close {
-            open = false;
-        }
-    }
-    menu_nav_focus(ui.ctx(), id, open, &items);
-    if trigger.clicked() {
-        open = !open;
-    }
-    if !open {
-        clear_variant_nav(ui.ctx(), id);
-        if had_open {
-            ui.ctx().memory_mut(|memory| memory.request_focus(text_id));
-        }
-    }
-    ui.memory_mut(|memory| memory.data.insert_temp(id, open));
-}
-
-fn clear_variant_nav(ctx: &egui::Context, id: Id) {
-    let focused = ctx.memory(|memory| memory.focused());
-    let ids = ctx.data(|data| data.get_temp::<Vec<Id>>(id.with("nav-items")));
-    if let (Some(focused), Some(ids)) = (focused, ids)
-        && ids.contains(&focused)
-    {
-        ctx.memory_mut(|memory| memory.surrender_focus(focused));
-    }
-    ctx.data_mut(|data| {
-        data.remove::<Vec<Id>>(id.with("nav-items"));
-        data.remove::<usize>(id.with("nav-index"));
-    });
-}
-
 fn menu_section(ui: &mut Ui, text: &str, p: &Palette) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -2874,23 +2750,6 @@ fn menu_section(ui: &mut Ui, text: &str, p: &Palette) {
         widgets::section_label(ui, text, p);
     });
     ui.add_space(2.0);
-}
-
-fn thinking_menu_width(ui: &Ui, variants: &[String]) -> f32 {
-    let widest = std::iter::once("Default".to_string())
-        .chain(variants.iter().map(|variant| display_effort(Some(variant))))
-        .map(|label| {
-            ui.painter()
-                .layout_no_wrap(
-                    label,
-                    theme::font(theme::TEXT_UI_LABEL),
-                    Color32::PLACEHOLDER,
-                )
-                .size()
-                .x
-        })
-        .fold(0.0f32, f32::max);
-    (widest + 56.0).max(128.0)
 }
 
 struct QueueEntry<'a> {
@@ -4407,43 +4266,35 @@ mod tests {
     fn footer_caps_never_overlap_at_narrow_widths() {
         for available in [160.0f32, 220.0, 300.0, 390.0, 470.0, 630.0, 900.0] {
             for agent in [24.0f32, 57.0, 96.0] {
-                for effort in [None, Some(26.0f32), Some(96.0)] {
-                    let caps = footer_caps(available, agent, effort);
-                    let effort_chrome = if effort.is_some() { EFFORT_CHROME } else { 0.0 };
-                    let total = FOOTER_BUTTON
-                        + FOOTER_GROUP_GAP * 3.0
-                        + caps.agent
-                        + AGENT_CHROME
-                        + caps.model
-                        + MODEL_CHROME
-                        + caps.effort
-                        + effort_chrome;
-                    assert!(
-                        total <= available + 0.01,
-                        "available {available} agent {agent} effort {effort:?} total {total}"
-                    );
-                    assert!(caps.model >= 0.0);
-                }
+                let caps = footer_caps(available, agent);
+                let total = FOOTER_BUTTON
+                    + FOOTER_GROUP_GAP * 3.0
+                    + caps.agent
+                    + AGENT_CHROME
+                    + caps.model
+                    + MODEL_CHROME;
+                assert!(
+                    total <= available + 0.01,
+                    "available {available} agent {agent} total {total}"
+                );
+                assert!(caps.model >= 0.0);
             }
         }
     }
 
     #[test]
-    fn footer_caps_truncate_the_model_before_the_effort() {
-        let wide = footer_caps(630.0, 33.0, Some(26.0));
-        assert_eq!(wide.model, LABEL_MAX_WIDTH);
+    fn footer_caps_give_the_model_the_freed_effort_room() {
+        let wide = footer_caps(630.0, 33.0);
+        assert_eq!(wide.model, 483.0);
         assert_eq!(wide.agent, 33.0);
-        assert_eq!(wide.effort, 26.0);
 
-        let narrow = footer_caps(470.0, 96.0, Some(96.0));
-        assert!(narrow.model >= MODEL_LABEL_MIN - 0.01);
-        assert!(narrow.effort < 96.0);
-        assert_eq!(narrow.agent, FLIP_LABEL_CAP - AGENT_CHROME);
+        let narrow = footer_caps(470.0, 96.0);
+        assert_eq!(narrow.model, 356.0);
+        assert_eq!(narrow.agent, 0.0);
 
-        let tiny = footer_caps(220.0, 96.0, Some(96.0));
-        assert_eq!(tiny.model, MODEL_LABEL_MIN);
-        assert!(tiny.agent < FLIP_LABEL_CAP - AGENT_CHROME);
-        assert_eq!(tiny.effort, 0.0);
+        let tiny = footer_caps(220.0, 96.0);
+        assert_eq!(tiny.model, 106.0);
+        assert_eq!(tiny.agent, 0.0);
     }
 
     #[test]
