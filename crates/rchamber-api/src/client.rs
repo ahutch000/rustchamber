@@ -572,6 +572,15 @@ impl Client {
         Ok(())
     }
 
+    pub async fn background_session(&self, session: &str) -> Result<(), ApiError> {
+        self.send_optional(self.request(
+            reqwest::Method::POST,
+            &format!("/api/session/{session}/background"),
+        ))
+        .await?;
+        Ok(())
+    }
+
     pub async fn interrupt(&self, session: &str) -> Result<(), ApiError> {
         self.send_optional(self.request(
             reqwest::Method::POST,

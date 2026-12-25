@@ -76,7 +76,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     let area_rect = ui.max_rect();
     app.md.scale = app.settings.appearance.chat_scale;
     set_tool_renderers(ui.ctx(), tool_renderers(app));
-    set_message_actions(ui.ctx(), message_actions(app));
+    set_message_actions(ui.ctx(), message_actions(app, &session_id));
     let host = block_host(app, &session_id);
     crate::blocks::set_host(ui.ctx(), host);
 
@@ -97,9 +97,10 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
 struct MessageActionSlot {
     actions: Vec<(String, String, String)>,
     sender: rchamber_app::ActionSink,
+    session_id: Option<String>,
 }
 
-fn message_actions(app: &RustChamber) -> MessageActionSlot {
+fn message_actions(app: &RustChamber, session_id: &str) -> MessageActionSlot {
     let actions = app
         .model
         .extensions
@@ -124,11 +125,77 @@ fn message_actions(app: &RustChamber) -> MessageActionSlot {
     MessageActionSlot {
         actions,
         sender: app.backend.sink(),
+        session_id: Some(session_id.to_string()),
     }
 }
 
 fn set_message_actions(ctx: &egui::Context, slot: MessageActionSlot) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique("message-actions"), slot));
+}
+
+fn message_action_slot(ui: &Ui) -> Option<MessageActionSlot> {
+    ui.ctx()
+        .data(|data| data.get_temp::<MessageActionSlot>(egui::Id::unique("message-actions")))
+        .filter(|slot| {
+            slot.session_id
+                .as_deref()
+                .is_some_and(|session_id| !session_id.is_empty())
+        })
+}
+
+/// The "Background" pill OpenCode shows on a running foreground shell: clicking
+/// it moves the session's blocking tools to background observation.
+fn paint_background_button(
+    ui: &mut Ui,
+    p: &Palette,
+    id: Id,
+    right: f32,
+    center_y: f32,
+    slot: &MessageActionSlot,
+) -> (Rect, bool) {
+    let galley = ui.painter().layout_no_wrap(
+        "Background".to_string(),
+        theme::font_mono(11.0),
+        p.fg_muted,
+    );
+    let size = Vec2::new(galley.size().x + 34.0, 20.0);
+    let rect = Rect::from_min_size(Pos2::new(right - size.x, center_y - size.y * 0.5), size);
+    let response = ui
+        .interact(rect, id.with("background"), Sense::click())
+        .on_hover_text("Move to background");
+    crate::widgets::pointer(ui, &response);
+    let fill = if response.hovered() {
+        p.hover
+    } else {
+        p.card
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(theme::radius::SM), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(theme::radius::SM),
+        Stroke::new(theme::BORDER, p.border),
+        StrokeKind::Inside,
+    );
+    icons::paint(
+        ui,
+        Icon::Move,
+        Rect::from_center_size(Pos2::new(rect.left() + 12.0, center_y), Vec2::splat(11.0)),
+        if response.hovered() { p.fg } else { p.fg_muted },
+    );
+    ui.painter().galley(
+        Pos2::new(rect.left() + 19.0, center_y - galley.size().y * 0.5),
+        galley,
+        if response.hovered() { p.fg } else { p.fg_muted },
+    );
+    let clicked = response.clicked();
+    if clicked
+        && let Some(session_id) = &slot.session_id
+    {
+        slot.sender
+            .send(rchamber_app::Action::BackgroundSession(session_id.clone()));
+    }
+    (rect, clicked)
 }
 
 fn assistant_text(assistant: &AssistantMessage) -> String {
@@ -844,13 +911,14 @@ fn turn_text(turn: &Turn<'_>) -> String {
     for step in &turn.steps {
         for part in &step.content {
             if let Part::Text(text) = part {
-                if text.text.trim().is_empty() {
+                let cleaned = strip_system_markers(&text.text);
+                if cleaned.trim().is_empty() {
                     continue;
                 }
                 if !out.is_empty() {
                     out.push_str("\n\n");
                 }
-                out.push_str(&text.text);
+                out.push_str(&cleaned);
             }
         }
     }
@@ -1514,6 +1582,10 @@ fn command_group_row(
         );
     }
 
+    if running && !open {
+        motion::paint_spinner(ui, icon_rect.center(), ROW_ICON + 6.0, p.primary);
+    }
+
     let mut x = icon_rect.right() + 7.0;
     let title = ui.painter().layout_no_wrap(
         command_count_label(count),
@@ -1544,7 +1616,16 @@ fn command_group_row(
         Pos2::new(rect.right() - 10.0 - 6.0, center),
         Vec2::splat(12.0),
     );
-    if running {
+    let background_slot = message_action_slot(ui);
+    let show_background = running && !open && background_slot.is_some();
+    let mut background_clicked = false;
+    if show_background {
+        let slot = background_slot.as_ref().expect("background slot checked above");
+        let (pill, clicked) =
+            paint_background_button(ui, p, id, rect.right() - ROW_PAD_END, center, slot);
+        background_clicked = clicked;
+        busy_dots(ui, Pos2::new(pill.left() - 28.0, center), p.primary);
+    } else if running {
         busy_dots(ui, Pos2::new(check.left() - 16.0, center), p.primary);
     } else if errors > 0 {
         icons::paint(ui, Icon::Warning, check, p.error_text);
@@ -1552,7 +1633,7 @@ fn command_group_row(
         icons::paint(ui, Icon::Check, check, p.green);
     }
 
-    if response.clicked() {
+    if response.clicked() && !background_clicked {
         open = !open;
         ui.memory_mut(|memory| memory.data.insert_temp(id.with("open"), open));
     }
@@ -1594,7 +1675,19 @@ fn user_markdown(ui: &mut Ui, md: &mut Markdown, text: &str, id: Id, p: &Palette
 
 /// Tags the server/harness injects into message text for the model; they are
 /// not part of the conversation a reader should see.
-const SYSTEM_MARKER_TAGS: &[&str] = &["system-update", "system-reminder", "dcp-system-reminder"];
+const SYSTEM_MARKER_TAGS: &[&str] = &[
+    "system-update",
+    "system-reminder",
+    "dcp-system-reminder",
+    "conversation-checkpoint",
+];
+
+fn is_system_marker_tag(name: &str) -> bool {
+    SYSTEM_MARKER_TAGS.contains(&name)
+        || name.contains("checkpoint")
+        || name.ends_with("-reminder")
+        || name.starts_with("dcp-")
+}
 
 /// A `<background-result>` block injected when a background shell/subagent finishes.
 #[derive(Debug, Clone, PartialEq)]
@@ -1688,16 +1781,19 @@ fn parse_background_result(text: &str) -> Option<BackgroundResult> {
 }
 
 fn strip_system_markers(text: &str) -> String {
-    if !SYSTEM_MARKER_TAGS
-        .iter()
-        .any(|tag| text.contains(tag))
+    if !text.contains("checkpoint")
+        && !text.contains("-reminder")
+        && !text.contains("system-update")
+        && !text.contains("dcp-")
     {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('<') {
-        let after = &rest[start + 1..];
+        let double_open = rest[start + 1..].starts_with('<');
+        let tag_start = if double_open { start + 1 } else { start };
+        let after = &rest[tag_start + 1..];
         let (closing, name_src) = match after.strip_prefix('/') {
             Some(inner) => (true, inner),
             None => (false, after),
@@ -1706,27 +1802,40 @@ fn strip_system_markers(text: &str) -> String {
             .find(|ch: char| ch == '>' || ch == '/' || ch.is_whitespace())
             .unwrap_or(name_src.len());
         let name = &name_src[..name_end];
-        if !SYSTEM_MARKER_TAGS.contains(&name) {
+        if !is_system_marker_tag(name) {
             out.push('<');
             rest = &rest[start + 1..];
             continue;
         }
         out.push_str(&rest[..start]);
-        let body = &rest[start..];
+        let body = &rest[tag_start..];
         if closing {
             match body.find('>') {
                 Some(end) => rest = &body[end + 1..],
-                None => break,
+                None => {
+                    rest = "";
+                    break;
+                }
             }
         } else {
             let close_pat = format!("</{name}>");
             match body.find(&close_pat) {
                 Some(end) => rest = &body[end + close_pat.len()..],
+                None if name.contains("checkpoint") => {
+                    rest = "";
+                    break;
+                }
                 None => match body.find('>') {
                     Some(end) => rest = &body[end + 1..],
-                    None => break,
+                    None => {
+                        rest = "";
+                        break;
+                    }
                 },
             }
+        }
+        if (double_open || closing) && rest.starts_with('>') {
+            rest = &rest[1..];
         }
         if let Some(stripped) = rest.strip_prefix("\r\n") {
             rest = stripped;
@@ -2523,6 +2632,8 @@ fn reasoning_row(
     streaming: bool,
     seconds: Option<f64>,
 ) {
+    let cleaned = strip_system_markers(text);
+    let text: &str = &cleaned;
     let touched = ui
         .memory(|memory| memory.data.get_temp::<bool>(id.with("touched")))
         .unwrap_or(false);
@@ -2827,7 +2938,8 @@ fn notice_row(ui: &mut Ui, p: &Palette, md: &mut Markdown, message: &Message) {
         text,
         accent,
     } = notice_content(p, message);
-    let Some(title) = title else {
+    let title = title.map(|title| strip_system_markers(&title).trim().to_string());
+    let Some(title) = title.filter(|title| !title.is_empty()) else {
         return;
     };
     if text.is_none() {
@@ -2936,6 +3048,10 @@ fn shell_row(ui: &mut Ui, p: &Palette, shell: &rchamber_api::models::ShellMessag
         );
     }
 
+    if running && !open {
+        motion::paint_spinner(ui, icon_rect.center(), ROW_ICON + 6.0, p.primary);
+    }
+
     let title = ui.painter().layout_no_wrap(
         "Shell".to_string(),
         theme::font_medium(ROW_TITLE),
@@ -2951,6 +3067,14 @@ fn shell_row(ui: &mut Ui, p: &Palette, shell: &rchamber_api::models::ShellMessag
     x += title_width;
 
     let mut right = rect.right() - ROW_PAD_END;
+    let background_slot = message_action_slot(ui);
+    let mut background_clicked = false;
+    if running && let Some(slot) = &background_slot {
+        let (pill, clicked) =
+            paint_background_button(ui, p, id, right, center, slot);
+        background_clicked = clicked;
+        right = pill.left() - 8.0;
+    }
     let status = shell
         .exit
         .as_ref()
@@ -3004,7 +3128,7 @@ fn shell_row(ui: &mut Ui, p: &Palette, shell: &rchamber_api::models::ShellMessag
             );
     }
 
-    if response.clicked() {
+    if response.clicked() && !background_clicked {
         open = !open;
         ui.memory_mut(|memory| memory.data.insert_temp(id.with("open"), open));
     }
@@ -3413,6 +3537,10 @@ fn tool_row(
         );
     }
 
+    if running && is_command_tool(tool) && !open {
+        motion::paint_spinner(ui, icon_rect.center(), ROW_ICON + 6.0, p.primary);
+    }
+
     let title_color = if error { p.error_text } else { p.tool_title };
     let title = renderer
         .as_ref()
@@ -3466,15 +3594,30 @@ fn tool_row(
         Vec2::splat(12.0),
     );
     let status_ink = if error { p.error_text } else { p.green };
-    if running {
-        busy_dots(ui, Pos2::new(check.left() - 16.0, center), p.primary);
-    } else if error {
-        icons::paint(ui, Icon::Warning, check, status_ink);
-    } else if status == ToolStatus::Done {
-        icons::paint(ui, Icon::Check, check, status_ink);
+    let background_slot = message_action_slot(ui);
+    let show_background = running
+        && is_command_tool(tool)
+        && !tool_is_background(tool)
+        && background_slot.is_some();
+    let mut action_clicked = false;
+    let mut right;
+    if show_background {
+        let slot = background_slot.as_ref().expect("background slot checked above");
+        let (pill, clicked) =
+            paint_background_button(ui, p, id, rect.right() - ROW_PAD_END, center, slot);
+        action_clicked = clicked;
+        busy_dots(ui, Pos2::new(pill.left() - 28.0, center), p.primary);
+        right = pill.left() - 8.0;
+    } else {
+        if running {
+            busy_dots(ui, Pos2::new(check.left() - 16.0, center), p.primary);
+        } else if error {
+            icons::paint(ui, Icon::Warning, check, status_ink);
+        } else if status == ToolStatus::Done {
+            icons::paint(ui, Icon::Check, check, status_ink);
+        }
+        right = check.left() - 6.0;
     }
-
-    let mut right = check.left() - 6.0;
     let mono = theme::font_mono(11.5);
     if additions + deletions > 0 {
         let dels =
@@ -3518,7 +3661,6 @@ fn tool_row(
     }
 
     let path = tool_path(tool);
-    let mut action_clicked = false;
     if let Some(path) = &path
         && hover > 0.001
     {
@@ -5232,6 +5374,18 @@ mod tests {
         assert_eq!(
             strip_system_markers("<dcp-system-reminder>only</dcp-system-reminder>"),
             ""
+        );
+        assert_eq!(
+            strip_system_markers("a<conversation-checkpoint>secret</conversation-checkpoint>b"),
+            "ab"
+        );
+        assert_eq!(
+            strip_system_markers("<<conversation-checkpoint>>secret<<conversation-checkpoint>>"),
+            ""
+        );
+        assert_eq!(
+            strip_system_markers("keep<conversation-checkpoint>unclosed secret"),
+            "keep"
         );
         // background-result is kept for rendering as a card, not stripped.
         let bg_text = "<background-result kind=\"shell\" id=\"sh_1\" state=\"completed\" command=\"just test 2>&1 | tail -40\">\nhello\n</background-result>";

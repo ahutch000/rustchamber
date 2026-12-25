@@ -813,6 +813,14 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
     if picker
         .as_ref()
         .is_some_and(|picker| picker.items.is_empty())
+        && is_usage_command(app, &draft)
+    {
+        // Enter accepted the local /usage item; run it now instead of requiring a second Enter.
+        send = true;
+    }
+    if picker
+        .as_ref()
+        .is_some_and(|picker| picker.items.is_empty())
     {
         picker = None;
     }
@@ -1108,7 +1116,18 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
     } else if send && (!draft.trim().is_empty() || app.model.has_attachments(&key)) {
         let raw = draft.clone();
         let mut handled = false;
-        if let Some((id, name, args)) = extension_command(app, &raw) {
+        if is_usage_command(app, &raw) {
+            if session_id.is_some() {
+                open_usage(app);
+            } else {
+                app.model.toast(
+                    rchamber_app::ToastKind::Warning,
+                    "Open a session to view usage",
+                );
+            }
+            draft.clear();
+            handled = true;
+        } else if let Some((id, name, args)) = extension_command(app, &raw) {
             app.backend
                 .send(Action::ExtensionCommand { id, name, args });
             draft.clear();
@@ -1215,6 +1234,17 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             }
             ui.ctx().memory_mut(|memory| memory.request_focus(text_id));
             ui.memory_mut(|memory| memory.data.remove_temp::<usize>(picker.index_id()));
+            if picker.kind == '/' && value == "usage" && is_usage_command(app, &draft) {
+                if session_id.is_some() {
+                    open_usage(app);
+                } else {
+                    app.model.toast(
+                        rchamber_app::ToastKind::Warning,
+                        "Open a session to view usage",
+                    );
+                }
+                draft.clear();
+            }
         }
         if home {
             app.ui.home_draft = draft.clone();
@@ -3739,6 +3769,34 @@ fn expand_extension_command(text: &str) -> (String, Option<rchamber_api::PromptF
     )
 }
 
+fn is_usage_command(app: &RustChamber, text: &str) -> bool {
+    text.trim() == "/usage"
+        && !app
+            .model
+            .commands
+            .iter()
+            .any(|command| command.name == "usage")
+}
+
+fn open_usage(app: &mut RustChamber) {
+    if !app.ui.context_open {
+        app.ui.zone = crate::surfaces::PanelZone::Right;
+    }
+    app.ui.surface = crate::surfaces::Surface::Context;
+    app.ui.context_open = true;
+    let load = app.model.active.as_mut().and_then(|chat| {
+        if chat.context_usage_loading {
+            None
+        } else {
+            chat.context_usage_loading = true;
+            Some(chat.session.id.clone())
+        }
+    });
+    if let Some(session_id) = load {
+        app.backend.send(Action::LoadContextUsage(session_id));
+    }
+}
+
 fn extension_command(app: &RustChamber, text: &str) -> Option<(String, String, String)> {
     let trimmed = text.trim_start();
     let rest = trimmed.strip_prefix('/')?;
@@ -3747,6 +3805,7 @@ fn extension_command(app: &RustChamber, text: &str) -> Option<(String, String, S
         None => (rest, ""),
     };
     if name == "new-extension"
+        || name == "usage"
         || app
             .model
             .commands
@@ -3977,6 +4036,21 @@ fn composer_picker(
                     section: "RustChamber",
                 });
             }
+            if !app
+                .model
+                .commands
+                .iter()
+                .any(|command| command.name == "usage")
+                && (query.is_empty() || "usage".contains(query.to_lowercase().as_str()))
+            {
+                items.push(PickerItem {
+                    value: "usage".into(),
+                    label: "/usage".into(),
+                    detail: "Open context usage for this session".into(),
+                    icon: Icon::Circle,
+                    section: "RustChamber",
+                });
+            }
             for extension in app
                 .model
                 .extensions
@@ -3992,6 +4066,7 @@ fn composer_picker(
                         continue;
                     }
                     if command.name == "new-extension"
+                        || command.name == "usage"
                         || app
                             .model
                             .commands

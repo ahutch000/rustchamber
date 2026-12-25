@@ -8,6 +8,7 @@ use eframe::egui::{
 use rchamber_app::format::duration;
 
 use crate::icons::{self, Icon};
+use crate::motion;
 use crate::theme::{self, Palette};
 use crate::widgets;
 
@@ -149,6 +150,9 @@ pub fn show(ui: &mut Ui, id: egui::Id, p: &Palette) {
                 if let Some(icon) = icon {
                     let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
                     icons::paint(ui, icon, icon_rect, ink);
+                    if running {
+                        motion::paint_spinner(ui, icon_rect.center(), 18.0, ink);
+                    }
                 }
                 ui.add_space(2.0);
                 ui.label(RichText::new(label).font(theme::font_mono(11.5)).color(ink));

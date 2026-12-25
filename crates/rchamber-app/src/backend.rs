@@ -597,6 +597,15 @@ impl Inner {
                     Err(err) => self.error("Could not run shell command", err),
                 }
             }
+            Action::BackgroundSession(session_id) => {
+                match client.background_session(&session_id).await {
+                    Ok(()) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+                        self.refresh_messages(&client, &session_id).await;
+                    }
+                    Err(err) => self.error("Could not move tools to background", err),
+                }
+            }
             Action::LoadInbox(session_id) => {
                 self.refresh_inbox(&client, &session_id).await;
             }

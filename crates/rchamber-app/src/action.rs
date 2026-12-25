@@ -35,6 +35,7 @@ pub enum Action {
         session_id: String,
         command: String,
     },
+    BackgroundSession(String),
     LoadInbox(String),
     CancelInbox {
         session_id: String,
