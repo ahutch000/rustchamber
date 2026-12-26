@@ -665,6 +665,7 @@ pub fn reveal_label() -> &'static str {
 /// The path is always quoted so spaces survive Explorer's command-line parser.
 /// The caller passes this through `raw_arg`; Rust's normal MSVC-style argument
 /// quoting is not understood by Explorer.
+#[cfg(any(windows, test))]
 pub(crate) fn explorer_reveal_arg(path: &std::path::Path, is_dir: bool) -> String {
     let path = path.to_string_lossy();
     if is_dir {
