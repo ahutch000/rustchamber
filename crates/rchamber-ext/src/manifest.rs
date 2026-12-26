@@ -393,27 +393,7 @@ impl Manifest {
     pub fn capability_summary(&self) -> Vec<String> {
         let mut lines = Vec::new();
         for capability in self.requested_capabilities() {
-            let (name, origin) = capability
-                .split_once(':')
-                .map(|(name, value)| (name, Some(value)))
-                .unwrap_or((capability.as_str(), None));
-            let line = match name {
-                "storage" => "Store its own data".to_string(),
-                "prompt" => "Send messages in your sessions".to_string(),
-                "sessions" => "List, create and open sessions".to_string(),
-                "files" => "Read and write files in the open project".to_string(),
-                "network" => match origin {
-                    Some(origin) => format!("Talk to {origin}"),
-                    None => "Talk to external services".to_string(),
-                },
-                "model" => "Generate text with your model (not available yet)".to_string(),
-                "clipboard" => "Copy text to the clipboard".to_string(),
-                "notifications" => "Show notifications".to_string(),
-                "exec" => "Run commands on this computer".to_string(),
-                "instructions" => "Add instructions to what agents read".to_string(),
-                "events" => "React when a turn finishes or asks for permission".to_string(),
-                _ => capability.clone(),
-            };
+            let line = capability_label(&capability);
             if !lines.contains(&line) {
                 lines.push(line);
             }
@@ -463,6 +443,31 @@ impl Manifest {
             .as_ref()
             .and_then(|panel| panel.title.as_deref())
             .unwrap_or(&self.name)
+    }
+}
+
+/// A human-readable line for one requested capability.
+pub fn capability_label(capability: &str) -> String {
+    let (name, origin) = capability
+        .split_once(':')
+        .map(|(name, value)| (name, Some(value)))
+        .unwrap_or((capability, None));
+    match name {
+        "storage" => "Store its own data".to_string(),
+        "prompt" => "Send messages in your sessions".to_string(),
+        "sessions" => "List, create and open sessions".to_string(),
+        "files" => "Read and write files in the open project".to_string(),
+        "network" => match origin {
+            Some(origin) => format!("Talk to {origin}"),
+            None => "Talk to external services".to_string(),
+        },
+        "model" => "Generate text with your model (not available yet)".to_string(),
+        "clipboard" => "Copy text to the clipboard".to_string(),
+        "notifications" => "Show notifications".to_string(),
+        "exec" => "Run commands on this computer".to_string(),
+        "instructions" => "Add instructions to what agents read".to_string(),
+        "events" => "React when a turn finishes or asks for permission".to_string(),
+        _ => capability.to_string(),
     }
 }
 

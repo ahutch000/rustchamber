@@ -660,6 +660,20 @@ pub fn reveal_label() -> &'static str {
     }
 }
 
+/// Raw `explorer.exe` argument that opens a folder or selects a file inside it.
+///
+/// The path is always quoted so spaces survive Explorer's command-line parser.
+/// The caller passes this through `raw_arg`; Rust's normal MSVC-style argument
+/// quoting is not understood by Explorer.
+pub(crate) fn explorer_reveal_arg(path: &std::path::Path, is_dir: bool) -> String {
+    let path = path.to_string_lossy();
+    if is_dir {
+        format!("\"{path}\"")
+    } else {
+        format!("/select,\"{path}\"")
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub fn reveal_in_finder(path: &std::path::Path) -> std::io::Result<()> {
     std::process::Command::new("open")
@@ -670,7 +684,15 @@ pub fn reveal_in_finder(path: &std::path::Path) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn reveal_in_finder(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new("explorer.exe");
+    command.raw_arg(explorer_reveal_arg(path, path.is_dir()));
+    command.spawn().map(|_| ())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn reveal_in_finder(path: &std::path::Path) -> std::io::Result<()> {
     open::that_detached(path)
 }
@@ -2892,5 +2914,23 @@ mod tests {
             assert!((response.rect.height() - SKELETON_BAR_HEIGHT).abs() < 0.01);
             assert!((response.rect.width() - 120.0).abs() < 0.01);
         });
+    }
+
+    #[test]
+    fn explorer_reveal_selects_files_and_opens_folders_with_quoted_paths() {
+        let file = std::path::Path::new(r"C:\Users\Ada Lovelace\My Project\src\main.rs");
+        assert_eq!(
+            explorer_reveal_arg(file, false),
+            r#"/select,"C:\Users\Ada Lovelace\My Project\src\main.rs""#
+        );
+        let folder = std::path::Path::new(r"C:\Users\Ada Lovelace\My Project");
+        assert_eq!(
+            explorer_reveal_arg(folder, true),
+            r#""C:\Users\Ada Lovelace\My Project""#
+        );
+        assert_eq!(
+            explorer_reveal_arg(std::path::Path::new(r"C:\"), true),
+            r#""C:\""#
+        );
     }
 }

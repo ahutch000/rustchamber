@@ -43,23 +43,9 @@ pub fn run(ctx: &egui::Context, id: egui::Id, code: &str) {
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        let mut command = if cfg!(windows) {
-            let mut command = Command::new("cmd");
-            command.arg("/C").arg(&code);
-            command
-        } else {
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-            let mut command = Command::new(shell);
-            command.arg("-lc").arg(&code);
-            command
-        };
+        let mut command = shell_command(&code);
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(CREATE_NO_WINDOW);
         }
         let output = command.stdin(Stdio::null()).output();
         let mut state = state.lock().unwrap();
@@ -89,6 +75,36 @@ pub fn run(ctx: &egui::Context, id: egui::Id, code: &str) {
         }
         ctx.request_repaint();
     });
+}
+
+fn shell_command(code: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("cmd");
+        command
+            .creation_flags(CREATE_NO_WINDOW)
+            .raw_arg(windows_command_line(code));
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        let mut command = Command::new(shell);
+        command.arg("-lc").arg(code);
+        command
+    }
+}
+
+/// The raw `cmd.exe` command line for a script.
+///
+/// `/S` makes cmd strip exactly the outer quotes added here and run the rest
+/// verbatim, so quotes and operators inside the script reach cmd unchanged.
+/// Passing the script as a normal argument would apply MSVC quoting, which
+/// cmd does not understand.
+#[cfg(any(windows, test))]
+fn windows_command_line(code: &str) -> String {
+    format!("/D /S /C \"{code}\"")
 }
 
 pub fn show(ui: &mut Ui, id: egui::Id, p: &Palette) {
@@ -183,4 +199,40 @@ pub fn run_button(ui: &mut Ui, p: &Palette, id: egui::Id, code: &str) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_command_lines_keep_inner_quotes_verbatim() {
+        assert_eq!(
+            windows_command_line(r#"echo "hello world""#),
+            r#"/D /S /C "echo "hello world"""#
+        );
+        assert_eq!(
+            windows_command_line(r#""C:\Program Files\tool.exe" --flag"#),
+            r#"/D /S /C ""C:\Program Files\tool.exe" --flag""#
+        );
+        assert_eq!(
+            windows_command_line("echo a & echo b"),
+            r#"/D /S /C "echo a & echo b""#
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_runs_commands_with_quoted_arguments() {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("cmd");
+        command
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .raw_arg(windows_command_line(r#"echo "a b" & echo done"#));
+        let output = command.output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("\"a b\""), "{text}");
+        assert!(text.contains("done"), "{text}");
+    }
 }

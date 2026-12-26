@@ -59,6 +59,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.5" date="2026-12-26">
+      <description>
+        <p>Signed extension registry with a searchable store, update checks and hot reload for folder extensions, plus Linux and Windows polish fixes.</p>
+      </description>
+    </release>
     <release version="0.3.4" date="2026-12-23">
       <description>
         <p>Publisher metadata updated to lipecode, with RustChamber as the Windows installer company name.</p>

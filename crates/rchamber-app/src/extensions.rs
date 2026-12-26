@@ -46,6 +46,11 @@ struct ExtensionBridge {
     cancel: Arc<AtomicBool>,
 }
 
+struct WatchState {
+    fingerprint: u64,
+    pending: Option<u64>,
+}
+
 impl ExtensionBridge {
     fn new(
         id: String,
@@ -146,6 +151,7 @@ pub struct ExtensionHost {
     pending_blocks: HashSet<String>,
     pending_calls: HashSet<String>,
     failed: HashSet<String>,
+    watch: HashMap<String, WatchState>,
     context: HostContext,
     isolation: Isolation,
     worker_command: Option<PathBuf>,
@@ -179,6 +185,7 @@ impl ExtensionHost {
             pending_blocks: HashSet::new(),
             pending_calls: HashSet::new(),
             failed: HashSet::new(),
+            watch: HashMap::new(),
             context: HostContext::default(),
             isolation,
             worker_command,
@@ -503,6 +510,99 @@ impl ExtensionHost {
         Ok(extension)
     }
 
+    pub fn install_store_zip(
+        &mut self,
+        path: &Path,
+        index: &str,
+    ) -> Result<InstalledExtension, String> {
+        let extension = self
+            .registry
+            .install_store_zip_path(path, index)
+            .map_err(|error| error.to_string())?;
+        self.ensure_workers();
+        Ok(extension)
+    }
+
+    pub fn update_store_zip(
+        &mut self,
+        id: &str,
+        path: &Path,
+        index: &str,
+    ) -> Result<InstalledExtension, String> {
+        self.failed.remove(id);
+        self.clear_extension_calls(id);
+        if let Some(worker) = self.workers.remove(id) {
+            worker.stop();
+        }
+        let extension = self
+            .registry
+            .update_store_zip_path(id, path, index)
+            .map_err(|error| error.to_string())?;
+        self.watch.remove(id);
+        self.blocks
+            .retain(|key, _| !key.starts_with(&format!("{id}:")));
+        self.ensure_workers();
+        Ok(extension)
+    }
+
+    /// Replaces the folder-source watch set with active folder extensions and
+    /// reloads any whose files stayed changed across two scan intervals.
+    pub fn watch_tick(&mut self) -> Vec<(String, Result<(), String>)> {
+        let active: Vec<(String, PathBuf)> = self
+            .registry
+            .active()
+            .filter_map(|extension| match &extension.source {
+                rchamber_ext::InstallSource::Path { .. } => {
+                    Some((extension.manifest.id.clone(), extension.root.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        self.watch
+            .retain(|id, _| active.iter().any(|(candidate, _)| candidate == id));
+        let mut reload = Vec::new();
+        for (id, root) in active {
+            let Some(fingerprint) = rchamber_ext::folder_fingerprint(&root) else {
+                continue;
+            };
+            match self.watch.get_mut(&id) {
+                None => {
+                    self.watch.insert(
+                        id,
+                        WatchState {
+                            fingerprint,
+                            pending: None,
+                        },
+                    );
+                }
+                Some(state) => {
+                    if fingerprint == state.fingerprint {
+                        state.pending = None;
+                    } else if state.pending == Some(fingerprint) {
+                        state.fingerprint = fingerprint;
+                        state.pending = None;
+                        reload.push(id);
+                    } else {
+                        state.pending = Some(fingerprint);
+                    }
+                }
+            }
+        }
+        reload
+            .into_iter()
+            .map(|id| {
+                let result = self.reload(&id);
+                (id, result)
+            })
+            .collect()
+    }
+
+    pub fn has_watchable(&self) -> bool {
+        self.registry
+            .active()
+            .any(|extension| matches!(extension.source, rchamber_ext::InstallSource::Path { .. }))
+    }
+
     pub fn approve(&mut self, id: &str, grants: Vec<String>) -> Result<(), String> {
         self.registry
             .approve(id, grants)
@@ -525,6 +625,8 @@ impl ExtensionHost {
 
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
         self.failed.remove(id);
+        self.watch.remove(id);
+        self.clear_extension_calls(id);
         if let Some(worker) = self.workers.remove(id) {
             worker.stop();
         }
@@ -539,6 +641,7 @@ impl ExtensionHost {
 
     pub fn reload(&mut self, id: &str) -> Result<(), String> {
         self.failed.remove(id);
+        self.clear_extension_calls(id);
         if let Some(worker) = self.workers.remove(id) {
             worker.stop();
         }
@@ -547,6 +650,14 @@ impl ExtensionHost {
             .map_err(|error| error.to_string())?;
         self.ensure_workers();
         Ok(())
+    }
+
+    fn clear_extension_calls(&mut self, id: &str) {
+        let prefix = format!("{id}:");
+        self.pending_calls.retain(|key| !key.starts_with(&prefix));
+        let block_prefix = format!("block:{id}:");
+        self.pending_blocks
+            .retain(|key| !key.starts_with(&prefix) && !key.starts_with(&block_prefix));
     }
 
     fn name_of(&self, id: &str) -> String {
@@ -579,6 +690,26 @@ impl ExtensionHost {
 
 fn block_key(name: &str, args: &[String]) -> String {
     format!("{name}:{}", args.join("\u{1f}"))
+}
+
+/// Store entries that are newer than an installed managed extension.
+pub fn store_updates(
+    installed: &[InstalledExtension],
+    entries: &[rchamber_ext::StoreEntry],
+) -> Vec<(rchamber_ext::StoreEntry, InstalledExtension)> {
+    let mut updates: Vec<_> = installed
+        .iter()
+        .filter(|extension| extension.source.is_managed())
+        .filter_map(|extension| {
+            entries
+                .iter()
+                .find(|entry| entry.id == extension.manifest.id)
+                .filter(|entry| entry.is_newer_than(&extension.manifest.version))
+                .map(|entry| (entry.clone(), extension.clone()))
+        })
+        .collect();
+    updates.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    updates
 }
 
 fn mention_rows(extension_id: &str, extension_name: &str, value: &Json) -> Vec<MentionRow> {
@@ -691,5 +822,117 @@ end
         assert_eq!(storage.get("runs"), Some(&serde_json::json!(1)));
         assert_eq!(storage.get("loaded"), Some(&serde_json::json!(1)));
         host.shutdown();
+    }
+
+    #[test]
+    fn editing_a_folder_extension_hot_reloads_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("demo");
+        std::fs::create_dir_all(&package).unwrap();
+        let manifest = |version: &str| {
+            serde_json::json!({
+                "id": "demo",
+                "name": "Demo",
+                "version": version,
+                "contributes": { "statusSection": { "title": "Demo" } }
+            })
+            .to_string()
+        };
+        std::fs::write(package.join("rchamber.json"), manifest("1.0.0")).unwrap();
+        std::fs::write(package.join("main.lua"), "function status() return {} end").unwrap();
+        let root = dir.path().join("registry");
+        let mut host = ExtensionHost::in_process(&root);
+        host.install_path(&package).unwrap();
+        host.approve("demo", Vec::new()).unwrap();
+        host.ensure_workers();
+        assert!(matches!(
+            host.events.blocking_recv().expect("ready event"),
+            WorkerEvent::Ready { .. }
+        ));
+        assert!(host.watch_tick().is_empty());
+
+        std::fs::write(package.join("rchamber.json"), manifest("1.1.0")).unwrap();
+        std::fs::write(
+            package.join("main.lua"),
+            "function status() return { { kind = 'text', text = 'edited' } } end",
+        )
+        .unwrap();
+        // First scan records the pending fingerprint; the second stable scan reloads.
+        assert!(host.watch_tick().is_empty());
+        let reloaded = host.watch_tick();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].0, "demo");
+        assert!(reloaded[0].1.is_ok());
+        assert_eq!(host.catalog()[0].manifest.version, "1.1.0");
+        assert!(matches!(
+            host.events
+                .blocking_recv()
+                .expect("ready event after reload"),
+            WorkerEvent::Ready { .. }
+        ));
+        host.shutdown();
+    }
+
+    #[test]
+    fn store_updates_include_only_newer_managed_packages() {
+        let manifest = |id: &str, version: &str| rchamber_ext::Manifest {
+            api_version: rchamber_ext::API_VERSION,
+            id: id.into(),
+            name: id.into(),
+            version: version.into(),
+            description: None,
+            icon: None,
+            author: None,
+            runtime: Default::default(),
+            capabilities: Vec::new(),
+            contributes: Default::default(),
+        };
+        let installed = |id: &str, version: &str, managed: bool| InstalledExtension {
+            manifest: manifest(id, version),
+            root: PathBuf::from("/tmp/package"),
+            source: if managed {
+                rchamber_ext::InstallSource::Store {
+                    index: "https://store.test/index.json".into(),
+                }
+            } else {
+                rchamber_ext::InstallSource::Path {
+                    path: PathBuf::from("/tmp/package"),
+                }
+            },
+            enabled: true,
+            grants: Vec::new(),
+            installed_at: 0,
+            settings: Json::Null,
+        };
+        let entry = |id: &str, version: &str| rchamber_ext::StoreEntry {
+            id: id.into(),
+            name: id.into(),
+            version: version.into(),
+            description: None,
+            author: None,
+            icon: None,
+            categories: Vec::new(),
+            capabilities: Vec::new(),
+            contributes: Vec::new(),
+            download: format!("packages/{id}-{version}.zip"),
+            sha256: "0".repeat(64),
+            size: 1,
+            published_at: 0,
+            signature: String::new(),
+        };
+        let installed = vec![
+            installed("old", "1.0.0", true),
+            installed("same", "1.2.0", true),
+            installed("folder", "1.0.0", false),
+        ];
+        let entries = vec![
+            entry("old", "1.1.0"),
+            entry("same", "1.2.0"),
+            entry("folder", "2.0.0"),
+        ];
+        let updates = store_updates(&installed, &entries);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0.id, "old");
+        assert_eq!(updates[0].0.version, "1.1.0");
     }
 }

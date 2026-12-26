@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.5 - 2026-12-26
+
+- **Signed extension registry:** Settings → Extensions now includes a searchable store of
+  capability-scoped Lua packages at `rustchamber.dev/extensions/`. The app pins the registry
+  Ed25519 key and verifies the detached index signature, every entry signature and the
+  archive SHA-256 before installing. Installed store packages check for updates and update
+  in place, returning to Needs approval when a new version asks for more capabilities.
+- **Folder extension hot reload:** saving an active folder extension reloads its worker
+  after two stable scans, with a toast and a refreshed panel.
+- **Linux and Windows polish:** Windows paths from canonicalization no longer leak `\\?\`
+  verbatim prefixes into projects, OpenCode directories or the UI; "Show in folder" selects
+  the item in Explorer; Run buttons keep embedded quotes in `cmd.exe`; SSH `-F` tilde paths
+  expand on Windows; Windows release CLI output attaches to the parent console; `writable`
+  rejects lexical `../` traversal; platform-independent path tests and `~/` home display.
+
 ## 0.3.4 - 2026-12-23
 
 - Publisher metadata now uses `lipecode` as author, maintainer, copyright holder and

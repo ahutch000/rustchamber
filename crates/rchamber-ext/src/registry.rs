@@ -18,6 +18,7 @@ pub enum InstallSource {
     Path { path: PathBuf },
     Zip,
     Builtin,
+    Store { index: String },
 }
 
 impl InstallSource {
@@ -26,7 +27,12 @@ impl InstallSource {
             InstallSource::Path { .. } => "folder",
             InstallSource::Zip => "archive",
             InstallSource::Builtin => "built-in",
+            InstallSource::Store { .. } => "store",
         }
+    }
+
+    pub fn is_managed(&self) -> bool {
+        matches!(self, InstallSource::Zip | InstallSource::Store { .. })
     }
 }
 
@@ -138,7 +144,7 @@ impl Registry {
         extensions.retain(|extension| {
             let valid = match &extension.source {
                 InstallSource::Path { .. } => true,
-                InstallSource::Zip => {
+                InstallSource::Zip | InstallSource::Store { .. } => {
                     extension.manifest.validate(&extension.root).is_ok()
                         && extension.root.starts_with(&packages)
                 }
@@ -234,6 +240,154 @@ impl Registry {
         &mut self,
         archive: &Path,
     ) -> Result<InstalledExtension, RegistryError> {
+        self.install_archive(archive, InstallSource::Zip)
+    }
+
+    pub fn install_store_zip_path(
+        &mut self,
+        archive: &Path,
+        index: &str,
+    ) -> Result<InstalledExtension, RegistryError> {
+        self.install_archive(
+            archive,
+            InstallSource::Store {
+                index: index.to_string(),
+            },
+        )
+    }
+
+    fn install_archive(
+        &mut self,
+        archive: &Path,
+        source: InstallSource,
+    ) -> Result<InstalledExtension, RegistryError> {
+        let (staging, manifest) = self.unpack_archive(archive)?;
+        if self.get(&manifest.id).is_some() {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(RegistryError::AlreadyInstalled(manifest.id));
+        }
+        let target = match self.place_staging(&staging, &manifest.id) {
+            Ok(target) => target,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(error);
+            }
+        };
+        let extension = InstalledExtension {
+            manifest,
+            root: target,
+            source,
+            enabled: false,
+            grants: Vec::new(),
+            installed_at: now_millis(),
+            settings: serde_json::Value::Null,
+        };
+        self.extensions.push(extension.clone());
+        self.save()?;
+        Ok(extension)
+    }
+
+    /// Replaces an installed archive or store package with a signed update.
+    /// Existing grants are kept only when the new manifest asks for no new
+    /// capabilities; otherwise the extension returns to Needs approval.
+    pub fn update_store_zip_path(
+        &mut self,
+        id: &str,
+        archive: &Path,
+        index: &str,
+    ) -> Result<InstalledExtension, RegistryError> {
+        let position = self
+            .extensions
+            .iter()
+            .position(|extension| extension.manifest.id == id)
+            .ok_or_else(|| RegistryError::NotFound(id.to_string()))?;
+        match &self.extensions[position].source {
+            InstallSource::Store { .. } | InstallSource::Zip => {}
+            InstallSource::Path { .. } => {
+                return Err(RegistryError::Invalid(
+                    "folder installs update from their folder".into(),
+                ));
+            }
+            InstallSource::Builtin => {
+                return Err(RegistryError::Invalid(
+                    "built-in extensions update with RustChamber".into(),
+                ));
+            }
+        }
+        let (staging, manifest) = self.unpack_archive(archive)?;
+        if manifest.id != id {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(RegistryError::Invalid(format!(
+                "the update for {id} declares a different id: {}",
+                manifest.id
+            )));
+        }
+        let previous = self.extensions[position].clone();
+        let was_enabled = previous.enabled;
+        let prior_grants = previous.grants.clone();
+        let installed_at = previous.installed_at;
+        let settings = previous.settings.clone();
+        let target_root = previous.root.clone();
+        let packages = self.root.join(PACKAGES_DIR);
+        if !target_root.starts_with(&packages) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(RegistryError::Invalid(
+                "the installed package is outside the managed folder".into(),
+            ));
+        }
+        let backup = packages.join(format!(".old-{}-{id}", std::process::id()));
+        if backup.exists() {
+            let _ = std::fs::remove_dir_all(&backup);
+        }
+        if target_root.exists() {
+            std::fs::rename(&target_root, &backup).map_err(|source| RegistryError::Io {
+                path: target_root.clone(),
+                source,
+            })?;
+        }
+        if let Err(source) = std::fs::rename(&staging, &target_root) {
+            if backup.exists() {
+                let _ = std::fs::rename(&backup, &target_root);
+            }
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(RegistryError::Io {
+                path: target_root,
+                source,
+            });
+        }
+        let requested: BTreeSet<String> = manifest.requested_capabilities().into_iter().collect();
+        let grants: Vec<String> = prior_grants
+            .into_iter()
+            .filter(|grant| requested.contains(grant))
+            .collect();
+        let extension = InstalledExtension {
+            manifest,
+            root: target_root,
+            source: InstallSource::Store {
+                index: index.to_string(),
+            },
+            enabled: was_enabled,
+            grants,
+            installed_at,
+            settings,
+        };
+        let replacement = extension.clone();
+        self.extensions[position] = extension;
+        if let Err(error) = self.save() {
+            let _ = std::fs::remove_dir_all(&replacement.root);
+            if backup.exists() {
+                let _ = std::fs::rename(&backup, &replacement.root);
+            }
+            self.extensions[position] = previous;
+            return Err(error);
+        }
+        if backup.exists() {
+            let _ = std::fs::remove_dir_all(&backup);
+        }
+        Ok(replacement)
+    }
+
+    fn unpack_archive(&self, archive: &Path) -> Result<(PathBuf, Manifest), RegistryError> {
         let archive = expand_home(archive);
         let archive = archive.as_path();
         let file = std::fs::File::open(archive).map_err(|source| RegistryError::Io {
@@ -303,11 +457,11 @@ impl Registry {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(RegistryError::Invalid(error));
         }
-        if self.get(&manifest.id).is_some() {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(RegistryError::AlreadyInstalled(manifest.id));
-        }
-        let target = self.root.join(PACKAGES_DIR).join(&manifest.id);
+        Ok((staging, manifest))
+    }
+
+    fn place_staging(&self, staging: &Path, id: &str) -> Result<PathBuf, RegistryError> {
+        let target = self.root.join(PACKAGES_DIR).join(id);
         if target.exists() {
             let _ = std::fs::remove_dir_all(&target);
         }
@@ -317,22 +471,11 @@ impl Registry {
                 source,
             })?;
         }
-        std::fs::rename(&staging, &target).map_err(|source| RegistryError::Io {
+        std::fs::rename(staging, &target).map_err(|source| RegistryError::Io {
             path: target.clone(),
             source,
         })?;
-        let extension = InstalledExtension {
-            manifest,
-            root: target,
-            source: InstallSource::Zip,
-            enabled: false,
-            grants: Vec::new(),
-            installed_at: now_millis(),
-            settings: serde_json::Value::Null,
-        };
-        self.extensions.push(extension.clone());
-        self.save()?;
-        Ok(extension)
+        Ok(target)
     }
 
     pub fn approve(&mut self, id: &str, grants: Vec<String>) -> Result<(), RegistryError> {
@@ -385,8 +528,7 @@ impl Registry {
             .position(|extension| extension.manifest.id == id)
             .ok_or_else(|| RegistryError::NotFound(id.into()))?;
         let extension = self.extensions.remove(position);
-        if matches!(extension.source, InstallSource::Zip)
-            && extension.root.starts_with(self.root.join(PACKAGES_DIR))
+        if extension.source.is_managed() && extension.root.starts_with(self.root.join(PACKAGES_DIR))
         {
             let _ = std::fs::remove_dir_all(&extension.root);
         }
@@ -568,6 +710,161 @@ mod tests {
         registry.remove("zipped").unwrap();
         assert!(registry.get("zipped").is_none());
         assert!(!installed.root.exists());
+    }
+
+    fn archive(
+        dir: &Path,
+        name: &str,
+        id: &str,
+        version: &str,
+        capabilities: &[&str],
+        body: &str,
+    ) -> PathBuf {
+        let path = dir.join(format!("{name}.zip"));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        let manifest = serde_json::json!({
+            "id": id,
+            "name": id,
+            "version": version,
+            "capabilities": capabilities,
+            "contributes": { "statusSection": { "title": "Demo", "method": "status" } }
+        });
+        zip.start_file("rchamber.json", options).unwrap();
+        std::io::Write::write_all(&mut zip, manifest.to_string().as_bytes()).unwrap();
+        zip.start_file("main.lua", options).unwrap();
+        std::io::Write::write_all(&mut zip, body.as_bytes()).unwrap();
+        zip.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn updates_a_store_package_and_keeps_grants_without_new_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("registry");
+        let first = archive(
+            dir.path(),
+            "first",
+            "demo",
+            "1.0.0",
+            &["storage"],
+            "function status() return {} end",
+        );
+        let second = archive(
+            dir.path(),
+            "second",
+            "demo",
+            "1.1.0",
+            &["storage"],
+            "function status() return { { kind = \"text\", text = \"v2\" } } end",
+        );
+        let mut registry = Registry::load(&root);
+        registry
+            .install_store_zip_path(&first, "https://store.test/extensions/index.json")
+            .unwrap();
+        registry.approve("demo", vec!["storage".into()]).unwrap();
+        let updated = registry
+            .update_store_zip_path("demo", &second, "https://store.test/extensions/index.json")
+            .unwrap();
+        assert_eq!(updated.manifest.version, "1.1.0");
+        assert!(updated.enabled);
+        assert!(updated.is_active());
+        assert!(matches!(updated.source, InstallSource::Store { .. }));
+        assert!(
+            std::fs::read_to_string(updated.root.join("main.lua"))
+                .unwrap()
+                .contains("v2")
+        );
+    }
+
+    #[test]
+    fn updates_that_add_capabilities_require_approval_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("registry");
+        let first = archive(
+            dir.path(),
+            "first",
+            "demo",
+            "1.0.0",
+            &["storage"],
+            "function status() return {} end",
+        );
+        let second = archive(
+            dir.path(),
+            "second",
+            "demo",
+            "2.0.0",
+            &["storage", "prompt"],
+            "function status() return {} end",
+        );
+        let mut registry = Registry::load(&root);
+        registry
+            .install_store_zip_path(&first, "https://store.test")
+            .unwrap();
+        registry.approve("demo", vec!["storage".into()]).unwrap();
+        let updated = registry
+            .update_store_zip_path("demo", &second, "https://store.test")
+            .unwrap();
+        assert!(updated.needs_approval());
+        assert!(!updated.is_active());
+        registry
+            .approve("demo", vec!["storage".into(), "prompt".into()])
+            .unwrap();
+        assert!(registry.get("demo").unwrap().is_active());
+    }
+
+    #[test]
+    fn a_store_update_must_keep_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("registry");
+        let first = archive(
+            dir.path(),
+            "first",
+            "demo",
+            "1.0.0",
+            &[],
+            "function status() return {} end",
+        );
+        let second = archive(
+            dir.path(),
+            "second",
+            "other",
+            "1.0.0",
+            &[],
+            "function status() return {} end",
+        );
+        let mut registry = Registry::load(&root);
+        registry
+            .install_store_zip_path(&first, "https://store.test")
+            .unwrap();
+        assert!(
+            registry
+                .update_store_zip_path("demo", &second, "https://store.test")
+                .is_err()
+        );
+        assert_eq!(registry.get("demo").unwrap().manifest.version, "1.0.0");
+    }
+
+    #[test]
+    fn folder_installs_are_never_overwritten_by_store_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = package(dir.path(), "demo", &[]);
+        let update = archive(
+            dir.path(),
+            "update",
+            "demo",
+            "2.0.0",
+            &[],
+            "function status() return {} end",
+        );
+        let mut registry = Registry::load(dir.path().join("registry"));
+        registry.install_path(&source).unwrap();
+        assert!(
+            registry
+                .update_store_zip_path("demo", &update, "https://store.test")
+                .is_err()
+        );
     }
 
     #[test]

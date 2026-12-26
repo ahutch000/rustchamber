@@ -221,8 +221,25 @@ impl Icon {
     }
 }
 
-pub fn extension_icon(_name: Option<&str>) -> Icon {
-    Icon::Puzzle
+pub fn extension_icon(name: Option<&str>) -> Icon {
+    match name
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "rocket" | "launch" => Icon::Send,
+        "layout-dashboard" | "dashboard" | "board" => Icon::ChartBar,
+        "library" | "book" | "prompt" => Icon::File,
+        "store" | "package" => Icon::Store,
+        "terminal" | "console" => Icon::Terminal,
+        "branch" | "git" => Icon::Branch,
+        "sparkles" | "spark" | "wand" => Icon::Spark,
+        "server" | "database" => Icon::Server,
+        "clock" | "timer" | "schedule" => Icon::Clock,
+        "calendar" => Icon::CalendarClock,
+        _ => Icon::Puzzle,
+    }
 }
 
 pub fn icon(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Response {

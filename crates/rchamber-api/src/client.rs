@@ -1080,13 +1080,16 @@ mod tests {
 
     #[test]
     fn prompt_files_from_paths_carry_a_file_uri() {
+        let path = std::env::temp_dir().join("rchamber prompt a b.md");
         let file =
-            PromptFile::from_path("/tmp/a b.md", Some("Guide".into()), "text/markdown", None)
-                .unwrap();
+            PromptFile::from_path(&path, Some("Guide".into()), "text/markdown", None).unwrap();
         let value = serde_json::to_value(&file).unwrap();
         assert_eq!(value["source"]["type"], "uri");
         let uri = value["source"]["uri"].as_str().unwrap();
         assert!(uri.starts_with("file://"));
         assert!(uri.contains("a%20b.md"));
+        assert!(uri.contains("rchamber%20prompt%20a%20b.md"));
+        let parsed = url::Url::parse(uri).unwrap();
+        assert_eq!(parsed.to_file_path().unwrap(), path);
     }
 }

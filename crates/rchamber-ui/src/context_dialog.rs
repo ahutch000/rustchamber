@@ -474,7 +474,7 @@ fn tokens_card(ui: &mut Ui, p: &Palette, view: &View) {
 
 fn cache_hit(tokens: &TokenUsage) -> Option<f64> {
     let window = tokens.input + tokens.cache.read + tokens.cache.write;
-    (window > 0.0).then(|| tokens.cache.read / window)
+    (window > 0.0).then_some(tokens.cache.read / window)
 }
 
 fn breakdown(ui: &mut Ui, p: &Palette, split: &[f32; 4]) {

@@ -33,6 +33,19 @@ const SESSIONS_PER_PROJECT: u32 = 100;
 const CATALOG_SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
 const CATALOG_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const HOST_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const STORE_INDEX_MAX_BYTES: usize = 2 * 1024 * 1024;
+const STORE_SIGNATURE_MAX_BYTES: usize = 4 * 1024;
+const STORE_ARCHIVE_MAX_BYTES: usize = 40 * 1024 * 1024;
+const STORE_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const STORE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+const EXTENSION_WATCH_INTERVAL: Duration = Duration::from_millis(700);
+const STORE_URL_ENV: &str = "RCHAMBER_EXTENSION_STORE_URL";
+const STORE_KEY_ENV: &str = "RCHAMBER_EXTENSION_STORE_KEY";
+
+struct StoreCache {
+    index_url: String,
+    index: rchamber_ext::StoreIndex,
+}
 
 fn confine_extension_path(
     base: &std::path::Path,
@@ -160,6 +173,9 @@ struct Inner {
     extension_status_due: HashMap<String, Instant>,
     extension_theme: String,
     extension_locale: String,
+    store: Option<StoreCache>,
+    store_busy: HashSet<String>,
+    next_extension_watch: Option<Instant>,
 }
 
 enum Control {
@@ -207,6 +223,9 @@ impl Inner {
             extension_status_due: HashMap::new(),
             extension_theme: "dark".into(),
             extension_locale: "en".into(),
+            store: None,
+            store_busy: HashSet::new(),
+            next_extension_watch: None,
         }
     }
 
@@ -217,6 +236,9 @@ impl Inner {
             self.connect().await;
             let mut sub = self.subscription.take();
             loop {
+                if self.next_extension_watch.is_none() && self.extensions.has_watchable() {
+                    self.next_extension_watch = Some(Instant::now() + EXTENSION_WATCH_INTERVAL);
+                }
                 let due = self.next_flush;
                 let has_sub = sub.is_some();
                 tokio::select! {
@@ -260,6 +282,9 @@ impl Inner {
                     }
                     _ = tokio::time::sleep_until(self.next_extension_status.unwrap_or_else(Instant::now)), if self.next_extension_status.is_some() => {
                         self.refresh_extension_status();
+                    }
+                    _ = tokio::time::sleep_until(self.next_extension_watch.unwrap_or_else(Instant::now)), if self.next_extension_watch.is_some() => {
+                        self.watch_extensions();
                     }
                 }
             }
@@ -390,6 +415,14 @@ impl Inner {
         self.reload_snippets(client.directory());
         if self.config.ssh.is_some() || !self.tracked.is_empty() {
             self.refresh_sessions(&client).await;
+        }
+        if self
+            .extensions
+            .catalog()
+            .iter()
+            .any(|extension| extension.source.is_managed())
+        {
+            self.refresh_store(false).await;
         }
     }
 
@@ -849,6 +882,9 @@ impl Inner {
             | Action::ExtensionCommand { .. }
             | Action::ExtensionAction { .. }
             | Action::ExtensionStatusRefresh
+            | Action::LoadExtensionStore { .. }
+            | Action::InstallStoreExtension { .. }
+            | Action::UpdateStoreExtension { .. }
             | Action::SetExtensionAppearance { .. } => {}
             Action::Reconnect => return Control::Reconnect,
             Action::Shutdown => return Control::Exit,
@@ -1029,8 +1065,254 @@ impl Inner {
                 self.sync_extension_context();
                 Some(Control::Continue)
             }
+            Action::LoadExtensionStore { force } => {
+                if *force || self.store.is_none() {
+                    self.refresh_store(true).await;
+                }
+                Some(Control::Continue)
+            }
+            Action::InstallStoreExtension { id } => {
+                self.store_install(id, false).await;
+                Some(Control::Continue)
+            }
+            Action::UpdateStoreExtension { id } => {
+                self.store_install(id, true).await;
+                Some(Control::Continue)
+            }
             _ => None,
         }
+    }
+
+    async fn refresh_store(&mut self, announce: bool) -> bool {
+        self.emit(BackendEvent::ExtensionStoreLoading);
+        match fetch_store_index().await {
+            Ok(cache) => {
+                let entries = cache.index.entries.clone();
+                let index_url = cache.index_url.clone();
+                self.store = Some(cache);
+                self.emit(BackendEvent::ExtensionStore { entries, index_url });
+                true
+            }
+            Err(message) => {
+                self.emit(BackendEvent::ExtensionStoreError {
+                    message: message.clone(),
+                });
+                if announce {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: format!("Could not load the extension store: {message}"),
+                    });
+                }
+                false
+            }
+        }
+    }
+
+    async fn store_install(&mut self, id: &str, update: bool) {
+        if self.store.is_none() && !self.refresh_store(false).await {
+            return;
+        }
+        let entry = self
+            .store
+            .as_ref()
+            .and_then(|cache| cache.index.find(id))
+            .cloned();
+        let Some(entry) = entry else {
+            self.emit(BackendEvent::Toast {
+                kind: ToastKind::Error,
+                message: format!("{} is no longer listed in the extension store.", id),
+            });
+            return;
+        };
+        let installed = self
+            .extensions
+            .catalog()
+            .into_iter()
+            .find(|extension| extension.manifest.id == id);
+        match (update, installed) {
+            (false, Some(_)) => {
+                self.emit(BackendEvent::Toast {
+                    kind: ToastKind::Info,
+                    message: format!("{} is already installed.", entry.name),
+                });
+                return;
+            }
+            (true, None) => {
+                self.emit(BackendEvent::Toast {
+                    kind: ToastKind::Error,
+                    message: format!("{} is not installed.", entry.name),
+                });
+                return;
+            }
+            (true, Some(extension)) if !extension.source.is_managed() => {
+                self.emit(BackendEvent::Toast {
+                    kind: ToastKind::Info,
+                    message: format!(
+                        "{} is installed from a folder and updates from its files.",
+                        entry.name
+                    ),
+                });
+                return;
+            }
+            _ => {}
+        }
+        if !self.store_busy.insert(id.to_string()) {
+            return;
+        }
+        self.emit(BackendEvent::ExtensionStoreBusy {
+            id: id.to_string(),
+            busy: true,
+        });
+        let result = self.perform_store_install(&entry, update).await;
+        self.store_busy.remove(id);
+        self.emit(BackendEvent::ExtensionStoreBusy {
+            id: id.to_string(),
+            busy: false,
+        });
+        match result {
+            Ok(extension) => {
+                self.emit(BackendEvent::Extensions(self.extensions.catalog()));
+                self.sync_extension_context();
+                if update {
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Success,
+                        message: format!(
+                            "Updated {} to v{}.",
+                            extension.manifest.name, extension.manifest.version
+                        ),
+                    });
+                    if extension.needs_approval() {
+                        self.emit(BackendEvent::ExtensionInstalled {
+                            extension_id: extension.manifest.id.clone(),
+                        });
+                    } else if extension.is_active()
+                        && extension.manifest.contributes.panel.is_some()
+                    {
+                        self.extensions
+                            .call(&extension.manifest.id, "panel", "panel", Vec::new());
+                    }
+                    self.refresh_extension_status();
+                } else {
+                    self.emit(BackendEvent::ExtensionInstalled {
+                        extension_id: extension.manifest.id.clone(),
+                    });
+                    self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Success,
+                        message: format!(
+                            "Added {}. Review its permissions to turn it on.",
+                            extension.manifest.name
+                        ),
+                    });
+                }
+            }
+            Err(message) => {
+                self.emit(BackendEvent::Toast {
+                    kind: ToastKind::Error,
+                    message: format!("Could not install {}: {message}", entry.name),
+                });
+            }
+        }
+    }
+
+    async fn perform_store_install(
+        &mut self,
+        entry: &rchamber_ext::StoreEntry,
+        update: bool,
+    ) -> Result<rchamber_ext::InstalledExtension, String> {
+        let Some(cache) = self.store.as_ref() else {
+            return Err("the extension store index is not loaded".into());
+        };
+        let index_url = cache.index_url.clone();
+        let base = validate_store_url(&index_url)?;
+        let download = entry
+            .download_url(&index_url)
+            .map_err(|error| error.to_string())?;
+        if !same_origin(&base, &download) {
+            return Err("the package is hosted on a different origin".into());
+        }
+        if download.scheme() == "http" && !is_loopback_url(&download) {
+            return Err("the package download must use https".into());
+        }
+        let bytes = fetch_store_bytes(
+            download.as_str(),
+            STORE_ARCHIVE_MAX_BYTES,
+            STORE_DOWNLOAD_TIMEOUT,
+        )
+        .await?;
+        if entry.size > 0 && bytes.len() as u64 != entry.size {
+            return Err("the archive size does not match the signed index".into());
+        }
+        if rchamber_ext::sha256_hex(&bytes) != entry.sha256 {
+            return Err("the archive digest does not match the signed index".into());
+        }
+        let path = std::env::temp_dir().join(format!(
+            "rchamber-store-{}-{}.zip",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        tokio::fs::write(&path, &bytes)
+            .await
+            .map_err(|error| format!("could not stage the archive: {error}"))?;
+        let result = if update {
+            self.extensions
+                .update_store_zip(&entry.id, &path, &index_url)
+        } else {
+            self.extensions.install_store_zip(&path, &index_url)
+        };
+        let _ = tokio::fs::remove_file(&path).await;
+        let installed = result?;
+        if installed.manifest.id != entry.id || installed.manifest.version != entry.version {
+            if !update {
+                let _ = self.extensions.remove(&entry.id);
+            }
+            return Err("the package manifest does not match the store listing".into());
+        }
+        Ok(installed)
+    }
+
+    fn watch_extensions(&mut self) {
+        let results = self.extensions.watch_tick();
+        if !results.is_empty() {
+            self.emit(BackendEvent::Extensions(self.extensions.catalog()));
+            for (id, result) in results {
+                let name = self
+                    .extensions
+                    .catalog()
+                    .into_iter()
+                    .find(|extension| extension.manifest.id == id)
+                    .map(|extension| extension.manifest.name)
+                    .unwrap_or_else(|| id.clone());
+                match result {
+                    Ok(()) => {
+                        let has_panel = self.extensions.catalog().into_iter().any(|extension| {
+                            extension.manifest.id == id
+                                && extension.is_active()
+                                && extension.manifest.contributes.panel.is_some()
+                        });
+                        if has_panel {
+                            self.extensions.call(&id, "panel", "panel", Vec::new());
+                        }
+                        self.emit(BackendEvent::Toast {
+                            kind: ToastKind::Info,
+                            message: format!("Reloaded {name} after a folder change."),
+                        });
+                    }
+                    Err(error) => self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: format!("Could not reload {name}: {error}"),
+                    }),
+                }
+            }
+            self.sync_extension_context();
+            self.refresh_extension_status();
+        }
+        self.next_extension_watch = self
+            .extensions
+            .has_watchable()
+            .then(|| Instant::now() + EXTENSION_WATCH_INTERVAL);
     }
 
     async fn install_extension_from_url(
@@ -2439,6 +2721,144 @@ fn remote_error(directory: &str, error: ApiError) -> ApiError {
     error
 }
 
+fn validate_store_url(raw: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw.trim()).map_err(|error| format!("invalid store URL: {error}"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("the store URL must not contain credentials".into());
+    }
+    let allowed = match url.scheme() {
+        "https" => true,
+        "http" => is_loopback_url(&url),
+        _ => false,
+    };
+    if !allowed {
+        return Err("the store URL must use https (http is only allowed on loopback)".into());
+    }
+    Ok(url)
+}
+
+fn is_loopback_url(url: &url::Url) -> bool {
+    if url
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("localhost"))
+    {
+        return true;
+    }
+    url.host()
+        .and_then(|host| match host {
+            url::Host::Ipv4(address) => Some(std::net::IpAddr::V4(address)),
+            url::Host::Ipv6(address) => Some(std::net::IpAddr::V6(address)),
+            url::Host::Domain(_) => None,
+        })
+        .is_some_and(|address| address.is_loopback())
+}
+
+fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn store_endpoint() -> Result<(url::Url, String), String> {
+    let raw = std::env::var(STORE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| rchamber_ext::DEFAULT_STORE_URL.to_string());
+    let url = validate_store_url(&raw)?;
+    let key = std::env::var(STORE_KEY_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            rchamber_ext::trusted_public_key(rchamber_ext::DEFAULT_KEY_ID).map(str::to_string)
+        })
+        .ok_or_else(|| "no trusted extension store key is configured".to_string())?;
+    Ok((url, key))
+}
+
+async fn fetch_store_bytes(url: &str, limit: usize, timeout: Duration) -> Result<Vec<u8>, String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("rchamber/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| format!("could not reach the extension store: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "the extension store answered HTTP {}",
+            status.as_u16()
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err("the extension store response is too large".into());
+    }
+    let mut bytes = Vec::new();
+    let mut response = response;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("could not read the extension store response: {error}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err("the extension store response is too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+async fn fetch_store_index() -> Result<StoreCache, String> {
+    let (index_url, key) = store_endpoint()?;
+    let mut signature_url = index_url.clone();
+    signature_url.set_path(&format!("{}.sig", index_url.path()));
+    signature_url.set_query(None);
+    signature_url.set_fragment(None);
+    let (index_bytes, signature_bytes) = tokio::join!(
+        fetch_store_bytes(
+            index_url.as_str(),
+            STORE_INDEX_MAX_BYTES,
+            STORE_HTTP_TIMEOUT
+        ),
+        fetch_store_bytes(
+            signature_url.as_str(),
+            STORE_SIGNATURE_MAX_BYTES,
+            STORE_HTTP_TIMEOUT
+        )
+    );
+    let index_bytes = index_bytes?;
+    let signature = String::from_utf8(signature_bytes?)
+        .map_err(|_| "the extension store signature is not UTF-8".to_string())?;
+    let index = rchamber_ext::verify_index(&index_bytes, signature.trim(), &key)
+        .map_err(|error| format!("the extension store index was rejected: {error}"))?;
+    for entry in &index.entries {
+        let download = entry
+            .download_url(index_url.as_str())
+            .map_err(|error| error.to_string())?;
+        if !same_origin(&index_url, &download)
+            || (download.scheme() == "http" && !is_loopback_url(&download))
+        {
+            return Err(format!(
+                "extension {} points to an untrusted download URL",
+                entry.id
+            ));
+        }
+    }
+    Ok(StoreCache {
+        index_url: index_url.to_string(),
+        index,
+    })
+}
+
 fn event_kind(event: &BackendEvent) -> &'static str {
     match event {
         BackendEvent::Connection(_) => "connection",
@@ -2485,6 +2905,10 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::ExtensionOpenSession(_) => "extension-open-session",
         BackendEvent::ExtensionClipboard(_) => "extension-clipboard",
         BackendEvent::ExtensionOpenUrl(_) => "extension-open-url",
+        BackendEvent::ExtensionStoreLoading => "extension-store-loading",
+        BackendEvent::ExtensionStore { .. } => "extension-store",
+        BackendEvent::ExtensionStoreError { .. } => "extension-store-error",
+        BackendEvent::ExtensionStoreBusy { .. } => "extension-store-busy",
     }
 }
 
@@ -2514,5 +2938,27 @@ mod tests {
         let link = dir.path().join("payload");
         std::os::unix::fs::symlink("/tmp/definitely-missing-rchamber-target", &link).unwrap();
         assert!(confine_extension_path(dir.path(), "payload").is_err());
+    }
+
+    #[test]
+    fn store_urls_require_https_except_loopback() {
+        assert!(validate_store_url("https://rustchamber.dev/extensions/index.json").is_ok());
+        assert!(validate_store_url("http://127.0.0.1:8787/extensions/index.json").is_ok());
+        assert!(validate_store_url("http://localhost:8787/extensions/index.json").is_ok());
+        assert!(validate_store_url("http://rustchamber.dev/extensions/index.json").is_err());
+        assert!(validate_store_url("https://user:pass@rustchamber.dev/index.json").is_err());
+        assert!(validate_store_url("file:///tmp/index.json").is_err());
+    }
+
+    #[test]
+    fn same_origin_compares_scheme_host_and_port() {
+        let base = url::Url::parse("https://rustchamber.dev/extensions/index.json").unwrap();
+        let package = url::Url::parse("https://rustchamber.dev/extensions/packages/a.zip").unwrap();
+        let other = url::Url::parse("https://cdn.example.com/extensions/packages/a.zip").unwrap();
+        assert!(same_origin(&base, &package));
+        assert!(!same_origin(&base, &other));
+        let port =
+            url::Url::parse("https://rustchamber.dev:8443/extensions/packages/a.zip").unwrap();
+        assert!(!same_origin(&base, &port));
     }
 }

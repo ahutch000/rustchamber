@@ -231,7 +231,7 @@ This needs NSIS (`makensis` on `PATH`, or `MAKENSIS=/path/to/makensis`). The out
   documents unpacked into text plus embedded images.
 - **Files** — project tree, editor, find and save, plus native read-only viewers for SQLite, Parquet, ZIP, Jupyter, XLSX/ODS, DOCX and PPTX. CSV exports to Excel.
 - **UI blocks** — agents can draw native tables, charts, forms, choices and progress in a reply with `openui-lang`.
-- **Extensions** — native Lua extensions add panels, status sections, `@` mentions, slash commands, message actions, tool renderers and chat blocks. Build one with `/new-extension`; install links open an approval sheet. See [`docs/extensions.md`](docs/extensions.md).
+- **Extensions** — native Lua extensions add panels, status sections, `@` mentions, slash commands, message actions, tool renderers and chat blocks. Build one with `/new-extension`; install links open an approval sheet. **Settings → Extensions** includes a searchable signed store with pinned-key verification, update checks and one-click updates, and folder installs hot-reload when their files change. See [`docs/extensions.md`](docs/extensions.md).
 - **Run commands** — shell code blocks in a finished reply have a Run button and show their output in place.
 - **Changes** — session diff and per-turn diffs with file statistics.
 - **Git** — status, stage, unstage, discard, commit, branches, log, fetch, pull, and push.
@@ -379,12 +379,13 @@ through the native widget renderer, not an embedded browser.
 
 ## Status
 
-macOS and Linux are the tested targets. Windows x64 builds are published and checked in CI,
-but have not received the same hands-on testing.
+macOS and Linux are the tested targets. Windows x64 builds are published, checked in CI, and
+received a hands-on Windows 11 polish pass covering paths, Explorer reveal, command quoting,
+CLI console output, SSH paths and layout.
 
 Known limits:
 
-- No embedded web preview or MCP configuration editor. Extensions are native Lua packages, not web pages.
+- No embedded web preview. Extensions are native Lua packages, not web pages.
 - Providers, agents, commands, and skills are shown read-only, as reported by OpenCode.
 - AI session renaming, Mini Chat, and worktree moves are visible in menus but disabled
   until their backends exist.

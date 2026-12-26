@@ -3037,17 +3037,21 @@ fn compute(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
 }
 
 fn same_path(a: &str, b: &str) -> bool {
-    a.trim_end_matches('/') == b.trim_end_matches('/')
+    trim_trailing_separators(a) == trim_trailing_separators(b)
+}
+
+fn trim_trailing_separators(path: &str) -> &str {
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let trimmed = path.trim_end_matches(separators);
+    if trimmed.is_empty() { path } else { trimmed }
 }
 
 fn home_relative(path: &std::path::Path) -> String {
     let Some(home) = directories::BaseDirs::new().map(|base| base.home_dir().to_path_buf()) else {
         return path.display().to_string();
     };
-    match path.strip_prefix(home) {
-        Ok(rest) => format!("~/{}", rest.display()),
-        Err(_) => path.display().to_string(),
-    }
+    crate::add_project::home_shorthand(path, &home, cfg!(windows))
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 fn projects(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
@@ -4104,5 +4108,28 @@ mod tests {
         assert!(reopened.open);
         assert_eq!(reopened.opened_at, 6.0);
         assert!(reopened.search.is_empty());
+    }
+
+    #[test]
+    fn same_path_ignores_trailing_separators() {
+        assert!(super::same_path("/work/project", "/work/project/"));
+        assert!(super::same_path("/work/project/", "/work/project"));
+        assert!(!super::same_path("/work/project", "/work/other"));
+        assert!(!super::same_path("/", ""));
+        #[cfg(windows)]
+        assert!(super::same_path(r"C:\work\project", r"C:\work\project\"));
+    }
+
+    #[test]
+    fn home_relative_shows_home_and_nested_folders() {
+        let Some(home) = directories::BaseDirs::new().map(|base| base.home_dir().to_path_buf())
+        else {
+            return;
+        };
+        assert_eq!(super::home_relative(&home), "~");
+        assert_eq!(
+            super::home_relative(&home.join("Documents").join("RustChamber")),
+            "~/Documents/RustChamber"
+        );
     }
 }

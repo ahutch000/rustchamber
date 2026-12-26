@@ -230,16 +230,27 @@ fn config_roots() -> Vec<PathBuf> {
 }
 
 fn expand_home(value: &str) -> PathBuf {
+    expand_home_with(value, home_dir().as_deref(), cfg!(windows))
+}
+
+fn expand_home_with(value: &str, home: Option<&Path>, windows: bool) -> PathBuf {
     let trimmed = value.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/")
-        && let Some(home) = home_dir()
+    let rest = trimmed.strip_prefix("~/").or_else(|| {
+        if windows {
+            trimmed.strip_prefix(r"~\")
+        } else {
+            None
+        }
+    });
+    if let Some(rest) = rest
+        && let Some(home) = home
     {
         return home.join(rest);
     }
     if trimmed == "~"
-        && let Some(home) = home_dir()
+        && let Some(home) = home
     {
-        return home;
+        return home.to_path_buf();
     }
     PathBuf::from(trimmed)
 }
@@ -926,6 +937,32 @@ mod tests {
                 "{option}"
             );
         }
+    }
+
+    #[test]
+    fn expands_tilde_paths_with_each_platform_separator() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            expand_home_with("~/key", Some(home), false),
+            home.join("key")
+        );
+        assert_eq!(expand_home_with("~", Some(home), false), home.to_path_buf());
+        assert_eq!(
+            expand_home_with(r"~\.ssh\config", Some(home), true),
+            home.join(r".ssh\config")
+        );
+        assert_eq!(
+            expand_home_with(r"~\.ssh\config", Some(home), false),
+            PathBuf::from(r"~\.ssh\config")
+        );
+        assert_eq!(
+            expand_home_with("/abs/key", Some(home), true),
+            PathBuf::from("/abs/key")
+        );
+        assert_eq!(
+            expand_home_with("~/key", None, false),
+            PathBuf::from("~/key")
+        );
     }
 
     #[test]

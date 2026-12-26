@@ -9,7 +9,7 @@ use eframe::egui::{
 };
 use rchamber_api::models::Project;
 use rchamber_app::ToastKind;
-use rchamber_app::workspace::{ProjectEntry, paths_match};
+use rchamber_app::workspace::{ProjectEntry, canonical_path, paths_match};
 use rchamber_git::repo;
 
 use crate::app::RustChamber;
@@ -191,7 +191,7 @@ impl State {
             self.error = Some(format!("Folder not found: {}", display_path(&path)));
             return;
         }
-        self.path = path.canonicalize().unwrap_or(path);
+        self.path = canonical_path(&path);
         self.path_input = display_path(&self.path);
         self.listing = load_listing(&self.path, projects);
         self.selected = None;
@@ -275,7 +275,7 @@ pub fn normalize_dir(input: &str) -> PathBuf {
     if path.as_os_str().is_empty() {
         return path;
     }
-    path.canonicalize().unwrap_or(path)
+    canonical_path(&path)
 }
 
 pub fn parent_dir(path: &Path) -> Option<PathBuf> {
@@ -285,13 +285,22 @@ pub fn parent_dir(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn display_path(path: &Path) -> String {
-    let home = home_dir();
-    if path == home {
-        return "~".into();
+    home_shorthand(path, &home_dir(), cfg!(windows)).unwrap_or_else(|| path.display().to_string())
+}
+
+pub(crate) fn home_shorthand(path: &Path, home: &Path, windows: bool) -> Option<String> {
+    let rest = path.strip_prefix(home).ok()?;
+    if rest.as_os_str().is_empty() {
+        return Some("~".into());
     }
-    match path.strip_prefix(&home) {
-        Ok(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
-        _ => path.display().to_string(),
+    Some(format_home_relative(&rest.to_string_lossy(), windows))
+}
+
+fn format_home_relative(rest: &str, windows: bool) -> String {
+    if windows {
+        format!("~/{}", rest.replace('\\', "/"))
+    } else {
+        format!("~/{rest}")
     }
 }
 
@@ -444,7 +453,7 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
                 .and_then(|chat| chat.session.directory().map(str::to_string))
         })
         .map(PathBuf::from)
-        .map(|path| path.canonicalize().unwrap_or(path));
+        .map(|path| canonical_path(&path));
     let p = app.palette.clone();
     let screen = ctx.content_rect();
     let width = MODAL_WIDTH.min((screen.width() - MODAL_GAP * 2.0).max(260.0));
@@ -1923,12 +1932,12 @@ mod tests {
         let home = home_dir();
         assert_eq!(expand_home("~"), home);
         assert_eq!(expand_home("~/Projects"), home.join("Projects"));
+        assert_eq!(expand_home(r"~\Projects"), home.join("Projects"));
         assert_eq!(expand_home(" /tmp/example "), PathBuf::from("/tmp/example"));
+        let root = std::env::temp_dir();
         assert_eq!(
-            normalize_dir("/tmp/../tmp"),
-            Path::new("/tmp")
-                .canonicalize()
-                .unwrap_or_else(|_| PathBuf::from("/tmp"))
+            normalize_dir(&root.join(".").to_string_lossy()),
+            canonical_path(&root)
         );
     }
 
@@ -1941,6 +1950,29 @@ mod tests {
             "~/Projects".to_string()
         );
         assert_eq!(display_path(Path::new("/tmp/example")), "/tmp/example");
+    }
+
+    #[test]
+    fn home_shorthand_uses_forward_slashes_for_nested_folders() {
+        let home = Path::new("home").join("ada");
+        let nested = home.join("Projects").join("RustChamber");
+        assert_eq!(
+            home_shorthand(&nested, &home, cfg!(windows)),
+            Some("~/Projects/RustChamber".to_string())
+        );
+        assert_eq!(
+            home_shorthand(&home, &home, cfg!(windows)),
+            Some("~".to_string())
+        );
+        assert_eq!(home_shorthand(Path::new("elsewhere"), &home, true), None);
+        assert_eq!(
+            format_home_relative(r"Projects\RustChamber", true),
+            "~/Projects/RustChamber"
+        );
+        assert_eq!(
+            format_home_relative(r"Projects\RustChamber", false),
+            r"~/Projects\RustChamber"
+        );
     }
 
     #[test]

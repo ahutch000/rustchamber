@@ -2082,7 +2082,14 @@ fn writable(location: &str, path: &str) -> bool {
     if location.is_empty() || !root.is_absolute() {
         return true;
     }
-    local_path(location, path).starts_with(root)
+    let candidate = local_path(location, path);
+    if candidate
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    candidate.starts_with(root)
 }
 
 fn estimate_width(ui: &Ui, text: &str) -> f32 {
@@ -3121,9 +3128,27 @@ mod tests {
 
     #[test]
     fn writable_stays_inside_the_workspace() {
-        assert!(writable("/work/project", "src/main.rs"));
-        assert!(writable("/work/project", "/work/project/src/main.rs"));
-        assert!(!writable("/work/project", "/elsewhere/main.rs"));
+        let root = std::env::temp_dir().join("rchamber-files-workspace-root");
+        let root = root.to_string_lossy().into_owned();
+        let inside = std::env::temp_dir()
+            .join("rchamber-files-workspace-root")
+            .join("src")
+            .join("main.rs");
+        let outside = std::env::temp_dir()
+            .join("rchamber-files-workspace-outside")
+            .join("main.rs");
+        assert!(writable(&root, "src/main.rs"));
+        assert!(writable(&root, &inside.to_string_lossy()));
+        assert!(!writable(&root, &outside.to_string_lossy()));
+    }
+
+    #[test]
+    fn writable_rejects_lexical_traversal() {
+        let root = std::env::temp_dir().join("rchamber-files-workspace-root");
+        let root = root.to_string_lossy().into_owned();
+        assert!(!writable(&root, "../elsewhere/main.rs"));
+        assert!(!writable(&root, "src/../../elsewhere/main.rs"));
+        assert!(writable(&root, "src/./main.rs"));
     }
 
     #[test]

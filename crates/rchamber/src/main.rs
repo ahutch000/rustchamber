@@ -115,11 +115,90 @@ fn app_version() -> &'static str {
 #[cfg(windows)]
 fn attach_parent_console() {
     const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn AttachConsole(process_id: u32) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut std::ffi::c_void,
+            creation: u32,
+            flags: u32,
+            template: isize,
+        ) -> isize;
+        fn GetStdHandle(which: u32) -> isize;
+        fn SetStdHandle(which: u32, handle: isize) -> i32;
     }
+
+    let valid = |handle: isize| handle != 0 && handle != INVALID_HANDLE_VALUE;
+    let open_console = |name: &str, access: u32| -> isize {
+        let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
+        unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+        }
+    };
+    // AttachConsole does not reliably leave this process's standard handles
+    // alone. Without valid handles bound to CONOUT$, `rchamber --version` and
+    // `rchamber ext check` print nothing in a release build (which uses the
+    // windows subsystem). Piped or redirected streams keep their handle.
     unsafe {
-        AttachConsole(ATTACH_PARENT_PROCESS);
+        let stdin = GetStdHandle(STD_INPUT_HANDLE);
+        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        let stderr = GetStdHandle(STD_ERROR_HANDLE);
+        let stdin_missing = !valid(stdin);
+        let stdout_missing = !valid(stdout);
+        let stderr_missing = !valid(stderr);
+        if !(stdin_missing || stdout_missing || stderr_missing) {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        if !stdin_missing {
+            SetStdHandle(STD_INPUT_HANDLE, stdin);
+        }
+        if !stdout_missing {
+            SetStdHandle(STD_OUTPUT_HANDLE, stdout);
+        }
+        if !stderr_missing {
+            SetStdHandle(STD_ERROR_HANDLE, stderr);
+        }
+        if stdout_missing || stderr_missing {
+            let output = open_console("CONOUT$", GENERIC_READ | GENERIC_WRITE);
+            if valid(output) {
+                if stdout_missing {
+                    SetStdHandle(STD_OUTPUT_HANDLE, output);
+                }
+                if stderr_missing {
+                    SetStdHandle(STD_ERROR_HANDLE, output);
+                }
+            }
+        }
+        if stdin_missing {
+            let input = open_console("CONIN$", GENERIC_READ | GENERIC_WRITE);
+            if valid(input) {
+                SetStdHandle(STD_INPUT_HANDLE, input);
+            }
+        }
     }
 }

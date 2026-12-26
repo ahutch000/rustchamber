@@ -417,6 +417,8 @@ pub struct UiState {
     pub extension_approval: Option<String>,
     pub extension_remove: Option<String>,
     pub extension_logs: HashSet<String>,
+    pub extension_store_query: String,
+    pub extension_store_requested: bool,
 }
 
 impl UiState {

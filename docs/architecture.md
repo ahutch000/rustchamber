@@ -192,6 +192,17 @@ calls/effects from a thread worker, and `WorkerRequest::Reply` answers a process
 Extension instructions are appended to the prompt just before it is sent, and
 `turn.finished` / `permission.asked` events are broadcast to extensions that declared them.
 
+The signed extension store lives at `https://rustchamber.dev/extensions/index.json`, with a
+detached Ed25519 `index.json.sig` and per-entry signatures over id, version and archive
+digest. The app pins the public key in `rchamber-ext/src/store.rs`, enforces https (loopback
+http only for local tests), refuses redirects, caps the index at 2 MiB and archives at 40 MiB,
+and checks size, SHA-256 and signatures before installing. Store installs are ordinary copied
+packages with a `store` source; updates replace the package in place, keep grants when the
+capability list is unchanged, and return to Needs approval when new capabilities appear.
+Active folder extensions are fingerprinted (path, size, mtime) twice per second while any are
+present, and reload their worker after the same change is seen on two scans; idle with no
+folder extensions runs no timer.
+
 ## Theme engine
 
 Palettes come from bundled JSON theme files. Each file defines a light or dark variant; the
