@@ -166,6 +166,15 @@ pub enum Action {
         theme: String,
         locale: String,
     },
+    LoadExtensionStore {
+        force: bool,
+    },
+    InstallStoreExtension {
+        id: String,
+    },
+    UpdateStoreExtension {
+        id: String,
+    },
     Reconnect,
     Shutdown,
 }
@@ -299,6 +308,18 @@ pub enum BackendEvent {
     ExtensionOpenSession(String),
     ExtensionClipboard(String),
     ExtensionOpenUrl(String),
+    ExtensionStoreLoading,
+    ExtensionStore {
+        entries: Vec<rchamber_ext::StoreEntry>,
+        index_url: String,
+    },
+    ExtensionStoreError {
+        message: String,
+    },
+    ExtensionStoreBusy {
+        id: String,
+        busy: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

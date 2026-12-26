@@ -30,6 +30,21 @@ The same flow works from a chat link:
 [Install Deploys](rchamber://extensions/install?path=/Users/me/rustchamber-extensions/deploys)
 ```
 
+## Store
+
+**Settings → Extensions** also lists the signed RustChamber registry at
+`https://rustchamber.dev/extensions/index.json`. Search by name, description, category,
+permission or contribution, then press **Install**. The app pins an Ed25519 registry key and
+verifies the detached index signature, every entry signature and the archive SHA-256 before
+unpacking a package. Store packages are copied into `extensions/` like archives and show
+**Update** when a newer signed version is published; **Update all** applies every pending
+update. An update that adds capabilities returns to **Needs approval** until you allow the
+new list. Folder installs are never overwritten by the store: saving their files reloads the
+worker automatically after two stable scans.
+
+The registry address and key can be overridden for local testing with
+`RCHAMBER_EXTENSION_STORE_URL` and `RCHAMBER_EXTENSION_STORE_KEY`.
+
 ## What a permission means
 
 | Permission | What it allows |

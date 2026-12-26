@@ -9,7 +9,9 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+base64.workspace = true
 directories.workspace = true
+ed25519-dalek.workspace = true
 mlua = { version = "0.12", features = ["lua54", "vendored", "serialize"] }
 semver.workspace = true
 serde.workspace = true

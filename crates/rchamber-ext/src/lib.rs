@@ -6,6 +6,8 @@ pub mod registry;
 pub mod runtime;
 pub mod skill;
 pub mod storage;
+pub mod store;
+pub mod watch;
 pub mod widget;
 pub mod worker;
 
@@ -14,7 +16,7 @@ pub use link::{InstallLink, parse_install_link, parse_session_link};
 pub use manifest::{
     API_VERSION, ActionContribution, BlockContribution, CommandContribution, Contributes,
     FileEditorContribution, Integration, Manifest, ManifestError, Mentions, PanelContribution,
-    Runtime, RuntimeKind, StatusSection, ToolRenderer,
+    Runtime, RuntimeKind, StatusSection, ToolRenderer, capability_label,
 };
 pub use openui::{ParseError, parse as parse_openui};
 pub use registry::{
@@ -25,6 +27,12 @@ pub use runtime::{
 };
 pub use skill::{AUTHORING_SKILL, materialize_authoring_skill};
 pub use storage::{ExtensionStorage, StorageError};
+pub use store::{
+    DEFAULT_KEY_ID, DEFAULT_STORE_URL, STORE_SCHEMA, StoreEntry, StoreError, StoreIndex,
+    TRUSTED_KEYS, entry_signature_payload, sha256_hex, trusted_public_key, verify_entry,
+    verify_index,
+};
+pub use watch::folder_fingerprint;
 pub use widget::{
     BlockResponse, ButtonVariant, Cell, ChoiceOption, Direction, KeyValueItem, ListItem, Series,
     StepItem, StepStatus, TabItem, Tone, Widget,

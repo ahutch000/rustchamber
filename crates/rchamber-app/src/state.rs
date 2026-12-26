@@ -263,8 +263,26 @@ pub struct ExtensionLogLine {
 pub const EXTENSION_LOG_LINES: usize = 200;
 
 #[derive(Default)]
+pub struct ExtensionStoreState {
+    pub requested: bool,
+    pub loading: bool,
+    pub loaded: bool,
+    pub error: Option<String>,
+    pub index_url: Option<String>,
+    pub entries: Vec<rchamber_ext::StoreEntry>,
+    pub busy: HashSet<String>,
+}
+
+impl ExtensionStoreState {
+    pub fn find(&self, id: &str) -> Option<&rchamber_ext::StoreEntry> {
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+}
+
+#[derive(Default)]
 pub struct ExtensionUiState {
     pub installed: Vec<rchamber_ext::InstalledExtension>,
+    pub store: ExtensionStoreState,
     pub status: HashMap<String, Vec<Widget>>,
     pub panels: HashMap<String, Vec<Widget>>,
     pub panel_revisions: HashMap<String, u64>,
@@ -784,6 +802,41 @@ impl AppModel {
             }
             BackendEvent::ExtensionOpenUrl(url) => {
                 self.pending_open_url = Some(url);
+            }
+            BackendEvent::ExtensionStoreLoading => {
+                self.extensions.store.loading = true;
+                self.extensions.store.requested = true;
+                self.extensions.store.error = None;
+            }
+            BackendEvent::ExtensionStore { entries, index_url } => {
+                self.extensions.store.loading = false;
+                self.extensions.store.requested = true;
+                self.extensions.store.loaded = true;
+                self.extensions.store.error = None;
+                self.extensions.store.index_url = Some(index_url);
+                self.extensions.store.entries = entries;
+                let installed: HashSet<String> = self
+                    .extensions
+                    .installed
+                    .iter()
+                    .map(|extension| extension.manifest.id.clone())
+                    .collect();
+                self.extensions
+                    .store
+                    .busy
+                    .retain(|id| installed.contains(id));
+            }
+            BackendEvent::ExtensionStoreError { message } => {
+                self.extensions.store.loading = false;
+                self.extensions.store.requested = true;
+                self.extensions.store.error = Some(message);
+            }
+            BackendEvent::ExtensionStoreBusy { id, busy } => {
+                if busy {
+                    self.extensions.store.busy.insert(id);
+                } else {
+                    self.extensions.store.busy.remove(&id);
+                }
             }
         }
     }
@@ -1831,6 +1884,52 @@ mod tests {
             sessions,
             ..AppModel::default()
         }
+    }
+
+    #[test]
+    fn store_events_update_state_and_keep_good_entries_on_error() {
+        let mut model = AppModel::default();
+        model.apply(BackendEvent::ExtensionStoreLoading);
+        assert!(model.extensions.store.loading);
+        assert!(model.extensions.store.requested);
+        let entry = rchamber_ext::StoreEntry {
+            id: "deploys".into(),
+            name: "Deploys".into(),
+            version: "1.0.0".into(),
+            description: None,
+            author: None,
+            icon: None,
+            categories: Vec::new(),
+            capabilities: Vec::new(),
+            contributes: Vec::new(),
+            download: "packages/deploys-1.0.0.zip".into(),
+            sha256: "0".repeat(64),
+            size: 1,
+            published_at: 0,
+            signature: "sig".into(),
+        };
+        model.apply(BackendEvent::ExtensionStore {
+            entries: vec![entry],
+            index_url: "https://rustchamber.dev/extensions/index.json".into(),
+        });
+        assert!(model.extensions.store.loaded);
+        assert!(!model.extensions.store.loading);
+        assert_eq!(model.extensions.store.entries.len(), 1);
+        model.apply(BackendEvent::ExtensionStoreError {
+            message: "offline".into(),
+        });
+        assert_eq!(model.extensions.store.error.as_deref(), Some("offline"));
+        assert_eq!(model.extensions.store.entries.len(), 1);
+        model.apply(BackendEvent::ExtensionStoreBusy {
+            id: "deploys".into(),
+            busy: true,
+        });
+        assert!(model.extensions.store.busy.contains("deploys"));
+        model.apply(BackendEvent::ExtensionStoreBusy {
+            id: "deploys".into(),
+            busy: false,
+        });
+        assert!(!model.extensions.store.busy.contains("deploys"));
     }
 
     #[test]

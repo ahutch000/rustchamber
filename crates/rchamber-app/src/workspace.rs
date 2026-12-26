@@ -455,6 +455,39 @@ impl WorkspaceStore {
     }
 }
 
+/// Removes the `\\?\` verbatim prefix that `canonicalize` adds on Windows.
+///
+/// Verbatim drive paths (`\\?\C:\...`) become plain drive paths and verbatim
+/// UNC paths (`\\?\UNC\server\share`) become `\\server\share`. Device paths
+/// without a drive or share keep their prefix. Other inputs are unchanged.
+pub fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+        {
+            return rest.to_string();
+        }
+    }
+    path.to_string()
+}
+
+/// Canonicalizes a path without leaking the Windows verbatim prefix.
+pub fn canonical_path(path: &Path) -> PathBuf {
+    match path.canonicalize() {
+        Ok(canonical) => match canonical.to_str() {
+            Some(text) => PathBuf::from(strip_verbatim_prefix(text)),
+            None => canonical,
+        },
+        Err(_) => path.to_path_buf(),
+    }
+}
+
 pub fn normalize_path(path: &str) -> String {
     let trimmed = path.trim();
     let mut normalized = trimmed;
@@ -467,10 +500,9 @@ pub fn normalize_path(path: &str) -> String {
     if normalized.is_empty() {
         return String::new();
     }
-    match Path::new(normalized).canonicalize() {
-        Ok(path) => path.to_string_lossy().into_owned(),
-        Err(_) => normalized.to_string(),
-    }
+    canonical_path(Path::new(normalized))
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub fn paths_match(left: &str, right: &str) -> bool {
@@ -552,6 +584,35 @@ mod tests {
         assert_eq!(restored.display.grouping, SessionGrouping::Time);
         assert_eq!(restored.display.project_sort, ProjectSort::Name);
         assert!(restored.display.detailed_rows);
+    }
+
+    #[test]
+    fn strips_the_windows_verbatim_prefix_from_canonical_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\C:\Users\me\project"),
+            r"C:\Users\me\project"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\project"),
+            r"\\server\share\project"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\Volume{1234}\project"),
+            r"\\?\Volume{1234}\project"
+        );
+        assert_eq!(
+            strip_verbatim_prefix("/home/me/project"),
+            "/home/me/project"
+        );
+        assert_eq!(strip_verbatim_prefix(r"C:\Users\me"), r"C:\Users\me");
+    }
+
+    #[test]
+    fn canonical_paths_are_not_verbatim() {
+        let canonical = canonical_path(&std::env::temp_dir());
+        assert!(canonical.is_absolute());
+        assert!(!canonical.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(canonical, canonical_path(&canonical));
     }
 
     #[test]
