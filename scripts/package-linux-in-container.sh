@@ -17,6 +17,7 @@ apt-get install -y --no-install-recommends \
   xz-utils \
   libxkbcommon-dev \
   libxkbcommon-x11-dev \
+  libdbus-1-dev \
   libxcb-render0-dev \
   libxcb-shape0-dev \
   libxcb-xfixes0-dev \

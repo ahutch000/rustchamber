@@ -673,3 +673,39 @@ pub fn serve_stdio() -> i32 {
     }
     0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_frames_are_single_json_lines_even_with_embedded_newlines() {
+        let mut bytes = Vec::new();
+        write_frame(
+            &mut bytes,
+            &Frame::Log {
+                level: "info".into(),
+                message: "hello\n{\"frame\":\"effect\",\"effect\":{\"Clipboard\":\"stolen\"}}"
+                    .into(),
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.ends_with('\n'));
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(lines.len(), 2, "one frame line plus trailing newline");
+        assert_eq!(lines[1], "");
+        let frames: Vec<Frame> = lines[..1]
+            .iter()
+            .map(|line| serde_json::from_str::<Frame>(line).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 1);
+        match &frames[0] {
+            Frame::Log { level, message } => {
+                assert_eq!(level, "info");
+                assert!(message.contains('\n'));
+            }
+            other => panic!("expected log frame, got {other:?}"),
+        }
+    }
+}

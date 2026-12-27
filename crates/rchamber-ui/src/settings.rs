@@ -93,6 +93,11 @@ enum Section {
     Commands,
     Skills,
     Compute,
+    Accessibility,
+    Trust,
+    Desktop,
+    Transfer,
+    Editor,
 }
 
 impl Section {
@@ -109,6 +114,11 @@ impl Section {
             Section::Commands => Icon::Terminal,
             Section::Skills => Icon::File,
             Section::Compute => Icon::Spark,
+            Section::Accessibility => Icon::Eye,
+            Section::Trust => Icon::ShieldCheck,
+            Section::Desktop => Icon::MessageSquare,
+            Section::Transfer => Icon::FolderInput,
+            Section::Editor => Icon::Pencil,
         }
     }
 }
@@ -121,6 +131,11 @@ fn nav_title(section: Section) -> &'static str {
         Section::Shortcuts => "Shortcuts & Keymap",
         Section::Extensions => "Extensions (Lua 5.4)",
         Section::About => "Privacy & Audit Log",
+        Section::Accessibility => "Accessibility",
+        Section::Trust => "Trust & Privacy",
+        Section::Desktop => "Desktop Integration",
+        Section::Transfer => "Import & Export",
+        Section::Editor => "Editor",
         _ => "",
     }
 }
@@ -152,7 +167,7 @@ pub struct Page {
     keywords: &'static [&'static str],
 }
 
-pub static PAGES: [Page; 11] = [
+pub static PAGES: [Page; 16] = [
     Page {
         section: Section::General,
         label: "General",
@@ -295,6 +310,112 @@ pub static PAGES: [Page; 11] = [
             "local",
         ],
     },
+    Page {
+        section: Section::Accessibility,
+        label: "Accessibility",
+        description: "High contrast, reduced motion, focus visibility and screen-reader support.",
+        group: Group::General,
+        keywords: &[
+            "accessibility",
+            "a11y",
+            "contrast",
+            "high contrast",
+            "screen reader",
+            "voiceover",
+            "narrator",
+            "orca",
+            "reduced motion",
+            "focus",
+            "keyboard navigation",
+        ],
+    },
+    Page {
+        section: Section::Trust,
+        label: "Trust & Privacy",
+        description: "Keychain secrets, encrypted local state, per-project capabilities and the audit log.",
+        group: Group::General,
+        keywords: &[
+            "trust",
+            "privacy",
+            "security",
+            "keychain",
+            "keyring",
+            "secret service",
+            "credential",
+            "password",
+            "encrypt",
+            "vault",
+            "audit",
+            "capability",
+            "capabilities",
+            "permissions",
+            "log",
+        ],
+    },
+    Page {
+        section: Section::Desktop,
+        label: "Desktop Integration",
+        description: "Tray status, global summon hotkey, desktop notifications, CLI and URL entry.",
+        group: Group::General,
+        keywords: &[
+            "desktop",
+            "tray",
+            "menu bar",
+            "status",
+            "notification",
+            "notifications",
+            "hotkey",
+            "shortcut",
+            "global",
+            "summon",
+            "cli",
+            "url",
+            "rchamber://",
+            "deep link",
+        ],
+    },
+    Page {
+        section: Section::Transfer,
+        label: "Import & Export",
+        description: "Bring projects, themes, prompts and settings from another workspace, or export a portable bundle.",
+        group: Group::Workspace,
+        keywords: &[
+            "import",
+            "export",
+            "transfer",
+            "migrate",
+            "migration",
+            "workspace",
+            "opencode",
+            "openchamber",
+            "backup",
+            "restore",
+            "projects",
+            "themes",
+            "prompts",
+            "settings",
+        ],
+    },
+    Page {
+        section: Section::Editor,
+        label: "Editor",
+        description: "Tree-sitter highlighting, diagnostics, go-to-definition and format on save.",
+        group: Group::Workspace,
+        keywords: &[
+            "editor",
+            "tree-sitter",
+            "syntax",
+            "highlight",
+            "diagnostics",
+            "definition",
+            "go to definition",
+            "format",
+            "format on save",
+            "formatter",
+            "rustfmt",
+            "prettier",
+        ],
+    },
 ];
 
 pub fn open_page(ctx: &egui::Context, index: usize) {
@@ -333,6 +454,11 @@ fn nav_rank(section: Section) -> u8 {
         Section::Agents => 8,
         Section::Commands => 9,
         Section::Skills => 10,
+        Section::Accessibility => 11,
+        Section::Trust => 12,
+        Section::Desktop => 13,
+        Section::Transfer => 5,
+        Section::Editor => 7,
     }
 }
 
@@ -372,6 +498,15 @@ fn matches(page: &Page, needle: &str) -> bool {
     needle
         .split_whitespace()
         .all(|token| words.iter().any(|word| word.starts_with(token)))
+}
+
+fn search_results(needle: &str) -> Vec<&'static Page> {
+    let needle = needle.trim().to_lowercase();
+    PAGES.iter().filter(|page| matches(page, &needle)).collect()
+}
+
+fn search_result_section(results: &[&Page], index: usize) -> Option<Section> {
+    results.get(index).map(|page| page.section)
 }
 
 fn get<T: Clone + Send + Sync + Default + 'static>(ctx: &egui::Context, id: Id) -> T {
@@ -483,14 +618,14 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
     }
 
     let needle = overlay.search.trim().to_lowercase();
-    let results: Vec<&Page> = PAGES.iter().filter(|page| matches(page, &needle)).collect();
+    let results: Vec<&Page> = search_results(&needle);
     if results.is_empty() {
         overlay.search_index = 0;
     } else {
         overlay.search_index = overlay.search_index.min(results.len() - 1);
     }
 
-    let mut open_result: Option<usize> = None;
+    let mut open_result: Option<Section> = None;
     if !closing && !needle.is_empty() && ctx.memory(|memory| memory.has_focus(search_id)) {
         let down = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
         let up = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
@@ -503,7 +638,7 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
         if !results.is_empty()
             && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter))
         {
-            open_result = Some(overlay.search_index);
+            open_result = search_result_section(&results, overlay.search_index);
         }
     }
 
@@ -658,7 +793,7 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
                             for (index, page) in group_results {
                                 let active = index == overlay.search_index;
                                 if search_row(ui, &p, page, active).clicked() {
-                                    open_result = Some(index);
+                                    open_result = Some(page.section);
                                 }
                                 ui.add_space(NAV_ROW_GAP);
                             }
@@ -691,6 +826,11 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
                         Section::Commands => commands(ui, app, &p),
                         Section::Skills => skills(ui, app, &p),
                         Section::Compute => compute(ui, app, &p),
+                        Section::Accessibility => crate::settings_accessibility::show(ui, app, &p),
+                        Section::Trust => crate::settings_trust::show(ui, app, &p),
+                        Section::Desktop => crate::settings_desktop::show(ui, app, &p),
+                        Section::Transfer => crate::settings_transfer::show(ui, app, &p),
+                        Section::Editor => crate::settings_editor::show(ui, app, &p),
                     });
                 });
 
@@ -725,11 +865,10 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
     if !closing && modal.should_close() {
         close = true;
     }
-    if let Some(index) = open_result
+    if let Some(section) = open_result
         && !closing
-        && let Some(page) = PAGES.get(index)
     {
-        next_section = Some(page.section);
+        next_section = Some(section);
     }
     if let Some(next) = next_section
         && !closing
@@ -831,6 +970,7 @@ fn nav_search(ui: &mut Ui, p: &Palette, query: &mut String, id: Id, rect: Rect) 
         .font(theme::font(theme::TEXT_UI_LABEL))
         .desired_width(f32::INFINITY);
     let edit_response = child.add(edit);
+    crate::widgets::name(&edit_response, "Search settings");
     if response.clicked() {
         edit_response.request_focus();
     }
@@ -840,6 +980,8 @@ fn nav_search(ui: &mut Ui, p: &Palette, query: &mut String, id: Id, rect: Rect) 
             Vec2::splat(20.0),
         );
         let clear_response = ui.interact(clear, id.with("clear"), Sense::click());
+        clear_response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Clear search"));
         icons::paint(
             ui,
             Icon::Close,
@@ -867,7 +1009,9 @@ fn nav_search(ui: &mut Ui, p: &Palette, query: &mut String, id: Id, rect: Rect) 
         memory.set_focus_lock_filter(
             id,
             EventFilter {
-                tab: true,
+                // Keep Tab free so keyboard users can leave the search field for the
+                // settings rows below.
+                tab: false,
                 horizontal_arrows: false,
                 vertical_arrows: false,
                 escape: false,
@@ -878,10 +1022,11 @@ fn nav_search(ui: &mut Ui, p: &Palette, query: &mut String, id: Id, rect: Rect) 
 
 fn nav_group_heading(ui: &mut Ui, p: &Palette, label: &str) {
     ui.add_space(NAV_GROUP_TOP);
-    let (rect, _) = ui.allocate_exact_size(
+    let (rect, response) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), NAV_GROUP_HEIGHT),
         Sense::hover(),
     );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
     ui.painter().text(
         Pos2::new(rect.left() + 8.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -892,6 +1037,61 @@ fn nav_group_heading(ui: &mut Ui, p: &Palette, label: &str) {
     ui.add_space(NAV_GROUP_BOTTOM);
 }
 
+#[derive(Clone, Default)]
+struct NavKeyboard {
+    pass: u64,
+    handled_pass: u64,
+    ids: Vec<Id>,
+    previous: Vec<Id>,
+}
+
+fn nav_row_keyboard(ui: &Ui, response: &egui::Response) {
+    let ctx = ui.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    let key = Id::unique("settings.nav.keyboard");
+    let mut state: NavKeyboard = ctx.data(|data| data.get_temp(key)).unwrap_or_default();
+    if state.pass != pass {
+        state.previous = std::mem::take(&mut state.ids);
+        state.pass = pass;
+    }
+    state.ids.push(response.id);
+    if state.handled_pass != pass
+        && state.previous.contains(&response.id)
+        && response.has_focus()
+        && let Some(index) = state.previous.iter().position(|id| *id == response.id)
+    {
+        let len = state.previous.len();
+        let (down, up, home, end) = ctx.input_mut(|input| {
+            (
+                input.consume_key(Modifiers::NONE, Key::ArrowDown),
+                input.consume_key(Modifiers::NONE, Key::ArrowUp),
+                input.consume_key(Modifiers::NONE, Key::Home),
+                input.consume_key(Modifiers::NONE, Key::End),
+            )
+        });
+        let target = if down {
+            Some((index + 1) % len)
+        } else if up {
+            Some((index + len - 1) % len)
+        } else if home {
+            Some(0)
+        } else if end {
+            Some(len - 1)
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            state.handled_pass = pass;
+            let target_id = state.previous[target];
+            ctx.memory_mut(|memory| memory.request_focus(target_id));
+        }
+    }
+    if response.gained_focus() {
+        response.scroll_to_me(Some(Align::Center));
+    }
+    ctx.data_mut(|data| data.insert_temp(key, state));
+}
+
 fn nav_row(
     ui: &mut Ui,
     p: &Palette,
@@ -899,11 +1099,20 @@ fn nav_row(
     active: bool,
     chip: Option<&str>,
 ) -> egui::Response {
+    let title = nav_title(page.section);
+    let title = if title.is_empty() { page.label } else { title };
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), NAV_ROW_HEIGHT),
         Sense::click(),
     );
     crate::widgets::pointer(ui, &response);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, title));
+    if ui.ctx().has_accesskit_node(response.id) {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_selected(active);
+        });
+    }
+    nav_row_keyboard(ui, &response);
     let pressed = response.is_pointer_button_down_on();
     let fill = if active {
         p.selection
@@ -940,8 +1149,6 @@ fn nav_row(
                 + 14.0
         })
         .unwrap_or(0.0);
-    let title = nav_title(page.section);
-    let title = if title.is_empty() { page.label } else { title };
     let label_rect = Rect::from_min_max(
         Pos2::new(rect.left() + 32.0, rect.top()),
         Pos2::new(rect.right() - 8.0 - chip_width, rect.bottom()),
@@ -977,6 +1184,14 @@ fn nav_row(
             p.fg_muted,
         );
     }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(theme::radius::MD),
+            Stroke::new(2.0, p.focus_ring),
+            egui::StrokeKind::Inside,
+        );
+    }
     response
 }
 
@@ -1000,6 +1215,13 @@ fn search_row(ui: &mut Ui, p: &Palette, page: &Page, active: bool) -> egui::Resp
     let height = 12.0 + theme::LINE_LABEL + description_height;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     crate::widgets::pointer(ui, &response);
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, page.label));
+    if ui.ctx().has_accesskit_node(response.id) {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_selected(active);
+        });
+    }
     let fill = if active {
         p.selection
     } else if response.hovered() {
@@ -1032,6 +1254,14 @@ fn search_row(ui: &mut Ui, p: &Palette, page: &Page, active: bool) -> egui::Resp
             Pos2::new(text_left, clip.top()),
             description,
             p.fg_muted,
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(theme::radius::MD),
+            Stroke::new(2.0, p.focus_ring),
+            egui::StrokeKind::Inside,
         );
     }
     response
@@ -3458,6 +3688,23 @@ fn connection_dialog(ctx: &egui::Context, app: &mut RustChamber) {
     };
     let p = app.palette.clone();
     let editing = state.id.is_some();
+    let original_connection = state
+        .id
+        .as_deref()
+        .and_then(|id| app.model.connections.find(id))
+        .cloned();
+    let original_inline_password = original_connection
+        .as_ref()
+        .and_then(|connection| connection.password.clone())
+        .filter(|password| !password.is_empty());
+    let original_endpoint = original_connection.as_ref().map(|connection| {
+        if connection.is_ssh() {
+            connection.ssh.clone()
+        } else {
+            connection.endpoint.clone()
+        }
+    });
+    let stored_in_keychain = editing && original_inline_password.is_none();
     let title = if editing {
         "Edit server"
     } else if state.kind == ConnectionKind::Ssh {
@@ -3498,11 +3745,26 @@ fn connection_dialog(ctx: &egui::Context, app: &mut RustChamber) {
                     Id::unique("connection-dialog/endpoint"),
                 );
                 ui.add_space(6.0);
+                let target_unchanged = crate::add_project::connection_target_unchanged(
+                    original_endpoint.as_deref(),
+                    &state.value,
+                );
+                if editing
+                    && !target_unchanged
+                    && original_inline_password
+                        .as_deref()
+                        .is_some_and(|original| state.password == original)
+                {
+                    state.password.clear();
+                }
                 dialogs_connection_field(
                     ui,
                     &p,
                     "Password (optional)",
-                    "OPENCODE_PASSWORD",
+                    crate::add_project::connection_password_hint(
+                        editing,
+                        stored_in_keychain && target_unchanged,
+                    ),
                     &mut state.password,
                     true,
                     Id::unique("connection-dialog/password"),
@@ -3661,6 +3923,11 @@ fn remove_connection_dialog(ctx: &egui::Context, app: &mut RustChamber) {
     }
 }
 
+use crate::keybindings::{
+    Binding, BindingSource, Capture, Capturer, Command as KeyCommand, Conflict, Keymap, Scope,
+};
+
+#[cfg(test)]
 fn shortcut(parts: &[&str], key: &str) -> Vec<String> {
     let mut keys = Vec::with_capacity(parts.len() + 1);
     if cfg!(target_os = "macos") {
@@ -3700,179 +3967,821 @@ fn keycap_width(ui: &Ui, p: &Palette, key: &str) -> f32 {
     (galley.size().x + KEYCAP_PAD_X * 2.0).max(KEYCAP_MIN_WIDTH)
 }
 
-fn shortcut_row(ui: &mut Ui, p: &Palette, label: &str, keys: &[String]) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), SHORTCUT_ROW_HEIGHT),
-        Sense::click(),
+const CHORD_SEPARATOR: &str = "·";
+const CHORD_SEPARATOR_GAP: f32 = 14.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShortcutAction {
+    Save {
+        scope: Scope,
+        command: KeyCommand,
+        binding: Binding,
+    },
+    Reset {
+        scope: Scope,
+        command: KeyCommand,
+    },
+    ResetScope {
+        scope: Scope,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ShortcutRow {
+    command: KeyCommand,
+    label: &'static str,
+    chords: Vec<Vec<String>>,
+    source_label: &'static str,
+    overridden: bool,
+    conflicts: Vec<Conflict>,
+}
+
+#[derive(Clone, Debug)]
+struct ShortcutsViewState {
+    scope: Scope,
+    query: String,
+    capturing: Option<(Scope, KeyCommand)>,
+    capturer: Capturer,
+}
+
+impl Default for ShortcutsViewState {
+    fn default() -> Self {
+        Self {
+            scope: Scope::Global,
+            query: String::new(),
+            capturing: None,
+            capturer: Capturer::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RowResponse {
+    clicked: bool,
+    reset_clicked: bool,
+}
+
+fn shortcut_override_present(
+    settings: &crate::persist::Settings,
+    scope: Scope,
+    command: KeyCommand,
+) -> bool {
+    if scope == Scope::Global {
+        return settings.keybindings.contains_key(command.id());
+    }
+    command.scope() == scope
+        && settings
+            .key_surfaces
+            .get(scope.id())
+            .is_some_and(|map| map.contains_key(command.id()))
+}
+
+fn shortcut_source_label(scope: Scope, source: BindingSource) -> &'static str {
+    match source {
+        BindingSource::Scope => "Scope override",
+        BindingSource::Global if scope == Scope::Global => "Custom",
+        BindingSource::Global => "Global override",
+        BindingSource::Default => "Default",
+    }
+}
+
+fn conflict_text(conflicts: &[Conflict]) -> Option<String> {
+    if conflicts.is_empty() {
+        return None;
+    }
+    let labels: Vec<String> = conflicts
+        .iter()
+        .map(|conflict| {
+            if conflict.inherited {
+                format!(
+                    "{} ({})",
+                    conflict.label,
+                    conflict.command.scope().label().to_lowercase()
+                )
+            } else {
+                conflict.label.to_string()
+            }
+        })
+        .collect();
+    Some(format!("Conflicts with {}", labels.join(", ")))
+}
+
+fn build_shortcut_rows(
+    keymap: &Keymap,
+    settings: &crate::persist::Settings,
+    scope: Scope,
+    query: &str,
+) -> Vec<ShortcutRow> {
+    let needle = query.trim().to_lowercase();
+    let mut rows = Vec::new();
+    for command in crate::keybindings::commands_in_scope(scope) {
+        let resolved = keymap.resolve_in(command, scope);
+        let source_label = shortcut_source_label(scope, resolved.source);
+        let label_text = resolved.binding.label();
+        let haystack = format!(
+            "{} {} {} {} {}",
+            command.label(),
+            command.id(),
+            label_text,
+            source_label,
+            scope.label()
+        )
+        .to_lowercase();
+        if !needle.is_empty() && !haystack.contains(&needle) {
+            continue;
+        }
+        let chords = resolved
+            .binding
+            .chords
+            .iter()
+            .map(|chord| crate::keybindings::chord_caps(*chord))
+            .collect();
+        rows.push(ShortcutRow {
+            command,
+            label: command.label(),
+            chords,
+            source_label,
+            overridden: shortcut_override_present(settings, scope, command),
+            conflicts: keymap.conflicts_for(command, scope),
+        });
+    }
+    rows
+}
+
+fn apply_shortcut_action(settings: &mut crate::persist::Settings, action: ShortcutAction) {
+    match action {
+        ShortcutAction::Save {
+            scope,
+            command,
+            binding,
+        } => {
+            if scope == Scope::Global {
+                settings
+                    .keybindings
+                    .insert(command.id().to_string(), binding.text());
+            } else if command.scope() == scope {
+                settings
+                    .key_surfaces
+                    .entry(scope.id().to_string())
+                    .or_default()
+                    .insert(command.id().to_string(), binding.text());
+            }
+        }
+        ShortcutAction::Reset { scope, command } => {
+            if scope == Scope::Global {
+                settings.keybindings.remove(command.id());
+            } else if command.scope() == scope
+                && let Some(map) = settings.key_surfaces.get_mut(scope.id())
+            {
+                map.remove(command.id());
+                if map.is_empty() {
+                    settings.key_surfaces.remove(scope.id());
+                }
+            }
+        }
+        ShortcutAction::ResetScope { scope } => {
+            if scope == Scope::Global {
+                settings.keybindings.clear();
+            } else {
+                settings.key_surfaces.remove(scope.id());
+            }
+        }
+    }
+}
+
+fn chords_width(ui: &Ui, p: &Palette, chords: &[Vec<String>]) -> f32 {
+    let separator = ui.painter().layout_no_wrap(
+        CHORD_SEPARATOR.to_string(),
+        theme::font(theme::TEXT_MICRO),
+        Color32::PLACEHOLDER,
     );
-    ui.painter().text(
-        Pos2::new(rect.left(), rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        theme::font(theme::TEXT_UI_LABEL),
-        p.fg,
-    );
+    let separator_width = separator.size().x.max(CHORD_SEPARATOR_GAP);
+    let mut total = 0.0;
+    for (index, keys) in chords.iter().enumerate() {
+        if index > 0 {
+            total += separator_width;
+        }
+        let widths: Vec<f32> = keys.iter().map(|key| keycap_width(ui, p, key)).collect();
+        total += widths.iter().sum::<f32>() + KEYCAP_GAP * keys.len().saturating_sub(1) as f32;
+    }
+    total
+}
+
+fn paint_keycaps_right(ui: &Ui, p: &Palette, rect: Rect, chords: &[Vec<String>]) -> f32 {
     let font = theme::font_mono(KEYCAP_FONT);
-    let widths: Vec<f32> = keys.iter().map(|key| keycap_width(ui, p, key)).collect();
-    let total = widths.iter().sum::<f32>() + KEYCAP_GAP * keys.len().saturating_sub(1) as f32;
+    let separator = ui.painter().layout_no_wrap(
+        CHORD_SEPARATOR.to_string(),
+        theme::font(theme::TEXT_MICRO),
+        Color32::PLACEHOLDER,
+    );
+    let separator_width = separator.size().x.max(CHORD_SEPARATOR_GAP);
+    let total = chords_width(ui, p, chords);
     let mut left = rect.right() - total;
     let corner = CornerRadius::same(theme::radius::SM);
     let fill = p.alpha(p.fg, if p.dark { 10 } else { 6 });
     let border = Stroke::new(theme::HAIRLINE, p.edge_muted());
-    for (key, width) in keys.iter().zip(widths) {
-        let cap = Rect::from_min_size(
-            Pos2::new(left, rect.center().y - KEYCAP_HEIGHT / 2.0),
-            Vec2::new(width, KEYCAP_HEIGHT),
-        );
-        ui.painter().rect_filled(cap, corner, fill);
-        ui.painter()
-            .rect_stroke(cap, corner, border, egui::StrokeKind::Inside);
-        ui.painter()
-            .text(cap.center(), Align2::CENTER_CENTER, key, font.clone(), p.fg);
-        left += width + KEYCAP_GAP;
+    for (index, keys) in chords.iter().enumerate() {
+        if index > 0 {
+            ui.painter().galley(
+                Pos2::new(
+                    left + (separator_width - separator.size().x) / 2.0,
+                    rect.center().y - separator.size().y / 2.0,
+                ),
+                separator.clone(),
+                p.fg_faint,
+            );
+            left += separator_width;
+        }
+        for (key_index, key) in keys.iter().enumerate() {
+            let width = keycap_width(ui, p, key);
+            let cap = Rect::from_min_size(
+                Pos2::new(left, rect.center().y - KEYCAP_HEIGHT / 2.0),
+                Vec2::new(width, KEYCAP_HEIGHT),
+            );
+            ui.painter().rect_filled(cap, corner, fill);
+            ui.painter()
+                .rect_stroke(cap, corner, border, egui::StrokeKind::Inside);
+            ui.painter()
+                .text(cap.center(), Align2::CENTER_CENTER, key, font.clone(), p.fg);
+            left += width;
+            if key_index + 1 < keys.len() {
+                left += KEYCAP_GAP;
+            }
+        }
     }
-    response
+    total
 }
 
-fn shortcuts(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
-    use crate::keybindings::{Command, Keymap};
+fn paint_clipped_text(
+    ui: &Ui,
+    pos: Pos2,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    max_width: f32,
+) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER);
+    let clip = Rect::from_min_size(pos, Vec2::new(max_width.max(1.0), galley.size().y.max(1.0)));
+    ui.painter().with_clip_rect(clip).galley(pos, galley, color);
+}
+
+fn shortcut_row(
+    ui: &mut Ui,
+    p: &Palette,
+    row: &ShortcutRow,
+    reset_enabled: bool,
+    warning: Option<&str>,
+) -> RowResponse {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), SHORTCUT_ROW_HEIGHT),
+        Sense::click(),
+    );
+    crate::widgets::pointer(ui, &response);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::radius::SM), p.hover);
+    }
+    let keys_width = chords_width(ui, p, &row.chords);
+    let caps_left = rect.right() - keys_width;
+    ui.painter().text(
+        Pos2::new(rect.left() + 2.0, rect.top() + 7.0),
+        Align2::LEFT_TOP,
+        row.label,
+        theme::font(theme::TEXT_UI_LABEL),
+        p.fg,
+    );
+    let reset_galley = ui.painter().layout_no_wrap(
+        "Reset".to_string(),
+        theme::font(theme::TEXT_MICRO),
+        Color32::PLACEHOLDER,
+    );
+    let reset_width = reset_galley.size().x + 12.0;
+    let reset_rect = Rect::from_center_size(
+        Pos2::new(caps_left - 10.0 - reset_width / 2.0, rect.center().y),
+        Vec2::new(reset_width, 22.0),
+    );
+    let reset_response = ui.interact(
+        reset_rect,
+        ui.scope_id().with(("shortcut-reset", row.command.id())),
+        if reset_enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if reset_enabled {
+        crate::widgets::pointer(ui, &reset_response);
+    }
+    let reset_color = if !reset_enabled {
+        p.disabled
+    } else if reset_response.hovered() {
+        p.fg
+    } else {
+        p.fg_muted
+    };
+    ui.painter().galley(
+        Pos2::new(
+            reset_rect.center().x - reset_galley.size().x / 2.0,
+            reset_rect.center().y - reset_galley.size().y / 2.0,
+        ),
+        reset_galley,
+        reset_color,
+    );
+    let mut subline = row.source_label.to_string();
+    if let Some(warning) = warning {
+        subline.push_str(" · ");
+        subline.push_str(warning);
+    }
+    let subline_width = (rect.width() - keys_width - reset_width - 28.0).max(80.0);
+    paint_clipped_text(
+        ui,
+        Pos2::new(rect.left() + 2.0, rect.top() + 26.0),
+        &subline,
+        theme::font(theme::TEXT_MICRO),
+        if warning.is_some() {
+            p.warning_text
+        } else {
+            p.fg_faint
+        },
+        subline_width,
+    );
+    paint_keycaps_right(ui, p, rect, &row.chords);
+    let reset_clicked = reset_enabled && reset_response.clicked();
+    let clicked = response.clicked() && !reset_clicked;
+    RowResponse {
+        clicked,
+        reset_clicked,
+    }
+}
+
+fn capture_row(ui: &mut Ui, p: &Palette, label: &str, preview: &[Vec<String>]) {
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), SHORTCUT_ROW_HEIGHT),
+        Sense::hover(),
+    );
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(theme::radius::SM), p.active);
+    ui.painter().text(
+        Pos2::new(rect.left() + 2.0, rect.top() + 7.0),
+        Align2::LEFT_TOP,
+        label,
+        theme::font(theme::TEXT_UI_LABEL),
+        p.fg,
+    );
+    paint_clipped_text(
+        ui,
+        Pos2::new(rect.left() + 2.0, rect.top() + 26.0),
+        "Space adds a chord · Enter finishes · Backspace pops · Esc cancels",
+        theme::font(theme::TEXT_MICRO),
+        p.primary,
+        (rect.width() - 8.0).max(80.0),
+    );
+    if preview.is_empty() {
+        ui.painter().text(
+            Pos2::new(rect.right() - 2.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            "Press keys…",
+            theme::font(theme::TEXT_META),
+            p.primary,
+        );
+    } else {
+        paint_keycaps_right(ui, p, rect, preview);
+    }
+}
+
+fn shortcuts_view(
+    ui: &mut Ui,
+    p: &Palette,
+    view: &mut ShortcutsViewState,
+    rows: &[ShortcutRow],
+) -> Vec<ShortcutAction> {
+    let mut actions = Vec::new();
     page_header(
         ui,
         p,
         "Shortcuts",
-        "Click a shortcut and press the new keys. Backspace clears it, Escape cancels.",
+        "Click a shortcut, then press up to three chords. Space separates chords, Enter finishes, Backspace pops or clears, Escape cancels, and a short pause saves the sequence.",
     );
-    let query_id = Id::unique("settings.shortcuts.query");
-    let capture_id = Id::unique("settings.shortcuts.capture");
-    let mut query = get::<String>(ui.ctx(), query_id);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        for scope in Scope::ALL {
+            if widgets::chip(ui, scope.label(), None, view.scope == scope, p).clicked()
+                && view.scope != scope
+            {
+                view.scope = scope;
+                view.capturing = None;
+                view.capturer.reset();
+            }
+        }
+    });
+    ui.add_space(10.0);
     ui.add(
-        egui::TextEdit::singleline(&mut query)
+        egui::TextEdit::singleline(&mut view.query)
             .hint_text("Search shortcuts…")
             .font(theme::font(theme::TEXT_UI_LABEL))
             .desired_width(f32::INFINITY)
             .margin(Margin::symmetric(9, 7)),
     );
-    set(ui.ctx(), query_id, query.clone());
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("Keys are saved in settings.json.")
+            RichText::new("Surface overrides win over global overrides, then defaults. Saved in settings.json.")
                 .font(theme::font(theme::TEXT_META))
                 .color(p.fg_faint),
         );
-        if widgets::ghost_button(ui, "Reset all", Some(Icon::Refresh), p).clicked() {
-            app.settings.keybindings.clear();
-            app.settings.save();
+        if widgets::ghost_button(
+            ui,
+            &format!("Reset {}", view.scope.label()),
+            Some(Icon::Refresh),
+            p,
+        )
+        .clicked()
+        {
+            actions.push(ShortcutAction::ResetScope { scope: view.scope });
+            view.capturing = None;
+            view.capturer.reset();
         }
     });
     ui.add_space(10.0);
-    let keymap = Keymap::from_settings(&app.settings.keybindings);
-    let mut capturing: Option<usize> = get::<Option<usize>>(ui.ctx(), capture_id);
-    if let Some(index) = capturing
-        && let Some(command) = Command::ALL.get(index).copied()
-    {
-        match crate::keybindings::capture(ui.ctx()) {
-            Some(crate::keybindings::Capture::Binding(binding)) => {
-                app.settings
-                    .keybindings
-                    .insert(command.id().to_string(), binding.text());
-                app.settings.save();
-                capturing = None;
-            }
-            Some(crate::keybindings::Capture::Clear) => {
-                app.settings.keybindings.remove(command.id());
-                app.settings.save();
-                capturing = None;
-            }
-            Some(crate::keybindings::Capture::Cancel) => {
-                capturing = None;
-            }
-            None => {}
-        }
-        set(ui.ctx(), capture_id, capturing);
-    }
-    let needle = query.to_lowercase();
-    let mut shown = 0usize;
-    for (index, command) in Command::ALL.iter().enumerate() {
-        let binding = keymap.binding(*command);
-        let keys = binding_keys(binding);
-        let haystack = format!("{} {}", command.label(), keys.join(" ")).to_lowercase();
-        if !needle.is_empty() && !haystack.contains(&needle) {
-            continue;
-        }
-        shown += 1;
-        if capturing == Some(index) {
-            let (rect, _) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width(), SHORTCUT_ROW_HEIGHT),
-                Sense::hover(),
-            );
-            ui.painter().text(
-                Pos2::new(rect.left(), rect.center().y),
-                Align2::LEFT_CENTER,
-                command.label(),
-                theme::font(theme::TEXT_UI_LABEL),
-                p.fg,
-            );
-            ui.painter().text(
-                Pos2::new(rect.right(), rect.center().y),
-                Align2::RIGHT_CENTER,
-                "Press a key…",
-                theme::font(theme::TEXT_META),
-                p.primary,
-            );
+    if rows.is_empty() {
+        ui.add_space(8.0);
+        let text = if view.query.trim().is_empty() {
+            "No commands in this scope yet."
         } else {
-            let response = shortcut_row(ui, p, command.label(), &keys);
-            if response.clicked() {
-                capturing = Some(index);
-                set(ui.ctx(), capture_id, capturing);
+            "No shortcut matches."
+        };
+        ui.label(
+            RichText::new(text)
+                .font(theme::font(theme::TEXT_META))
+                .color(p.fg_faint),
+        );
+        return actions;
+    }
+    for row in rows {
+        let capturing = view.capturing == Some((view.scope, row.command));
+        if capturing {
+            let preview: Vec<Vec<String>> = view
+                .capturer
+                .chords()
+                .iter()
+                .map(|chord| crate::keybindings::chord_caps(*chord))
+                .collect();
+            capture_row(ui, p, row.label, &preview);
+        } else {
+            let warning = conflict_text(&row.conflicts);
+            let response = shortcut_row(ui, p, row, row.overridden, warning.as_deref());
+            if response.reset_clicked {
+                actions.push(ShortcutAction::Reset {
+                    scope: view.scope,
+                    command: row.command,
+                });
+            } else if response.clicked {
+                view.capturing = Some((view.scope, row.command));
+                view.capturer.reset();
             }
         }
         ui.add_space(2.0);
     }
-    if shown == 0 {
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("No shortcut matches.")
-                .font(theme::font(theme::TEXT_META))
-                .color(p.fg_faint),
-        );
-    }
+    actions
 }
 
-fn binding_keys(binding: crate::keybindings::Binding) -> Vec<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    if binding.command {
-        parts.push("mod");
+fn shortcuts(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
+    let ctx = ui.ctx().clone();
+    let now = ctx.input(|input| input.time);
+    let view_id = Id::unique("settings.shortcuts.view");
+    let mut view: ShortcutsViewState = get(&ctx, view_id);
+    let mut actions = Vec::new();
+    let mut changed = false;
+    if let Some((scope, command)) = view.capturing {
+        if scope != view.scope {
+            view.capturing = None;
+            view.capturer.reset();
+        } else {
+            match crate::keybindings::capture(&ctx, &mut view.capturer, now) {
+                Some(Capture::Binding(binding)) => {
+                    actions.push(ShortcutAction::Save {
+                        scope,
+                        command,
+                        binding,
+                    });
+                    view.capturing = None;
+                    view.capturer.reset();
+                    changed = true;
+                }
+                Some(Capture::Clear) => {
+                    actions.push(ShortcutAction::Reset { scope, command });
+                    view.capturing = None;
+                    view.capturer.reset();
+                    changed = true;
+                }
+                Some(Capture::Cancel) => {
+                    view.capturing = None;
+                    view.capturer.reset();
+                }
+                None => {}
+            }
+        }
     }
-    if binding.ctrl && !binding.command {
-        parts.push("ctrl");
+    if view.capturing.is_some()
+        && let Some(remaining) = view.capturer.remaining(now)
+    {
+        ctx.request_repaint_after(remaining.max(Duration::from_millis(16)));
     }
-    if binding.shift {
-        parts.push("shift");
+    let keymap = Keymap::from_settings(&app.settings.keybindings, &app.settings.key_surfaces);
+    let rows = build_shortcut_rows(&keymap, &app.settings, view.scope, &view.query);
+    actions.extend(shortcuts_view(ui, p, &mut view, &rows));
+    for action in actions {
+        apply_shortcut_action(&mut app.settings, action);
+        changed = true;
     }
-    if binding.alt {
-        parts.push("alt");
+    if changed {
+        app.settings.save();
     }
-    let key = match binding.key {
-        egui::Key::ArrowLeft => "←",
-        egui::Key::ArrowRight => "→",
-        egui::Key::ArrowUp => "↑",
-        egui::Key::ArrowDown => "↓",
-        egui::Key::Comma => ",",
-        egui::Key::Period => ".",
-        egui::Key::Slash => "/",
-        egui::Key::Backslash => "\\",
-        egui::Key::Minus => "-",
-        egui::Key::Plus => "+",
-        egui::Key::Equals => "=",
-        egui::Key::Space => "Space",
-        egui::Key::Enter => "Enter",
-        egui::Key::Escape => "Esc",
-        egui::Key::Backspace => "Backspace",
-        egui::Key::Tab => "Tab",
-        other => other.name(),
-    };
-    shortcut(&parts, key)
+    set(&ctx, view_id, view);
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    fn input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 720.0))),
+            ..Default::default()
+        }
+    }
+
+    fn test_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        ctx
+    }
+
+    fn shape_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_string()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn build_shortcut_rows_groups_commands_by_scope() {
+        let settings = crate::persist::Settings::default();
+        let keymap = Keymap::from_settings(&settings.keybindings, &settings.key_surfaces);
+        let global = build_shortcut_rows(&keymap, &settings, Scope::Global, "");
+        assert!(
+            global
+                .iter()
+                .any(|row| row.command == KeyCommand::NewSession)
+        );
+        assert!(
+            global
+                .iter()
+                .all(|row| row.command.scope() == Scope::Global)
+        );
+        assert!(global.iter().all(|row| !row.overridden));
+        let session = build_shortcut_rows(&keymap, &settings, Scope::Session, "");
+        assert!(
+            session
+                .iter()
+                .any(|row| row.command == KeyCommand::PreviousSession)
+        );
+        assert!(
+            !session
+                .iter()
+                .any(|row| row.command == KeyCommand::NewSession)
+        );
+        let filtered = build_shortcut_rows(&keymap, &settings, Scope::Session, "previous");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].command, KeyCommand::PreviousSession);
+        let empty = build_shortcut_rows(&keymap, &settings, Scope::Extension, "");
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn apply_shortcut_action_writes_and_resets_scoped_overrides() {
+        let mut settings = crate::persist::Settings::default();
+        let binding = Binding::parse("Mod+K Mod+T").unwrap();
+        apply_shortcut_action(
+            &mut settings,
+            ShortcutAction::Save {
+                scope: Scope::Session,
+                command: KeyCommand::Search,
+                binding: binding.clone(),
+            },
+        );
+        assert_eq!(
+            settings.key_surfaces["session"]["search"],
+            binding.text(),
+            "two-chord scope override saved"
+        );
+        let keymap = Keymap::from_settings(&settings.keybindings, &settings.key_surfaces);
+        assert_eq!(
+            keymap.binding_in(KeyCommand::Search, Scope::Session),
+            binding
+        );
+
+        apply_shortcut_action(
+            &mut settings,
+            ShortcutAction::Save {
+                scope: Scope::Global,
+                command: KeyCommand::NewSession,
+                binding: Binding::parse("Mod+Alt+N").unwrap(),
+            },
+        );
+        assert_eq!(settings.keybindings["new-session"], "Mod+Alt+N");
+
+        // Out-of-scope commands never land in key_surfaces.
+        apply_shortcut_action(
+            &mut settings,
+            ShortcutAction::Save {
+                scope: Scope::Files,
+                command: KeyCommand::NewSession,
+                binding: Binding::parse("Mod+Q").unwrap(),
+            },
+        );
+        assert!(!settings.key_surfaces.contains_key("files"));
+
+        apply_shortcut_action(
+            &mut settings,
+            ShortcutAction::Reset {
+                scope: Scope::Session,
+                command: KeyCommand::Search,
+            },
+        );
+        assert!(!settings.key_surfaces.contains_key("session"));
+        apply_shortcut_action(
+            &mut settings,
+            ShortcutAction::ResetScope {
+                scope: Scope::Global,
+            },
+        );
+        assert!(settings.keybindings.is_empty());
+    }
+
+    #[test]
+    fn shortcut_row_renders_chords_separator_and_inherited_conflict_warning() {
+        let mut settings = crate::persist::Settings::default();
+        settings
+            .keybindings
+            .insert("previous-session".into(), "Mod+K".into());
+        let keymap = Keymap::from_settings(&settings.keybindings, &settings.key_surfaces);
+        let rows = build_shortcut_rows(&keymap, &settings, Scope::Global, "palette");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.command, KeyCommand::Palette);
+        assert_eq!(row.source_label, "Default");
+        assert!(
+            row.conflicts
+                .iter()
+                .any(|conflict| conflict.command == KeyCommand::PreviousSession
+                    && conflict.inherited)
+        );
+        let warning = conflict_text(&row.conflicts).unwrap();
+        assert!(warning.contains("Previous session"));
+
+        let ctx = test_context();
+        let p = Palette::dark();
+        let output = ctx.run_ui(input(), |ui| {
+            let response = shortcut_row(ui, &p, row, false, Some(&warning));
+            assert!(!response.reset_clicked);
+        });
+        let texts = shape_texts(&output.shapes);
+        output.drop_without_applying_deltas();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Open command palette"))
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Conflicts with Previous session"))
+        );
+        assert!(texts.iter().any(|text| text.contains("Default")));
+        assert!(texts.iter().any(|text| text == "Reset"));
+        let expected_mod =
+            crate::keybindings::chord_caps(Binding::parse("Mod+K").unwrap().chords[0])[0].clone();
+        assert!(texts.iter().any(|text| text == &expected_mod));
+    }
+
+    #[test]
+    fn shortcut_row_renders_two_chords_with_separator() {
+        let settings = crate::persist::Settings::default();
+        let keymap = Keymap::from_settings(&settings.keybindings, &settings.key_surfaces);
+        let mut rows = build_shortcut_rows(&keymap, &settings, Scope::Global, "new session");
+        assert_eq!(rows.len(), 1);
+        rows[0].chords = Binding::parse("Mod+K Mod+T")
+            .unwrap()
+            .chords
+            .iter()
+            .map(|chord| crate::keybindings::chord_caps(*chord))
+            .collect();
+        rows[0].source_label = "Custom";
+        let ctx = test_context();
+        let p = Palette::dark();
+        let output = ctx.run_ui(input(), |ui| {
+            shortcut_row(ui, &p, &rows[0], true, None);
+        });
+        let texts = shape_texts(&output.shapes);
+        output.drop_without_applying_deltas();
+        assert!(texts.iter().any(|text| text == CHORD_SEPARATOR));
+        assert!(texts.iter().any(|text| text == "Custom"));
+    }
+
+    #[test]
+    fn shortcuts_view_renders_scope_selector_and_capture_preview() {
+        let settings = crate::persist::Settings::default();
+        let keymap = Keymap::from_settings(&settings.keybindings, &settings.key_surfaces);
+        let rows = build_shortcut_rows(&keymap, &settings, Scope::Session, "");
+        let mut view = ShortcutsViewState {
+            scope: Scope::Session,
+            capturing: Some((Scope::Session, KeyCommand::Search)),
+            ..Default::default()
+        };
+        view.capturer.on_key(
+            crate::keybindings::KeyEvent::new(egui::Key::K, egui::Modifiers::COMMAND),
+            0.0,
+        );
+        view.capturer.on_key(
+            crate::keybindings::KeyEvent::new(egui::Key::Space, egui::Modifiers::NONE),
+            0.1,
+        );
+        assert_eq!(view.capturer.chords().len(), 1);
+
+        let ctx = test_context();
+        let p = Palette::dark();
+        let output = ctx.run_ui(input(), |ui| {
+            let actions = shortcuts_view(ui, &p, &mut view, &rows);
+            assert!(actions.is_empty());
+        });
+        let texts = shape_texts(&output.shapes);
+        output.drop_without_applying_deltas();
+        for scope in Scope::ALL {
+            assert!(
+                texts.iter().any(|text| text == scope.label()),
+                "scope chip {}",
+                scope.label()
+            );
+        }
+        assert!(texts.iter().any(|text| text == "Shortcuts"));
+        assert!(texts.iter().any(|text| text.contains("Space adds a chord")));
+        assert!(texts.iter().any(|text| text.contains("Reset Session")));
+        assert!(texts.iter().any(|text| text.contains("Search sessions")));
+        let expected_mod = crate::keybindings::chord_caps(view.capturer.chords()[0])[0].clone();
+        assert!(texts.iter().any(|text| text == &expected_mod));
+        assert!(texts.iter().any(|text| text == "K"));
+    }
+
+    #[test]
+    fn shortcuts_view_renders_empty_capture_prompt_and_empty_scope() {
+        let settings = crate::persist::Settings::default();
+        let keymap = Keymap::from_settings(&settings.keybindings, &settings.key_surfaces);
+        let rows = build_shortcut_rows(&keymap, &settings, Scope::Session, "");
+        let mut view = ShortcutsViewState {
+            scope: Scope::Session,
+            capturing: Some((Scope::Session, KeyCommand::Search)),
+            ..Default::default()
+        };
+        let ctx = test_context();
+        let p = Palette::dark();
+        let output = ctx.run_ui(input(), |ui| {
+            shortcuts_view(ui, &p, &mut view, &rows);
+        });
+        let texts = shape_texts(&output.shapes);
+        output.drop_without_applying_deltas();
+        assert!(texts.iter().any(|text| text == "Press keys…"));
+
+        let empty_rows = build_shortcut_rows(&keymap, &settings, Scope::Extension, "");
+        let mut empty_view = ShortcutsViewState {
+            scope: Scope::Extension,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input(), |ui| {
+            shortcuts_view(ui, &p, &mut empty_view, &empty_rows);
+        });
+        let texts = shape_texts(&output.shapes);
+        output.drop_without_applying_deltas();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("No commands in this scope yet."))
+        );
+    }
 }
 
 fn text_link(ui: &mut Ui, p: &Palette, label: &str, url: &str, icon: Icon) {
@@ -4058,7 +4967,7 @@ mod tests {
 
     #[test]
     fn compute_lands_after_appearance_without_shifting_extensions() {
-        assert_eq!(PAGES.len(), 11);
+        assert_eq!(PAGES.len(), 16);
         assert_eq!(PAGES[5].section, Section::Extensions);
         assert!(PAGES.iter().any(|page| page.section == Section::Compute));
         let order: Vec<Section> = nav_pages(Group::General)
@@ -4078,6 +4987,31 @@ mod tests {
         assert_eq!(nav_title(Section::Compute), "Compute & Quotas");
         assert_eq!(nav_title(Section::Shortcuts), "Shortcuts & Keymap");
         assert_eq!(nav_title(Section::Extensions), "Extensions (Lua 5.4)");
+    }
+
+    #[test]
+    fn filtered_settings_search_opens_the_matching_section() {
+        for (query, expected) in [
+            ("accessibility", Section::Accessibility),
+            ("editor", Section::Editor),
+            ("import", Section::Transfer),
+        ] {
+            let results = super::search_results(query);
+            assert!(!results.is_empty(), "{query} returned no pages");
+            assert!(
+                results.iter().all(|page| super::matches(page, query)),
+                "{query} returned a non-matching page"
+            );
+            let index = results
+                .iter()
+                .position(|page| page.section == expected)
+                .unwrap_or_else(|| panic!("{query} did not match {expected:?}"));
+            assert_eq!(
+                super::search_result_section(&results, index),
+                Some(expected),
+                "{query} activated the wrong section"
+            );
+        }
     }
 
     #[test]

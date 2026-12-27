@@ -1,6 +1,6 @@
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Id, Label, Layout, Margin, Pos2, Rect, Response,
-    RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
+    RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
 
 use crate::icons::{self, Icon};
@@ -517,6 +517,8 @@ pub fn button_ex(
     if enabled {
         crate::widgets::pointer(ui, &response);
     }
+    let accessible = icon_or_label(label, icon);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, accessible));
     let hover_t = motion::Animated::from_id(response.id.with("hover"))
         .with_duration(motion::HOVER)
         .with_easing(motion::Easing::EaseOut)
@@ -704,10 +706,50 @@ pub fn pointer(ui: &Ui, response: &Response) {
     }
 }
 
+/// Names a widget in the accessibility tree when no visible label already names it.
+///
+/// Prefer this for icon-only or custom-painted controls after `widget_info`. It only
+/// allocates when AccessKit is generating nodes.
+pub fn name(response: &Response, label: &str) {
+    if label.is_empty() || !response.ctx.has_accesskit_node(response.id) {
+        return;
+    }
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_label(label);
+    });
+}
+
+fn selected_state(response: &Response, selected: bool) {
+    if !response.ctx.has_accesskit_node(response.id) {
+        return;
+    }
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_selected(selected);
+    });
+}
+
+fn expanded_state(response: &Response, expanded: bool) {
+    if !response.ctx.has_accesskit_node(response.id) {
+        return;
+    }
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_expanded(expanded);
+    });
+}
+
+fn icon_or_label(label: &str, icon: Option<Icon>) -> &str {
+    if label.trim().is_empty() {
+        icon.map(|icon| icon.label()).unwrap_or(label)
+    } else {
+        label
+    }
+}
+
 pub fn icon_button_hit(ui: &mut Ui, icon: Icon, size: f32, hit: f32, tint: Color32) -> Response {
     let p = theme::current_palette(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(hit), Sense::click());
     let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, icon.label()));
     let hover_t = motion::Animated::from_id(response.id.with("hover"))
         .with_duration(motion::HOVER)
         .with_easing(motion::Easing::EaseOut)
@@ -843,6 +885,13 @@ pub fn chip_ex(
         },
     );
     let enabled = enabled && ui.is_enabled();
+    let accessible = icon_or_label(label, icon);
+    response.widget_info(|| {
+        let mut info = WidgetInfo::labeled(Role::Button, enabled, accessible);
+        info.selected = Some(selected);
+        info
+    });
+    selected_state(&response, selected);
     let hover_t = motion::Animated::from_id(response.id.with("hover"))
         .with_duration(motion::HOVER)
         .with_easing(motion::Easing::EaseOut)
@@ -881,6 +930,9 @@ pub fn chip_ex(
         galley,
         text,
     );
+    if response.has_focus() {
+        focus_ring(ui, rect.shrink(1.0), CHIP_RADIUS, p);
+    }
     response
 }
 
@@ -893,7 +945,10 @@ pub fn pill(ui: &mut Ui, label: &str, fg: Color32, bg: Color32, icon: Option<Ico
     let icon_space = if icon.is_some() { 14.0 + 4.0 } else { 0.0 };
     let width = galley.size().x + icon_space + 20.0;
     let height = CHIP_HEIGHT;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    // Pills are static status badges; clickable chips use `chip_ex` with a Button role.
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let accessible = icon_or_label(label, icon);
+    response.widget_info(|| WidgetInfo::labeled(Role::Status, true, accessible));
     let hover_t = motion::Animated::from_id(response.id.with("hover"))
         .with_duration(motion::HOVER)
         .with_easing(motion::Easing::EaseOut)
@@ -932,6 +987,8 @@ pub fn tab(ui: &mut Ui, label: &str, selected: bool, p: &Palette) -> Response {
         .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let width = galley.size().x + 24.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, TAB_HEIGHT), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, label));
+    selected_state(&response, selected);
     let fg = if selected || response.hovered() {
         p.fg
     } else {
@@ -960,6 +1017,9 @@ pub fn tab(ui: &mut Ui, label: &str, selected: bool, p: &Palette) -> Response {
         galley,
         fg,
     );
+    if response.has_focus() {
+        focus_ring(ui, rect.shrink(1.0), theme::radius::SM, p);
+    }
     response
 }
 
@@ -975,6 +1035,8 @@ pub fn tab_pill(ui: &mut Ui, label: &str, selected: bool, p: &Palette) -> Respon
         ),
         Sense::click(),
     );
+    response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, label));
+    selected_state(&response, selected);
     let rect = Rect::from_min_size(
         Pos2::new(outer.left() + TAB_TRACK_PAD, outer.top() + TAB_TRACK_PAD),
         Vec2::new(outer.width() - TAB_TRACK_PAD * 2.0, TAB_PILL_HEIGHT),
@@ -995,6 +1057,9 @@ pub fn tab_pill(ui: &mut Ui, label: &str, selected: bool, p: &Palette) -> Respon
         galley,
         fg,
     );
+    if response.has_focus() {
+        focus_ring(ui, outer.shrink(1.0), theme::radius::LG, p);
+    }
     response
 }
 
@@ -1117,14 +1182,20 @@ pub fn tabs_strip_at(
         x += width + gap;
     }
 
+    let target_active = active.min(tabs.len() - 1);
     let mut hovered = vec![false; tabs.len()];
     let mut focused = vec![false; tabs.len()];
     let mut close_hovered = vec![false; tabs.len()];
+    let mut close_focused = vec![false; tabs.len()];
     let mut pressed: Option<usize> = None;
     let mut dragged: Option<usize> = None;
     let mut events: Vec<TabEvent> = Vec::new();
     for (index, tab_rect) in tab_rects.iter().enumerate() {
         let tab_response = ui.interact(*tab_rect, id.with(("tab", index)), Sense::click_and_drag());
+        let is_active = index == target_active;
+        tab_response
+            .widget_info(|| WidgetInfo::selected(Role::Tab, true, is_active, tabs[index].label));
+        selected_state(&tab_response, is_active);
         hovered[index] = tab_response.hovered();
         focused[index] = tab_response.has_focus();
         if tab_response.is_pointer_button_down_on() && !tab_response.dragged() {
@@ -1142,7 +1213,12 @@ pub fn tabs_strip_at(
                 Vec2::splat(close_width),
             );
             let close_response = ui.interact(close_rect, id.with(("close", index)), Sense::click());
+            close_response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close tab"));
             close_hovered[index] = close_response.hovered();
+            close_focused[index] = close_response.has_focus();
+            if close_focused[index] {
+                focus_ring(ui, close_rect.shrink(1.0), theme::radius::SM, p);
+            }
             if close_response.clicked() {
                 events.push(TabEvent::Closed(index));
             }
@@ -1213,6 +1289,12 @@ pub fn tabs_strip_at(
         if focused[index] {
             ui.painter()
                 .rect_filled(tab_rect, CornerRadius::same(theme::radius::MD), p.hover);
+            ui.painter().rect_stroke(
+                tab_rect.shrink(1.0),
+                CornerRadius::same(theme::radius::MD),
+                Stroke::new(2.0, p.focus_ring),
+                StrokeKind::Inside,
+            );
         }
         let is_active = index == active;
         let opacity = if dragged == Some(index) { 0.5 } else { 1.0 };
@@ -1234,9 +1316,9 @@ pub fn tabs_strip_at(
         let mut content_x = tab_rect.center().x - content_width / 2.0;
         let show_close = spec.closable
             && (if pill {
-                hovered[index] || close_hovered[index]
+                hovered[index] || close_hovered[index] || close_focused[index]
             } else {
-                is_active || hovered[index] || close_hovered[index]
+                is_active || hovered[index] || close_hovered[index] || close_focused[index]
             });
         if let Some(icon) = spec.icon {
             let icon_rect = Rect::from_center_size(
@@ -1401,9 +1483,13 @@ fn segmented_impl(
             *selected = index;
             changed = true;
         }
+        let is_selected = index == *selected;
+        let label = *label;
+        response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, is_selected, label));
+        selected_state(&response, is_selected);
         let galley =
             ui.painter()
-                .layout_no_wrap((*label).to_string(), font.clone(), Color32::PLACEHOLDER);
+                .layout_no_wrap(label.to_string(), font.clone(), Color32::PLACEHOLDER);
         let color = if index == target || response.hovered() {
             p.fg
         } else {
@@ -1417,6 +1503,9 @@ fn segmented_impl(
             galley,
             color,
         );
+        if response.has_focus() {
+            focus_ring(ui, rects[index].shrink(1.0), theme::radius::SM, p);
+        }
     }
     changed
 }
@@ -1625,6 +1714,10 @@ fn select_impl(
                         let (row, row_response) = ui
                             .allocate_exact_size(Vec2::new(body_width, row_height), Sense::click());
                         let active = option_id == selected;
+                        row_response.widget_info(|| {
+                            WidgetInfo::selected(Role::ListBoxOption, true, active, label)
+                        });
+                        selected_state(&row_response, active);
                         if active {
                             ui.painter().rect_filled(
                                 row,
@@ -1664,6 +1757,9 @@ fn select_impl(
                             );
                         }
                         pointer(ui, &row_response);
+                        if row_response.has_focus() {
+                            focus_ring(ui, row.shrink(1.0), theme::radius::MD, p);
+                        }
                         if row_response.clicked() {
                             chosen = Some(option_id.clone());
                         }
@@ -1673,16 +1769,42 @@ fn select_impl(
             ui.add_space(6.0);
         });
     ui.ctx().data_mut(|data| data.insert_temp(query_id, query));
-    if let Some(option) = chosen {
+    let mut changed = false;
+    if let Some(option) = chosen.as_deref() {
         if *selected != option {
-            *selected = option;
-            ui.ctx().data_mut(|data| data.insert_temp(popup_id, false));
-            return true;
+            *selected = option.to_string();
+            changed = true;
         }
+        ui.ctx().data_mut(|data| data.insert_temp(popup_id, false));
         open = false;
     }
-    ui.ctx().data_mut(|data| data.insert_temp(popup_id, open));
-    false
+    if !changed {
+        ui.ctx().data_mut(|data| data.insert_temp(popup_id, open));
+    }
+    let shown = chosen
+        .as_deref()
+        .and_then(|id| {
+            options
+                .iter()
+                .find(|(option_id, _)| option_id == id)
+                .map(|(_, label)| label.as_str())
+        })
+        .unwrap_or(text);
+    let expanded = open && !changed;
+    let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        let mut info = WidgetInfo::new(Role::ComboBox);
+        info.enabled = enabled;
+        info.label = Some(placeholder.to_string());
+        info.current_text_value = Some(shown.to_string());
+        info.hint_text = Some(placeholder.to_string());
+        info
+    });
+    expanded_state(&response, expanded);
+    if response.has_focus() {
+        focus_ring(ui, rect.shrink(1.0), theme::radius::MD, p);
+    }
+    changed
 }
 
 pub fn slider(ui: &mut Ui, value: &mut f32, min: f32, max: f32, p: &Palette) -> Response {
@@ -1704,6 +1826,15 @@ pub fn slider(ui: &mut Ui, value: &mut f32, min: f32, max: f32, p: &Palette) -> 
         }
     }
     let current = (*value).clamp(min, max);
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::slider(enabled, f64::from(current), ""));
+    if ui.ctx().has_accesskit_node(response.id) {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_min_numeric_value(f64::from(min));
+            node.set_max_numeric_value(f64::from(max));
+            node.set_orientation(egui::accesskit::Orientation::Horizontal);
+        });
+    }
     let t = ((current - min) / (max - min).max(f32::EPSILON)).clamp(0.0, 1.0);
     let knob = Pos2::new(track.left() + track.width() * t, track.center().y);
     let hover_t = motion::Animated::from_id(response.id.with("hover"))
@@ -1726,6 +1857,9 @@ pub fn slider(ui: &mut Ui, value: &mut f32, min: f32, max: f32, p: &Palette) -> 
         .circle_filled(knob, radius * 0.36, p.on_primary);
     if response.hovered() || response.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.has_focus() {
+        focus_ring(ui, rect.shrink(1.0), theme::radius::SM, p);
     }
     response
 }
@@ -1757,6 +1891,13 @@ pub fn switch_ex(
     if enabled && response.clicked() {
         *on = !*on;
     }
+    let on_now = *on;
+    response.widget_info(|| {
+        let mut info = WidgetInfo::new(Role::CheckBox);
+        info.enabled = enabled;
+        info.selected = Some(on_now);
+        info
+    });
     let thumb_size = height - 4.0;
     let travel = width - 4.0 - thumb_size;
     let t = motion::Animated::from_id(response.id.with("on"))
@@ -1788,6 +1929,9 @@ pub fn switch_ex(
     };
     ui.painter()
         .circle_filled(thumb_center, thumb_size / 2.0, thumb_color);
+    if response.has_focus() && enabled {
+        focus_ring(ui, rect.shrink(1.0), (height * 0.5) as u8, p);
+    }
     response
 }
 
@@ -1814,6 +1958,13 @@ pub fn checkbox_ex(
     if enabled && response.clicked() {
         *checked = !*checked;
     }
+    let on_now = *checked;
+    response.widget_info(|| {
+        let mut info = WidgetInfo::new(Role::CheckBox);
+        info.enabled = enabled;
+        info.selected = if indeterminate { None } else { Some(on_now) };
+        info
+    });
     let on = *checked || indeterminate;
     let hover_t = motion::Animated::from_id(response.id.with("hover"))
         .with_duration(0.2)
@@ -1854,6 +2005,9 @@ pub fn checkbox_ex(
                 color,
             );
         }
+    }
+    if response.has_focus() && enabled {
+        focus_ring(ui, rect.shrink(0.5), theme::radius::XS, p);
     }
     response
 }
@@ -1897,8 +2051,10 @@ pub fn busy_dots_sized(ui: &mut Ui, font: FontId, color: Color32) -> Response {
         );
         x += width;
     }
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(1000));
+    if !motion::reduced_motion(ui.ctx()) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(1000));
+    }
     response
 }
 
@@ -1931,8 +2087,10 @@ pub fn busy_label(ui: &mut Ui, label: &str, p: &Palette) -> Response {
         );
         x += width;
     }
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(1000));
+    if !motion::reduced_motion(ui.ctx()) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(1000));
+    }
     response
 }
 
@@ -1954,6 +2112,7 @@ pub fn refresh_action(ui: &mut Ui, spinning: bool, size: f32, p: &Palette) -> Re
     let icon = if spinning { Icon::Clock } else { Icon::Refresh };
     let response = icon_button(ui, icon, size, p.fg_muted);
     if spinning {
+        name(&response, "Refreshing");
         let center = response.rect.center();
         motion::paint_spinner(ui, center, size + 4.0, p.fg_muted);
     }
@@ -2059,6 +2218,7 @@ pub fn tag_chip(ui: &mut Ui, label: &str, p: &Palette) -> Response {
         Vec2::new(galley.size().x + 12.0, theme::TAG_HEIGHT),
         Sense::hover(),
     );
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, label));
     ui.painter()
         .rect_filled(rect, CornerRadius::same(theme::radius::XS), p.tag_bg);
     ui.painter().galley(
@@ -2208,6 +2368,7 @@ fn text_field_impl(
         .font(theme::font(theme::TEXT_UI_LABEL))
         .desired_width(f32::INFINITY);
     let edit_response = child.add(edit);
+    name(&edit_response, hint);
     if enabled && response.clicked() {
         edit_response.request_focus();
     }
@@ -2273,8 +2434,12 @@ pub fn search_field(ui: &mut Ui, query: &mut String, hint: &str, p: &Palette, id
         .font(theme::font(theme::TEXT_UI_LABEL))
         .desired_width(f32::INFINITY);
     let edit_response = child.add(edit);
+    name(&edit_response, hint);
     if response.clicked() {
         edit_response.request_focus();
+    }
+    if focused {
+        focus_ring(ui, rect.shrink(1.0), theme::radius::MD, p);
     }
     if query.is_empty() && !focused {
         ui.painter().text(
@@ -2291,6 +2456,7 @@ pub fn search_field(ui: &mut Ui, query: &mut String, hint: &str, p: &Palette, id
             Vec2::splat(20.0),
         );
         let clear_response = ui.interact(clear, id.with("clear"), Sense::click());
+        clear_response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Clear search"));
         icons::paint(
             ui,
             Icon::Close,
@@ -2414,6 +2580,7 @@ pub fn textarea_ex(
         .desired_width(f32::INFINITY)
         .desired_rows(3);
     let edit_response = child.add(edit);
+    name(&edit_response, hint);
     if enabled && response.clicked() {
         edit_response.request_focus();
     }
@@ -2423,6 +2590,7 @@ pub fn textarea_ex(
     );
     if enabled {
         let handle = ui.interact(handle_rect, id.with("resize"), Sense::drag());
+        handle.widget_info(|| WidgetInfo::labeled(Role::Splitter, true, "Resize text area"));
         if handle.hovered() || handle.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
@@ -2494,6 +2662,13 @@ pub fn menu_item_ex(
     if enabled {
         crate::widgets::pointer(ui, &response);
     }
+    response.widget_info(|| {
+        if selected {
+            WidgetInfo::selected(Role::MenuItem, enabled, true, label)
+        } else {
+            WidgetInfo::labeled(Role::MenuItem, enabled, label)
+        }
+    });
     let highlighted = enabled && (response.hovered() || response.has_focus());
     let fill = if selected {
         p.selection
@@ -2573,6 +2748,7 @@ pub fn menu_item_value(
     if enabled {
         crate::widgets::pointer(ui, &response);
     }
+    response.widget_info(|| WidgetInfo::labeled(Role::MenuItem, enabled, label));
     let highlighted = enabled && (response.hovered() || response.has_focus());
     if highlighted {
         ui.painter()
@@ -2627,6 +2803,7 @@ pub fn menu_item_destructive(
     if enabled {
         crate::widgets::pointer(ui, &response);
     }
+    response.widget_info(|| WidgetInfo::labeled(Role::MenuItem, enabled, label));
     let highlighted = enabled && (response.hovered() || response.has_focus());
     if highlighted {
         ui.painter().rect_filled(
@@ -2692,6 +2869,7 @@ pub fn copy_button(ui: &mut Ui, text: &str, p: &Palette) -> Response {
     let icon = if copied { Icon::Check } else { Icon::Copy };
     let tint = if copied { p.green } else { p.fg_muted };
     let response = icon_button_hit(ui, icon, 14.0, HIT_XS, tint);
+    name(&response, if copied { "Copied" } else { "Copy" });
     if response.clicked() {
         ui.ctx().copy_text(text.to_string());
         ui.memory_mut(|memory| memory.data.insert_temp(id.with("copied"), now + 1.4));
@@ -2783,6 +2961,7 @@ pub fn dialog_footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 pub fn dialog_close(ui: &mut Ui, p: &Palette) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(DIALOG_CLOSE_SIZE), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close dialog"));
     let hover_t = motion::Animated::from_id(response.id.with("hover"))
         .with_duration(motion::FAST)
         .with_easing(motion::Easing::EaseOut)
@@ -2794,6 +2973,9 @@ pub fn dialog_close(ui: &mut Ui, p: &Palette) -> Response {
         Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
         theme::scale_alpha(fg, 0.7 + 0.3 * hover_t),
     );
+    if response.has_focus() {
+        focus_ring(ui, rect.shrink(1.0), theme::radius::SM, p);
+    }
     response
 }
 
@@ -2915,6 +3097,162 @@ mod tests {
             assert!((response.rect.height() - SKELETON_BAR_HEIGHT).abs() < 0.01);
             assert!((response.rect.width() - 120.0).abs() < 0.01);
         });
+    }
+
+    fn accesskit_node<'a>(
+        output: &'a egui::FullOutput,
+        role: Role,
+        label: &str,
+    ) -> &'a egui::accesskit::Node {
+        let update = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit tree update");
+        update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == role && node.label() == Some(label))
+            .map(|(_, node)| node)
+            .unwrap_or_else(|| panic!("missing {role:?} node named {label:?}"))
+    }
+
+    #[test]
+    fn widgets_expose_accessible_roles_labels_and_state() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let query_id = Id::unique("a11y-search");
+        let mut checked = true;
+        let mut on = false;
+        let mut value = 0.5f32;
+        let mut selected = 1usize;
+        let mut choice = "a".to_string();
+        let mut text = String::new();
+        let mut search = String::new();
+        let mut notes = String::new();
+        let select_options = [
+            ("a".to_string(), "Alpha".to_string()),
+            ("b".to_string(), "Beta".to_string()),
+        ];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(600.0);
+            let p = Palette::light();
+            button(
+                ui,
+                "Save",
+                None,
+                ButtonVariant::Primary,
+                ButtonSize::App,
+                &p,
+            );
+            icon_button(ui, Icon::Settings, 16.0, p.fg_muted);
+            button_ex(
+                ui,
+                "",
+                Some(Icon::Trash),
+                ButtonVariant::Icon,
+                ButtonSize::Md,
+                true,
+                &p,
+            );
+            let checkbox_response = checkbox(ui, &mut checked, &p);
+            name(&checkbox_response, "High contrast");
+            let switch_response = switch(ui, &mut on, &p);
+            name(&switch_response, "Reduced motion");
+            let mut indeterminate = false;
+            let partial = checkbox_ex(ui, &mut indeterminate, true, true, &p);
+            name(&partial, "Partial");
+            let slider_response = slider(ui, &mut value, 0.0, 1.0, &p);
+            name(&slider_response, "Brightness");
+            tab(ui, "General", true, &p);
+            tab(ui, "Advanced", false, &p);
+            segmented(ui, &["Light", "Dark"], &mut selected, &p);
+            select(ui, &mut choice, &select_options, "Pick one", &p);
+            text_field(ui, &mut text, "Project path", &p, Id::unique("a11y-field"));
+            search_field(ui, &mut search, "Search settings", &p, query_id);
+            textarea(ui, &mut notes, "Notes", &p, Id::unique("a11y-area"));
+            menu_item_ex(ui, "Dark theme", None, None, true, true, &p);
+            menu_item(ui, "Open", None, None, &p);
+            let chip_response = chip(ui, "Filter", None, true, &p);
+            name(&chip_response, "Filter");
+            pill(ui, "Ready", p.fg, p.hover, None);
+            let close = dialog_close(ui, &p);
+            let _ = close;
+            copy_button(ui, "hello", &p);
+            refresh_action(ui, true, 14.0, &p);
+        });
+        output.textures_delta.clear();
+
+        let save = accesskit_node(&output, Role::Button, "Save");
+        assert!(!save.is_disabled());
+        let settings = accesskit_node(&output, Role::Button, "Settings");
+        assert!(!settings.is_disabled());
+        let delete = accesskit_node(&output, Role::Button, "Delete");
+        assert!(!delete.is_disabled());
+        let high_contrast = accesskit_node(&output, Role::CheckBox, "High contrast");
+        assert_eq!(
+            high_contrast.toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+        let reduced_motion = accesskit_node(&output, Role::CheckBox, "Reduced motion");
+        assert_eq!(
+            reduced_motion.toggled(),
+            Some(egui::accesskit::Toggled::False)
+        );
+        let partial = accesskit_node(&output, Role::CheckBox, "Partial");
+        assert_eq!(partial.toggled(), Some(egui::accesskit::Toggled::Mixed));
+        let slider_node = accesskit_node(&output, Role::Slider, "Brightness");
+        assert_eq!(slider_node.numeric_value(), Some(0.5));
+        assert_eq!(slider_node.min_numeric_value(), Some(0.0));
+        assert_eq!(slider_node.max_numeric_value(), Some(1.0));
+        let general = accesskit_node(&output, Role::Tab, "General");
+        assert_eq!(general.is_selected(), Some(true));
+        assert_eq!(general.toggled(), Some(egui::accesskit::Toggled::True));
+        let advanced = accesskit_node(&output, Role::Tab, "Advanced");
+        assert_eq!(advanced.is_selected(), Some(false));
+        assert_eq!(advanced.toggled(), Some(egui::accesskit::Toggled::False));
+        let dark = accesskit_node(&output, Role::RadioButton, "Dark");
+        assert_eq!(dark.is_selected(), Some(true));
+        assert_eq!(dark.toggled(), Some(egui::accesskit::Toggled::True));
+        let light = accesskit_node(&output, Role::RadioButton, "Light");
+        assert_eq!(light.is_selected(), Some(false));
+        let combo = accesskit_node(&output, Role::ComboBox, "Pick one");
+        assert_eq!(combo.value(), Some("Alpha"));
+        assert_eq!(combo.is_expanded(), Some(false));
+        assert_eq!(
+            accesskit_node(&output, Role::TextInput, "Project path").label(),
+            Some("Project path")
+        );
+        assert_eq!(
+            accesskit_node(&output, Role::TextInput, "Search settings").label(),
+            Some("Search settings")
+        );
+        assert_eq!(
+            accesskit_node(&output, Role::MultilineTextInput, "Notes").label(),
+            Some("Notes")
+        );
+        let menu = accesskit_node(&output, Role::MenuItem, "Dark theme");
+        assert_eq!(menu.toggled(), Some(egui::accesskit::Toggled::True));
+        let open = accesskit_node(&output, Role::MenuItem, "Open");
+        assert_eq!(open.toggled(), None);
+        let filter = accesskit_node(&output, Role::Button, "Filter");
+        assert_eq!(filter.toggled(), Some(egui::accesskit::Toggled::True));
+        let ready = accesskit_node(&output, Role::Status, "Ready");
+        assert_eq!(ready.label(), Some("Ready"));
+        assert!(
+            !output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit tree update")
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::Button && node.label() == Some("Ready")),
+            "static status pill must not be exposed as a Button"
+        );
+        accesskit_node(&output, Role::Button, "Close dialog");
+        accesskit_node(&output, Role::Button, "Copy");
+        accesskit_node(&output, Role::Button, "Refreshing");
     }
 
     #[test]

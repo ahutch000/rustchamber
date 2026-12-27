@@ -1,10 +1,10 @@
 Unicode true
 
 !ifndef VERSION
-  !define VERSION "0.3.5"
+  !define VERSION "0.4.0"
 !endif
 !ifndef VERSION_NUMERIC
-  !define VERSION_NUMERIC "0.3.5.0"
+  !define VERSION_NUMERIC "0.4.0.0"
 !endif
 !ifndef SOURCE_DIR
   !define SOURCE_DIR "..\..\target\release"
@@ -64,6 +64,12 @@ Section "RustChamber" SecMain
 
   WriteRegStr HKCU "Software\RustChamber" "InstallDir" "$INSTDIR"
 
+  ; Register the rchamber:// URL scheme for the current user.
+  WriteRegStr HKCU "Software\Classes\rchamber" "" "URL:rchamber Protocol"
+  WriteRegStr HKCU "Software\Classes\rchamber" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\rchamber\DefaultIcon" "" "$INSTDIR\RustChamber.ico"
+  WriteRegStr HKCU "Software\Classes\rchamber\shell\open\command" "" '"$INSTDIR\rchamber.exe" "%1"'
+
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustChamber" "DisplayName" "RustChamber"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustChamber" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustChamber" "Publisher" "lipecode"
@@ -103,4 +109,5 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustChamber"
   DeleteRegKey HKCU "Software\RustChamber"
+  DeleteRegKey HKCU "Software\Classes\rchamber"
 SectionEnd

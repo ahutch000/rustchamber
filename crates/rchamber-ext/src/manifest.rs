@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
+use rchamber_trust::canonical_network_origin;
 use serde::{Deserialize, Serialize};
 
 use crate::widget::Widget;
@@ -299,16 +300,9 @@ impl Manifest {
             let origin = integration.api_origin.as_deref().ok_or_else(|| {
                 ManifestError::Invalid("integration.apiOrigin is required".into())
             })?;
-            let parsed = url::Url::parse(origin).map_err(|error| {
-                ManifestError::Invalid(format!("integration.apiOrigin is invalid: {error}"))
-            })?;
-            if parsed.scheme() != "https"
-                || parsed.host_str().is_none()
-                || !parsed.username().is_empty()
-                || parsed.password().is_some()
-            {
+            if canonical_network_origin(origin).is_none() {
                 return Err(ManifestError::Invalid(
-                    "integration.apiOrigin must be an https origin without credentials".into(),
+                    "integration.apiOrigin must be an https origin without credentials, path, query or fragment".into(),
                 ));
             }
         }
@@ -331,6 +325,7 @@ impl Manifest {
                     | "exec"
                     | "instructions"
                     | "events"
+                    | "viewer"
             ) {
                 return Err(ManifestError::Invalid(format!(
                     "unknown capability \"{capability}\""
@@ -354,11 +349,17 @@ impl Manifest {
     }
 
     pub fn requested_capabilities(&self) -> Vec<String> {
-        let mut caps: BTreeSet<String> = self.capabilities.iter().cloned().collect();
+        let mut caps: BTreeSet<String> = self
+            .capabilities
+            .iter()
+            .map(|capability| rchamber_trust::canonical_capability(capability))
+            .collect();
         if let Some(integration) = &self.contributes.integration
             && let Some(origin) = &integration.api_origin
         {
-            caps.insert(format!("network:{}", origin.trim_end_matches('/')));
+            let origin = canonical_network_origin(origin)
+                .unwrap_or_else(|| origin.trim_end_matches('/').to_string());
+            caps.insert(format!("network:{origin}"));
         }
         if self.contributes.instructions.is_some() {
             caps.insert("instructions".into());
@@ -379,13 +380,19 @@ impl Manifest {
         let mut origins = BTreeSet::new();
         for capability in &self.capabilities {
             if let Some(origin) = capability.strip_prefix("network:") {
-                origins.insert(origin.trim_end_matches('/').to_string());
+                origins.insert(
+                    canonical_network_origin(origin)
+                        .unwrap_or_else(|| origin.trim_end_matches('/').to_string()),
+                );
             }
         }
         if let Some(integration) = &self.contributes.integration
             && let Some(origin) = &integration.api_origin
         {
-            origins.insert(origin.trim_end_matches('/').to_string());
+            origins.insert(
+                canonical_network_origin(origin)
+                    .unwrap_or_else(|| origin.trim_end_matches('/').to_string()),
+            );
         }
         origins.into_iter().collect()
     }
@@ -458,7 +465,11 @@ pub fn capability_label(capability: &str) -> String {
         "sessions" => "List, create and open sessions".to_string(),
         "files" => "Read and write files in the open project".to_string(),
         "network" => match origin {
-            Some(origin) => format!("Talk to {origin}"),
+            Some(origin) => format!(
+                "Talk to {}",
+                canonical_network_origin(origin)
+                    .unwrap_or_else(|| origin.trim_end_matches('/').to_string())
+            ),
             None => "Talk to external services".to_string(),
         },
         "model" => "Generate text with your model (not available yet)".to_string(),
@@ -467,6 +478,7 @@ pub fn capability_label(capability: &str) -> String {
         "exec" => "Run commands on this computer".to_string(),
         "instructions" => "Add instructions to what agents read".to_string(),
         "events" => "React when a turn finishes or asks for permission".to_string(),
+        "viewer" => "Read viewer selections and attach context to chat".to_string(),
         _ => capability.to_string(),
     }
 }
@@ -638,11 +650,16 @@ fn is_block_name(value: &str) -> bool {
 }
 
 fn valid_origin(value: &str) -> bool {
-    let value = value.trim_end_matches('/');
-    let Some(rest) = value.strip_prefix("https://") else {
+    let Some(origin) = canonical_network_origin(value) else {
         return false;
     };
-    !rest.is_empty() && !rest.contains(' ') && !rest.contains('/') && rest.contains('.')
+    let Some(host) = origin
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(':').next())
+    else {
+        return false;
+    };
+    !host.is_empty() && host.contains('.')
 }
 
 pub fn patterns_match(pattern: &str, path: &str) -> bool {
@@ -717,6 +734,81 @@ mod tests {
     }
 
     #[test]
+    fn network_capabilities_reject_paths_credentials_and_backslash_tricks() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("main.lua"),
+            "function status() return {} end",
+        )
+        .unwrap();
+        for capability in [
+            "network:https://api.example.com/v1",
+            "network:https://api.example.com?x=1",
+            "network:https://user:pass@api.example.com",
+            "network:https://evil.com\\@api.example.com",
+            "network:https://api.example.com\\evil.com",
+            "network:http://api.example.com",
+            "network:https://localhost",
+            "network:not-a-url",
+        ] {
+            let manifest = manifest(serde_json::json!({
+                "id": "demo",
+                "name": "Demo",
+                "version": "1.0.0",
+                "capabilities": [capability]
+            }));
+            assert!(
+                manifest.validate(root.path()).is_err(),
+                "{capability} should be rejected"
+            );
+        }
+        let manifest = manifest(serde_json::json!({
+            "id": "demo",
+            "name": "Demo",
+            "version": "1.0.0",
+            "capabilities": ["network:HTTPS://API.Example.COM:443/"]
+        }));
+        manifest.validate(root.path()).unwrap();
+        assert_eq!(
+            manifest.requested_capabilities(),
+            vec!["network:https://api.example.com".to_string()]
+        );
+        assert_eq!(
+            manifest.network_origins(),
+            vec!["https://api.example.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn integration_origins_must_be_pure_https_origins() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("main.lua"),
+            "function status() return {} end",
+        )
+        .unwrap();
+        for origin in [
+            "https://api.acme.dev/v1",
+            "https://api.acme.dev?x=1",
+            "https://user:pass@api.acme.dev",
+            "https://evil.com\\@api.acme.dev",
+            "http://api.acme.dev",
+        ] {
+            let manifest = manifest(serde_json::json!({
+                "id": "demo",
+                "name": "Demo",
+                "version": "1.0.0",
+                "contributes": { "integration": { "name": "Acme", "apiOrigin": origin } }
+            }));
+            let error = manifest.validate(root.path()).unwrap_err();
+            assert!(
+                error.to_string().contains("apiOrigin") || error.to_string().contains("origin"),
+                "{origin} should be rejected for its origin, got {error}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_bare_network_capability() {
         let value = serde_json::json!({
             "id": "demo",
@@ -734,5 +826,57 @@ mod tests {
         assert!(patterns_match("*.parquet", "a/b/file.parquet"));
         assert!(!patterns_match("*.parquet", "a/b/file.csv"));
         assert!(patterns_match("mcp.deploys.*", "mcp.deploys.status"));
+    }
+
+    #[test]
+    fn accepts_the_viewer_capability_and_labels_it() {
+        let value = serde_json::json!({
+            "id": "demo",
+            "name": "Demo",
+            "version": "1.0.0",
+            "capabilities": ["viewer", "storage"]
+        });
+        let manifest = manifest(value);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("main.lua"),
+            "function status() return {} end",
+        )
+        .unwrap();
+        manifest.validate(root.path()).unwrap();
+        assert!(manifest.has_capability("viewer"));
+        assert_eq!(
+            manifest.requested_capabilities(),
+            vec!["storage".to_string(), "viewer".to_string()]
+        );
+        assert!(
+            manifest
+                .capability_summary()
+                .contains(&"Read viewer selections and attach context to chat".to_string())
+        );
+    }
+
+    #[test]
+    fn viewer_capability_is_never_inferred_from_contributions() {
+        let value = serde_json::json!({
+            "id": "demo",
+            "name": "Demo",
+            "version": "1.0.0",
+            "contributes": {
+                "panel": { "title": "Demo" },
+                "events": ["turn.finished"]
+            }
+        });
+        let manifest = manifest(value);
+        assert!(!manifest.has_capability("viewer"));
+        assert!(
+            !manifest
+                .requested_capabilities()
+                .contains(&"viewer".to_string())
+        );
+        assert_eq!(
+            capability_label("viewer"),
+            "Read viewer selections and attach context to chat"
+        );
     }
 }

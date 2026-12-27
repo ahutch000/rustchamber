@@ -1,4 +1,4 @@
-# Flathub manifest.
+﻿# Flathub manifest.
 #
 # The `tag` source must point at the public release tag. Add the matching
 # `commit` before submitting to Flathub, or let the Flathub review ask for it.
@@ -20,6 +20,7 @@ finish-args:
   - --socket=ssh-auth
   - --filesystem=home
   - --talk-name=org.freedesktop.Flatpak
+  - --talk-name=org.freedesktop.secrets
   - --env=RCHAMBER_OPENCODE_BIN=/app/bin/opencode
 modules:
   - name: rustchamber
@@ -29,7 +30,7 @@ modules:
       env:
         CARGO_HOME: /run/build/rustchamber/cargo
         CARGO_NET_OFFLINE: 'true'
-        RCHAMBER_VERSION: 0.3.5
+        RCHAMBER_VERSION: 0.4.0
     build-commands:
       - cargo build --release --locked --offline
       - install -Dm755 target/release/rchamber /app/bin/rchamber
@@ -53,6 +54,6 @@ modules:
     sources:
       - type: git
         url: https://github.com/rustchamber/rustchamber.git
-        tag: v0.3.5
-        commit: e7cb1ec07cc4106e970e95e634bddd70e3588a05
+        tag: v0.4.0
+        commit: f40cfd92b1ef99593c1846c01e36b9fec5d836ad
       - cargo-sources.json

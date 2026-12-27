@@ -3602,6 +3602,15 @@ fn file_chip(
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    if let Some(description) = item
+        .file
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+    {
+        let _ = response.on_hover_text(description);
+    }
 }
 
 fn attachment_icon(file: &PromptFile) -> Icon {

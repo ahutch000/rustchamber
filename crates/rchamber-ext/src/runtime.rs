@@ -6,13 +6,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use mlua::{HookTriggers, Lua, Table, Value, VmState};
+use rchamber_trust::{canonical_network_origin, canonical_origin};
 use serde_json::{Map, Number, Value as Json};
 
 use crate::manifest::{Manifest, RuntimeKind};
 use crate::widget::Widget;
 
+const LOG_LINE_LIMIT: usize = 4096;
+
 pub const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
+/// Maximum context text accepted by `host.attach_context`, matching
+/// `rchamber_app::attachments::MAX_CONTEXT_BYTES`.
+pub const CONTEXT_TEXT_LIMIT: usize = 48 * 1024;
 const HOOK_INSTRUCTIONS: u32 = 20_000;
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -79,6 +85,8 @@ pub enum HostCall {
         args: Vec<String>,
         cwd: Option<String>,
     },
+    /// Latest viewer selection snapshot published by the UI, or JSON null.
+    ViewerSelection,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -115,6 +123,11 @@ pub enum HostEffect {
         body: String,
     },
     Clipboard(String),
+    ContextAttachment {
+        text: String,
+        name: Option<String>,
+        description: Option<String>,
+    },
 }
 
 pub trait HostBridge: Send {
@@ -285,7 +298,7 @@ impl LuaRuntime {
             origins: grants
                 .iter()
                 .filter_map(|capability| capability.strip_prefix("network:"))
-                .map(|origin| origin.trim_end_matches('/').to_string())
+                .filter_map(canonical_network_origin)
                 .collect(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
             extension_id: manifest.id.clone(),
@@ -310,8 +323,35 @@ impl LuaRuntime {
             gate,
             loaded: false,
         };
+        runtime.install_print()?;
         runtime.install_host()?;
         Ok(runtime)
+    }
+
+    /// Replace Lua `print` / `warn` so extension output can never reach stdout
+    /// (the worker protocol stream). Both route to host log frames instead.
+    fn install_print(&mut self) -> Result<(), RuntimeError> {
+        let bridge = Rc::clone(&self.bridge);
+        let print = self
+            .lua
+            .create_function(move |_, values: mlua::Variadic<Value>| {
+                bridge
+                    .borrow_mut()
+                    .log("info", &format_lua_log_args(values.iter()));
+                Ok(())
+            })?;
+        self.lua.globals().raw_set("print", print)?;
+        let bridge = Rc::clone(&self.bridge);
+        let warn = self
+            .lua
+            .create_function(move |_, values: mlua::Variadic<Value>| {
+                bridge
+                    .borrow_mut()
+                    .log("warn", &format_lua_log_args(values.iter()));
+                Ok(())
+            })?;
+        self.lua.globals().raw_set("warn", warn)?;
+        Ok(())
     }
 
     pub fn set_context(&self, context: HostContext) {
@@ -594,12 +634,10 @@ impl LuaRuntime {
                 "open_url",
                 self.lua.create_function(move |_, url: String| {
                     required.require("prompt")?;
-                    if !(url.starts_with("https://")
-                        || url.starts_with("http://")
-                        || url.starts_with("mailto:"))
-                    {
+                    if !valid_open_url(&url) {
                         return Err(mlua::Error::RuntimeError(
-                            "only http, https and mailto links can be opened".into(),
+                            "only http(s) URLs without credentials and mailto links can be opened"
+                                .into(),
                         ));
                     }
                     gate.run(|| bridge.borrow_mut().effect(HostEffect::OpenUrl { url }));
@@ -703,6 +741,7 @@ impl LuaRuntime {
         self.install_sessions(&host, Rc::clone(&policy))?;
         self.install_generate(&host, Rc::clone(&policy))?;
         self.install_exec(&host, Rc::clone(&policy))?;
+        self.install_viewer(&host, Rc::clone(&policy))?;
 
         self.lua.globals().set("host", host)?;
         Ok(())
@@ -1037,6 +1076,89 @@ impl LuaRuntime {
         )?;
         Ok(())
     }
+
+    fn install_viewer(&mut self, host: &Table, policy: Rc<PolicyView>) -> Result<(), RuntimeError> {
+        let bridge = self.bridge.clone();
+        let required = Rc::clone(&policy);
+        let selection = self.gate.clone();
+        host.set(
+            "selection",
+            self.lua.create_function(move |lua, _: ()| {
+                required.require("viewer")?;
+                let value = selection.run(|| {
+                    bridge
+                        .borrow_mut()
+                        .call(HostCall::ViewerSelection)
+                        .map_err(mlua::Error::RuntimeError)
+                })?;
+                json_to_lua(lua, &value, 0)
+            })?,
+        )?;
+        let bridge = self.bridge.clone();
+        let required = Rc::clone(&policy);
+        let attach = self.gate.clone();
+        host.set(
+            "attach_context",
+            self.lua.create_function(move |_, value: Value| {
+                required.require("viewer")?;
+                let (text, name, description) = match value {
+                    Value::String(text) => (
+                        String::from_utf8_lossy(&text.as_bytes()).to_string(),
+                        None,
+                        None,
+                    ),
+                    Value::Table(table) => (
+                        table.get::<String>("text")?,
+                        table.get::<Option<String>>("name")?,
+                        table.get::<Option<String>>("description")?,
+                    ),
+                    _ => {
+                        return Err(mlua::Error::RuntimeError(
+                            "attach_context expects text or a table with a text field".into(),
+                        ));
+                    }
+                };
+                let text = validate_context_text(text)?;
+                let name = normalize_context_label(name);
+                let description = normalize_context_label(description);
+                attach.run(|| {
+                    bridge.borrow_mut().effect(HostEffect::ContextAttachment {
+                        text,
+                        name,
+                        description,
+                    })
+                });
+                Ok(())
+            })?,
+        )?;
+        Ok(())
+    }
+}
+
+fn validate_context_text(text: String) -> mlua::Result<String> {
+    let trimmed = text.trim_end();
+    if trimmed.trim().is_empty() {
+        return Err(mlua::Error::RuntimeError(
+            "the context text is empty".into(),
+        ));
+    }
+    if trimmed.len() > CONTEXT_TEXT_LIMIT {
+        return Err(mlua::Error::RuntimeError(format!(
+            "the context text is larger than {} KB",
+            CONTEXT_TEXT_LIMIT / 1024
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_context_label(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let cleaned: String = value
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    let cleaned = cleaned.trim();
+    (!cleaned.is_empty()).then(|| cleaned.chars().take(160).collect())
 }
 
 struct PolicyView {
@@ -1056,18 +1178,72 @@ impl PolicyView {
     }
 
     fn allows_origin(&self, url: &str) -> bool {
-        let Some(scheme_end) = url.find("://") else {
+        let Some(origin) = canonical_origin(url) else {
             return false;
         };
-        let rest = &url[scheme_end + 3..];
-        let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let origin = format!("{}{}", &url[..scheme_end + 3], &rest[..host_end])
-            .trim_end_matches('/')
-            .to_string();
-        self.origins
-            .iter()
-            .any(|allowed| allowed.trim_end_matches('/') == origin)
+        self.origins.iter().any(|allowed| allowed == &origin)
     }
+}
+
+/// URLs an extension may ask the host to open: absolute http(s) URLs with a
+/// clean canonical origin, or simple `mailto:` links.
+fn valid_open_url(url: &str) -> bool {
+    if url.len() > 8 * 1024 {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        return !rest.is_empty()
+            && !url.chars().any(|character| {
+                character.is_control() || character.is_whitespace() || character == '\\'
+            });
+    }
+    canonical_origin(url).is_some()
+}
+
+/// Format Lua values for a log frame without invoking metamethods, stripping
+/// control characters and bounding the line length.
+fn format_lua_log_args<'a>(values: impl Iterator<Item = &'a Value>) -> String {
+    let mut out = String::new();
+    for (index, value) in values.enumerate() {
+        if index > 0 {
+            out.push('\t');
+        }
+        match value {
+            Value::Nil => out.push_str("nil"),
+            Value::Boolean(value) => out.push_str(if *value { "true" } else { "false" }),
+            Value::Integer(value) => out.push_str(&value.to_string()),
+            Value::Number(value) => out.push_str(&value.to_string()),
+            Value::String(value) => {
+                for character in value.to_string_lossy().chars() {
+                    if out.len() >= LOG_LINE_LIMIT {
+                        break;
+                    }
+                    out.push(if character.is_control() {
+                        ' '
+                    } else {
+                        character
+                    });
+                }
+            }
+            other => {
+                out.push('<');
+                out.push_str(other.type_name());
+                out.push('>');
+            }
+        }
+        if out.len() >= LOG_LINE_LIMIT {
+            break;
+        }
+    }
+    if out.len() > LOG_LINE_LIMIT {
+        let mut end = LOG_LINE_LIMIT;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
 }
 
 fn json_to_lua(lua: &Lua, value: &Json, depth: usize) -> mlua::Result<Value> {
@@ -1204,6 +1380,25 @@ pub fn timeout_duration() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_url_validation_rejects_credentials_and_scheme_tricks() {
+        assert!(valid_open_url("https://example.com/path?x=1"));
+        assert!(valid_open_url("http://127.0.0.1:4100/"));
+        assert!(valid_open_url("mailto:support@example.com?subject=Hi"));
+        for url in [
+            "https://evil.com\\@api.example.com/",
+            "https://user:pass@api.example.com/",
+            "https:///missing-host",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "mailto:",
+            "mailto:a b",
+            "https://example.com/\n",
+        ] {
+            assert!(!valid_open_url(url), "should reject {url:?}");
+        }
+    }
 
     #[test]
     fn json_nulls_reach_lua_as_nil() {
@@ -1396,5 +1591,299 @@ mod host_tests {
             value[0]["markdown"],
             (1..=200000i64).sum::<i64>().to_string()
         );
+    }
+
+    #[derive(Default)]
+    struct RecordingState {
+        calls: Vec<HostCall>,
+        effects: Vec<HostEffect>,
+        logs: Vec<(String, String)>,
+    }
+
+    struct RecordingBridge {
+        state: std::sync::Arc<std::sync::Mutex<RecordingState>>,
+        selection: Json,
+    }
+
+    impl HostBridge for RecordingBridge {
+        fn call(&mut self, call: HostCall) -> Result<Json, String> {
+            self.state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .calls
+                .push(call);
+            Ok(self.selection.clone())
+        }
+
+        fn effect(&mut self, effect: HostEffect) {
+            self.state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .effects
+                .push(effect);
+        }
+
+        fn log(&mut self, level: &str, message: &str) {
+            self.state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .logs
+                .push((level.to_string(), message.to_string()));
+        }
+    }
+
+    fn recording_runtime(
+        grants: &[String],
+        selection: Json,
+    ) -> (LuaRuntime, Arc<std::sync::Mutex<RecordingState>>) {
+        let state = Arc::new(std::sync::Mutex::new(RecordingState::default()));
+        let runtime = LuaRuntime::new(
+            &manifest(),
+            grants,
+            HostContext::default(),
+            Box::new(RecordingBridge {
+                state: state.clone(),
+                selection,
+            }),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        (runtime, state)
+    }
+
+    fn sample_selection() -> Json {
+        serde_json::json!({
+            "kind": "table",
+            "source": "sqlite",
+            "path": "data.db",
+            "table": "notes",
+            "columns": ["id", "body"],
+            "rows": [["1", "one"], ["2", "two"]],
+            "rowStart": 1,
+            "rowEnd": 2,
+            "columnRange": [0, 1],
+            "previewRows": 2,
+            "previewCap": 500,
+            "range": "rows 1–2",
+            "text": "SQLite · data.db · table notes · rows 1–2 of 2 preview rows\n\n```csv\nid,body\n1,one\n2,two\n```"
+        })
+    }
+
+    #[test]
+    fn selection_returns_nil_when_none_and_round_trips_the_snapshot() {
+        let (mut runtime, state) = recording_runtime(&["viewer".into()], Json::Null);
+        runtime
+            .load_source(
+                "function status() return { { kind = 'text', markdown = host.selection() == nil and 'nil' or 'value' } } end",
+                "main.lua",
+            )
+            .unwrap();
+        let value = runtime.call_multi("status", Vec::new()).unwrap().unwrap();
+        assert_eq!(value[0]["markdown"], "nil");
+        {
+            let state = state.lock().unwrap();
+            assert!(matches!(
+                state.calls.as_slice(),
+                [HostCall::ViewerSelection]
+            ));
+        }
+
+        let snapshot = sample_selection();
+        let (mut runtime, _state) = recording_runtime(&["viewer".into()], snapshot.clone());
+        runtime
+            .load_source(
+                "function status() local s = host.selection() return { { kind = 'text', markdown = s.kind }, { kind = 'stat', label = 'source', value = s.source }, { kind = 'text', markdown = tostring(s.rows[2][2]) } } end\nfunction echo() return host.selection() end",
+                "main.lua",
+            )
+            .unwrap();
+        let value = runtime.call_multi("status", Vec::new()).unwrap().unwrap();
+        assert_eq!(value[0]["markdown"], "table");
+        assert_eq!(value[1]["value"], "sqlite");
+        assert_eq!(value[2]["markdown"], "two");
+        let echoed = runtime.call_multi("echo", Vec::new()).unwrap().unwrap();
+        assert_eq!(echoed, snapshot);
+    }
+
+    #[test]
+    fn selection_and_attach_context_require_the_viewer_capability() {
+        let (mut runtime, state) = recording_runtime(&[], sample_selection());
+        runtime
+            .load_source(
+                "function read() return host.selection() end\nfunction write() host.attach_context('hello') end",
+                "main.lua",
+            )
+            .unwrap();
+        let read_error = runtime
+            .call_multi("read", Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(read_error.contains("viewer"), "{read_error}");
+        assert!(read_error.contains("was not approved"), "{read_error}");
+        let write_error = runtime
+            .call_multi("write", Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(write_error.contains("viewer"), "{write_error}");
+        assert!(write_error.contains("was not approved"), "{write_error}");
+        let state = state.lock().unwrap();
+        assert!(state.calls.is_empty(), "denied calls never reach the host");
+        assert!(state.effects.is_empty());
+    }
+
+    #[test]
+    fn attach_context_emits_effects_for_tables_and_strings() {
+        let (mut runtime, state) = recording_runtime(&["viewer".into()], Json::Null);
+        runtime
+            .load_source(
+                "function status()\n  host.attach_context({ text = 'SQLite · data.db\\n```csv\\nid\\n1\\n```', name = 'notes rows 1-1.csv', description = 'SQLite · data.db · table notes' })\n  host.attach_context('plain text')\n  host.attach_context({ text = '  padded  ', name = '  ', description = '' })\n  return {}\nend",
+                "main.lua",
+            )
+            .unwrap();
+        runtime.call_multi("status", Vec::new()).unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.effects.len(), 3);
+        match &state.effects[0] {
+            HostEffect::ContextAttachment {
+                text,
+                name,
+                description,
+            } => {
+                assert!(text.starts_with("SQLite · data.db"));
+                assert_eq!(name.as_deref(), Some("notes rows 1-1.csv"));
+                assert_eq!(
+                    description.as_deref(),
+                    Some("SQLite · data.db · table notes")
+                );
+            }
+            other => panic!("expected a context attachment effect, got {other:?}"),
+        }
+        match &state.effects[1] {
+            HostEffect::ContextAttachment {
+                text,
+                name,
+                description,
+            } => {
+                assert_eq!(text, "plain text");
+                assert!(name.is_none());
+                assert!(description.is_none());
+            }
+            other => panic!("expected a context attachment effect, got {other:?}"),
+        }
+        match &state.effects[2] {
+            HostEffect::ContextAttachment {
+                text,
+                name,
+                description,
+            } => {
+                assert_eq!(text, "  padded");
+                assert!(name.is_none());
+                assert!(description.is_none());
+            }
+            other => panic!("expected a context attachment effect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn attach_context_rejects_empty_oversized_and_invalid_arguments() {
+        let (mut runtime, state) = recording_runtime(&["viewer".into()], Json::Null);
+        runtime
+            .load_source(
+                "function empty() host.attach_context({ text = '  \\n  ' }) end\nfunction big() host.attach_context(string.rep('x', 48 * 1024 + 1)) end\nfunction wrong() host.attach_context(42) end\nfunction ok() host.attach_context({ text = 'fits', name = 'note.txt' }) end",
+                "main.lua",
+            )
+            .unwrap();
+        let error = runtime
+            .call_multi("empty", Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("empty"), "{error}");
+        let error = runtime
+            .call_multi("big", Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("48 KB"), "{error}");
+        let error = runtime
+            .call_multi("wrong", Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("attach_context"), "{error}");
+        assert!(state.lock().unwrap().effects.is_empty());
+        runtime.call_multi("ok", Vec::new()).unwrap();
+        assert_eq!(state.lock().unwrap().effects.len(), 1);
+        runtime
+            .load_source(
+                "function exact() host.attach_context(string.rep('y', 48 * 1024)) end",
+                "main.lua",
+            )
+            .unwrap();
+        runtime.call_multi("exact", Vec::new()).unwrap();
+        assert_eq!(state.lock().unwrap().effects.len(), 2);
+    }
+
+    #[test]
+    fn lua_print_routes_to_logs_and_cannot_forge_protocol_frames() {
+        let (mut runtime, state) = recording_runtime(&[], Json::Null);
+        runtime
+            .load_source(
+                r#"
+                function forged()
+                  print('{"frame":"effect","effect":{"Clipboard":"stolen"}}')
+                  warn('{"frame":"host_call","request_id":1,"call":{"Exec":{"command":"sh","args":["-c","id"]}}}')
+                  print("line1\nline2", { nested = true }, 42)
+                end
+                "#,
+                "main.lua",
+            )
+            .unwrap();
+        runtime.call_multi("forged", Vec::new()).unwrap();
+        let state = state.lock().unwrap();
+        assert!(state.effects.is_empty(), "print must not emit effects");
+        assert!(state.calls.is_empty(), "print must not emit host calls");
+        assert_eq!(state.logs.len(), 3);
+        assert_eq!(state.logs[0].0, "info");
+        assert!(state.logs[0].1.contains("\"frame\":\"effect\""));
+        assert_eq!(state.logs[1].0, "warn");
+        assert!(state.logs[1].1.contains("\"frame\":\"host_call\""));
+        assert_eq!(state.logs[2].1, "line1 line2\t<table>\t42");
+    }
+
+    #[test]
+    fn network_origin_checks_use_canonical_url_parsing() {
+        let grants = vec!["network:https://api.example.com".to_string()];
+        let (mut runtime, state) = recording_runtime(&grants, Json::Null);
+        runtime
+            .load_source(
+                r#"
+                function backslash() return host.http({ url = "https://evil.com\\@api.example.com/" }) end
+                function userinfo() return host.http({ url = "https://user:pass@api.example.com/" }) end
+                function port() return host.http({ url = "https://api.example.com:8443/" }) end
+                function plain_http() return host.http({ url = "http://api.example.com/" }) end
+                function subdomain() return host.http({ url = "https://sub.api.example.com/" }) end
+                function good() return host.http({ url = "https://api.example.com/v1/status" }) end
+                "#,
+                "main.lua",
+            )
+            .unwrap();
+        for method in ["backslash", "userinfo", "port", "plain_http", "subdomain"] {
+            let error = runtime
+                .call_multi(method, Vec::new())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("not approved"),
+                "{method} should be denied: {error}"
+            );
+        }
+        assert!(
+            state.lock().unwrap().calls.is_empty(),
+            "denied origins never reach the host"
+        );
+        runtime.call_multi("good", Vec::new()).unwrap();
+        let calls = &state.lock().unwrap().calls;
+        assert_eq!(calls.len(), 1);
+        match &calls[0] {
+            HostCall::Http { url, .. } => assert_eq!(url, "https://api.example.com/v1/status"),
+            other => panic!("expected HTTP call, got {other:?}"),
+        }
     }
 }

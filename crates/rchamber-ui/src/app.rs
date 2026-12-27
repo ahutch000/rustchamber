@@ -452,13 +452,33 @@ pub struct RustChamber {
     auto_open: bool,
     extension_theme: String,
     extension_locale: String,
+    last_active_project: Option<String>,
+    last_viewer_selection: Option<String>,
+    pub os: crate::os_integration::State,
+}
+
+/// Returns the action to send when the viewer selection JSON published by the
+/// files panel differs from the snapshot the backend already holds. Invalid
+/// JSON is treated as no selection so stale text never reaches extensions.
+pub(crate) fn viewer_selection_action(
+    last: &mut Option<String>,
+    current: Option<String>,
+) -> Option<Action> {
+    if *last == current {
+        return None;
+    }
+    *last = current.clone();
+    let value = current.and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok());
+    Some(Action::SetViewerSelection(value))
 }
 
 impl RustChamber {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::perf::startup_begin();
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::install_fonts(&cc.egui_ctx);
         let mut settings = Settings::load();
+        crate::perf::startup_checkpoint("settings_loaded");
         let system_dark = matches!(cc.egui_ctx.system_theme(), Some(egui::Theme::Dark));
         let migrated = settings.theme_migrated;
         settings.resolve_theme_migration(system_dark);
@@ -488,11 +508,19 @@ impl RustChamber {
         if let Some(accent) = settings.accent.as_deref().and_then(theme::accent_color) {
             palette = palette.with_accent(accent);
         }
+        palette = crate::a11y::adjust_palette(palette, settings.high_contrast);
         theme::apply(&cc.egui_ctx, &palette);
         theme::apply_density(&cc.egui_ctx, settings.compact_density);
         theme::apply_typography(&cc.egui_ctx, &settings.appearance);
+        crate::a11y::prepare(
+            &cc.egui_ctx,
+            settings.high_contrast,
+            settings.reduce_motion || !settings.appearance.animated,
+        );
 
+        rchamber_app::vault::set_enabled(settings.vault_enabled);
         let mut model = AppModel::default();
+        crate::perf::startup_checkpoint("model_ready");
         model.drafts = crate::persist::load_drafts();
         if model
             .connections
@@ -502,9 +530,61 @@ impl RustChamber {
             settings.password = None;
             settings.save();
         }
+        // A leftover legacy settings password (e.g. connections.json already
+        // existed) is attached to the active/sole endpoint connection without a
+        // saved password, never written to a dead keychain account.
+        if let Some(legacy_password) = settings
+            .password
+            .clone()
+            .filter(|password| !password.trim().is_empty())
+        {
+            let mut secrets = rchamber_app::ConnectionSecrets::load();
+            let outcome = rchamber_app::adopt_legacy_settings_password(
+                &mut model.connections,
+                &mut secrets,
+                rchamber_app::vault::keychain_store(),
+                &legacy_password,
+            );
+            match outcome {
+                rchamber_app::LegacySettingsSecretOutcome::Attached { placement, .. } => {
+                    let saved_connections = model.connections.save();
+                    let saved_secrets = secrets.save();
+                    if saved_connections && saved_secrets {
+                        if let rchamber_app::connections::SecretPlacement::InlinePlaintext {
+                            reason,
+                        } = placement
+                        {
+                            model.toast(
+                                ToastKind::Warning,
+                                format!(
+                                    "Legacy server password kept in plaintext because {reason}."
+                                ),
+                            );
+                        }
+                        settings.password = None;
+                        settings.save();
+                    } else {
+                        model.toast(
+                            ToastKind::Warning,
+                            "Could not save the legacy server password into a saved connection.",
+                        );
+                    }
+                }
+                rchamber_app::LegacySettingsSecretOutcome::Stale { reason } => {
+                    tracing::warn!(%reason, "dropping stale legacy settings password");
+                    settings.password = None;
+                    settings.save();
+                }
+                rchamber_app::LegacySettingsSecretOutcome::None => {}
+            }
+        }
+        for notice in rchamber_app::vault::take_notices() {
+            model.toast(ToastKind::Warning, notice);
+        }
         let workspace = std::env::var("RCHAMBER_WORKSPACE")
             .ok()
             .filter(|value| !value.is_empty())
+            .or_else(crate::os_integration::launch_workspace)
             .or_else(|| settings.workspace.clone())
             .or_else(|| {
                 std::env::current_dir()
@@ -604,24 +684,33 @@ impl RustChamber {
         }
         let ctx = cc.egui_ctx.clone();
         let wake = Arc::new(move || ctx.request_repaint()) as rchamber_app::Wake;
-        let (endpoint, password, ssh, ssh_directory) = match model.connections.active_connection() {
-            Some(connection) if connection.is_ssh() => (
-                None,
-                None,
-                Some(connection.ssh.clone()),
-                Some(if connection.remote_directory.trim().is_empty() {
-                    ".".to_string()
-                } else {
-                    connection.remote_directory.clone()
-                }),
-            ),
-            Some(connection) => (
-                Some(connection.endpoint.clone()),
-                connection.password.clone(),
-                None,
-                None,
-            ),
-            None => (None, None, None, None),
+        let initial_workspace = workspace.clone();
+        let (endpoint, password, ssh, ssh_directory) = {
+            let keychain = rchamber_app::vault::keychain_store();
+            let connection_secrets = rchamber_app::ConnectionSecrets::load();
+            match model.connections.active_connection() {
+                Some(connection) if connection.is_ssh() => (
+                    None,
+                    None,
+                    Some(connection.ssh.clone()),
+                    Some(if connection.remote_directory.trim().is_empty() {
+                        ".".to_string()
+                    } else {
+                        connection.remote_directory.clone()
+                    }),
+                ),
+                Some(connection) => (
+                    Some(connection.endpoint.clone()),
+                    rchamber_app::resolve_connection_password(
+                        connection,
+                        &connection_secrets,
+                        keychain,
+                    ),
+                    None,
+                    None,
+                ),
+                None => (None, None, None, None),
+            }
         };
         let config = LaunchConfig {
             workspace,
@@ -629,14 +718,27 @@ impl RustChamber {
             password,
             ssh,
             ssh_directory,
+            audit_enabled: settings.audit_enabled,
         };
         let backend = Backend::spawn(config, Arc::clone(&wake));
+        crate::perf::startup_checkpoint("backend_spawned");
         backend.send(Action::SetTrackedProjects(model.tracked_projects()));
+        let initial_project_id = initial_workspace
+            .as_deref()
+            .and_then(|directory| model.workspace_store.project_for_directory(directory))
+            .map(|project| project.id.clone());
+        backend.send(Action::SetActiveProjectContext {
+            id: initial_project_id,
+            directory: initial_workspace.clone(),
+        });
+        backend.send(Action::SetAuditEnabled(settings.audit_enabled));
         let theme_wake = Arc::clone(&wake);
         let system_theme = crate::system_theme::SystemTheme::spawn(move || theme_wake());
         let updates = crate::update::UpdateCenter::new(crate::update::app_version(), wake);
+        let mut os = crate::os_integration::State::default();
+        crate::os_integration::init(&cc.egui_ctx, &mut os, &settings);
 
-        Self {
+        let this = Self {
             model,
             backend,
             updates,
@@ -655,10 +757,15 @@ impl RustChamber {
             auto_open: false,
             extension_theme: String::new(),
             extension_locale: String::new(),
-        }
+            last_active_project: initial_workspace,
+            last_viewer_selection: None,
+            os,
+        };
+        crate::perf::startup_end();
+        this
     }
 
-    fn poll_events(&mut self) {
+    fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.backend.events.try_recv() {
             let connection_failed = matches!(
                 &event,
@@ -673,6 +780,39 @@ impl RustChamber {
         if self.updates.take_open_request() {
             self.ui.show_settings = false;
             self.updates.open();
+        }
+        if self.model.workspace != self.last_active_project {
+            self.last_active_project = self.model.workspace.clone();
+            crate::surfaces::viewers::clear_current_selection(ctx);
+            let discarded = crate::surfaces::files::reset_for_workspace(ctx);
+            if discarded > 0 {
+                self.model.toast(
+                    ToastKind::Warning,
+                    format!(
+                        "Discarded unsaved edits in {discarded} {} after switching projects.",
+                        if discarded == 1 { "file" } else { "files" }
+                    ),
+                );
+            }
+            let project_id = self
+                .last_active_project
+                .as_deref()
+                .and_then(|directory| self.model.workspace_store.project_for_directory(directory))
+                .map(|project| project.id.clone());
+            self.backend.send(Action::SetActiveProjectContext {
+                id: project_id,
+                directory: self.last_active_project.clone(),
+            });
+        }
+        for notice in rchamber_app::vault::take_notices() {
+            self.model.toast(ToastKind::Warning, notice);
+        }
+    }
+
+    fn sync_viewer_selection(&mut self, ctx: &egui::Context) {
+        let current = crate::surfaces::viewers::current_selection_json(ctx);
+        if let Some(action) = viewer_selection_action(&mut self.last_viewer_selection, current) {
+            self.backend.send(action);
         }
     }
 
@@ -705,10 +845,16 @@ impl RustChamber {
         {
             palette = palette.with_accent(accent);
         }
+        palette = crate::a11y::adjust_palette(palette, self.settings.high_contrast);
         self.palette = palette;
         theme::apply(ctx, &self.palette);
         theme::apply_density(ctx, self.settings.compact_density);
         theme::apply_typography(ctx, &self.settings.appearance);
+        crate::a11y::prepare(
+            ctx,
+            self.settings.high_contrast,
+            self.settings.reduce_motion || !self.settings.appearance.animated,
+        );
     }
 
     pub fn open_session(&mut self, id: String) {
@@ -874,8 +1020,13 @@ impl RustChamber {
         self.settings.workspace = Some(project.canonical.clone());
         self.settings.save();
         if current != project.canonical {
-            self.backend.send(Action::SetWorkspace(project.canonical));
+            self.backend
+                .send(Action::SetWorkspace(project.canonical.clone()));
         }
+        self.backend.send(Action::SetActiveProjectContext {
+            id: Some(project.id.clone()),
+            directory: Some(project.canonical),
+        });
         self.ui.show_settings = false;
     }
 
@@ -902,6 +1053,19 @@ impl RustChamber {
 
     pub fn open_settings(&mut self) {
         self.ui.show_settings = true;
+    }
+
+    /// Re-apply the vault toggle: persist settings, then immediately rewrite
+    /// workspace and drafts so the new mode takes effect without waiting for
+    /// the next edit.
+    pub fn apply_vault_setting(&mut self) {
+        rchamber_app::vault::set_enabled(self.settings.vault_enabled);
+        self.settings.save();
+        self.model.workspace_store.save();
+        crate::persist::save_drafts(&self.model.drafts);
+        for notice in rchamber_app::vault::take_notices() {
+            self.model.toast(ToastKind::Warning, notice);
+        }
     }
 
     pub fn open_add_project(&mut self) {
@@ -987,21 +1151,25 @@ impl RustChamber {
     }
 
     fn handle_deep_links(&mut self, ctx: &egui::Context) {
-        let link =
-            ctx.data_mut(|data| data.remove_temp::<String>(Id::unique("rchamber-deep-link")));
-        let Some(link) = link else {
-            return;
-        };
-        if let Some(install) = rchamber_ext::parse_install_link(&link) {
-            self.ui.pending_extension_install = Some(install);
-            return;
+        let mut links = Vec::new();
+        if let Some(link) =
+            ctx.data_mut(|data| data.remove_temp::<String>(Id::unique("rchamber-deep-link")))
+        {
+            links.push(link);
         }
-        if let Some(id) = rchamber_ext::parse_session_link(&link) {
-            self.open_session(id);
-            return;
+        links.extend(crate::os_integration::drain_links());
+        for link in links {
+            if let Some(install) = rchamber_ext::parse_install_link(&link) {
+                self.ui.pending_extension_install = Some(install);
+                continue;
+            }
+            if let Some(id) = rchamber_ext::parse_session_link(&link) {
+                self.open_session(id);
+                continue;
+            }
+            self.model
+                .toast(ToastKind::Warning, format!("Unknown link: {link}"));
         }
-        self.model
-            .toast(ToastKind::Warning, format!("Unknown link: {link}"));
     }
 
     fn consume_extension_events(&mut self, ctx: &egui::Context) {
@@ -1117,6 +1285,230 @@ impl RustChamber {
         }
     }
 
+    /// Modal prompt for one per-project capability request. Closing the modal
+    /// with Escape counts as "Not now" (deny).
+    fn capability_dialog(&mut self, ctx: &egui::Context) {
+        enum Choice {
+            Project,
+            Global,
+            Deny,
+        }
+        let Some(prompt) = self.model.capability_prompts.first().cloned() else {
+            return;
+        };
+        let p = self.palette.clone();
+        let name = self
+            .model
+            .extensions
+            .installed
+            .iter()
+            .find(|extension| extension.manifest.id == prompt.extension_id)
+            .map(|extension| extension.manifest.name.clone())
+            .unwrap_or_else(|| prompt.extension_id.clone());
+        let label = rchamber_ext::capability_label(&prompt.capability);
+        let has_project = !prompt.project.trim().is_empty();
+        let mut choice: Option<Choice> = None;
+        let frame = egui::Frame::new()
+            .fill(p.bg)
+            .corner_radius(theme::radius::XL)
+            .inner_margin(Margin::same(20));
+        let modal = egui::Modal::new(Id::unique("capability-prompt"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(
+                    RichText::new(format!("Allow {name} to use a capability?"))
+                        .font(theme::font_semibold(15.0))
+                        .color(p.fg),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("{label} ({})", prompt.capability))
+                        .font(theme::font(theme::TEXT_UI_LABEL))
+                        .color(p.fg),
+                );
+                ui.add_space(6.0);
+                if has_project {
+                    ui.label(
+                        RichText::new(format!("Project: {}", prompt.project))
+                            .font(theme::font_mono(theme::TEXT_TAG))
+                            .color(p.fg_muted),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("No project is open, so only \"Allow everywhere\" applies.")
+                            .font(theme::font(theme::TEXT_META))
+                            .color(p.fg_muted),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "The call that needed this capability was blocked until you decide. \"Not now\" keeps it blocked in this project.",
+                    )
+                    .font(theme::font(theme::TEXT_META))
+                    .color(p.fg_muted),
+                );
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let project_clicked = ui
+                        .add_enabled_ui(has_project, |ui| {
+                            widgets::primary_button(
+                                ui,
+                                "Allow for this project",
+                                Some(Icon::ShieldCheck),
+                                &p,
+                            )
+                        })
+                        .inner
+                        .clicked();
+                    if project_clicked {
+                        choice = Some(Choice::Project);
+                    }
+                    if widgets::secondary_button(ui, "Allow everywhere", Some(Icon::Shield), &p)
+                        .clicked()
+                    {
+                        choice = Some(Choice::Global);
+                    }
+                    if widgets::ghost_button(ui, "Not now", None, &p).clicked() {
+                        choice = Some(Choice::Deny);
+                    }
+                });
+            });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(Choice::Deny);
+        }
+        let Some(choice) = choice else {
+            return;
+        };
+        let project_scope = if prompt.project_id.trim().is_empty() {
+            prompt.project.clone()
+        } else {
+            prompt.project_id.clone()
+        };
+        match choice {
+            Choice::Project => self.backend.send(Action::ApproveExtensionCapability {
+                extension_id: prompt.extension_id.clone(),
+                capability: prompt.capability.clone(),
+                project: project_scope.clone(),
+                global: false,
+            }),
+            Choice::Global => self.backend.send(Action::ApproveExtensionCapability {
+                extension_id: prompt.extension_id.clone(),
+                capability: prompt.capability.clone(),
+                project: prompt.project.clone(),
+                global: true,
+            }),
+            Choice::Deny => self.backend.send(Action::DenyExtensionCapability {
+                extension_id: prompt.extension_id.clone(),
+                capability: prompt.capability.clone(),
+                project: project_scope,
+            }),
+        }
+        self.model
+            .capability_prompts
+            .retain(|queued| queued != &prompt);
+    }
+
+    fn overlay_open(&self) -> bool {
+        self.ui.palette_open
+            || self.ui.show_settings
+            || self.updates.is_open()
+            || self.ui.rename.is_some()
+            || self.ui.connection_dialog.is_some()
+            || self.ui.confirm_remove_connection.is_some()
+            || self.ui.confirm_delete.is_some()
+            || !self.ui.confirm_delete_bulk.is_empty()
+            || self.ui.confirm_archive_all.is_some()
+            || self.ui.confirm_close_project.is_some()
+            || self.ui.project_rename.is_some()
+            || self.ui.new_folder.is_some()
+            || self.ui.folder_rename.is_some()
+            || self.ui.confirm_delete_folder.is_some()
+            || self.ui.move_to_folder.is_some()
+            || self.ui.add_project.open
+            || self.ui.pending_extension_install.is_some()
+            || self.ui.extension_approval.is_some()
+            || self.ui.extension_remove.is_some()
+            || !self.model.capability_prompts.is_empty()
+    }
+
+    fn open_palette(&mut self, prefix: Option<&str>) {
+        self.ui.palette_open = true;
+        self.ui.palette_query = prefix.unwrap_or_default().to_string();
+        self.ui.palette_index = 0;
+    }
+
+    pub(crate) fn run_command(&mut self, command: crate::keybindings::Command) {
+        use crate::keybindings::Command;
+        match command {
+            Command::NewSession => self.begin_new_session(None),
+            Command::Palette | Command::QuickOpen => self.open_palette(None),
+            Command::QuickFiles => self.open_palette(Some("# ")),
+            Command::QuickBranches => self.open_palette(Some(": ")),
+            Command::QuickActions => self.open_palette(Some("> ")),
+            Command::Settings => self.open_settings(),
+            Command::ToggleSidebar => {
+                self.toggle_sidebar();
+                if self.ui.sidebar_collapsed {
+                    self.ui.search_open = false;
+                    self.ui.session_search.clear();
+                    self.model.search.clear();
+                }
+            }
+            Command::Terminal => {
+                if self.ui.surface == Surface::Terminal && self.ui.context_open {
+                    self.ui.context_open = false;
+                } else {
+                    self.ui.surface = Surface::Terminal;
+                    self.ui.context_open = true;
+                }
+            }
+            Command::Search => {
+                self.ui.sidebar_collapsed = false;
+                self.ui.search_open = true;
+                self.ui.focus_search = true;
+            }
+            Command::ModelMenu => self.ui.model_menu = true,
+            Command::PreviousSession => self.cycle_session(-1),
+            Command::NextSession => self.cycle_session(1),
+            Command::SurfaceSession => self.ui.surface = Surface::Session,
+            Command::SurfaceFiles => {
+                self.ui.surface = Surface::Files;
+                self.ui.context_open = true;
+            }
+            Command::SurfaceGit => {
+                self.ui.surface = Surface::Git;
+                self.ui.context_open = true;
+            }
+            Command::SurfaceTerminal => {
+                self.ui.surface = Surface::Terminal;
+                self.ui.context_open = true;
+            }
+            Command::SurfaceChanges => {
+                self.ui.surface = Surface::Changes;
+                self.ui.context_open = true;
+            }
+            Command::PermissionApprove | Command::PermissionDeny => {
+                let decision = if matches!(command, Command::PermissionApprove) {
+                    "once"
+                } else {
+                    "reject"
+                };
+                if let Some(chat) = &self.model.active
+                    && let Some(request) = chat.pending.first()
+                {
+                    self.backend.send(Action::ReplyPermission {
+                        session_id: request.session_id.clone(),
+                        request_id: request.id.clone(),
+                        decision: decision.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
     fn keyboard(&mut self, ctx: &egui::Context) {
         if !ctx.input(|input| input.focused) {
             self.ui.header_menu = false;
@@ -1128,56 +1520,82 @@ impl RustChamber {
             self.ui.agent_menu = false;
             self.ui.attach_menu = false;
         }
-        if self.ui.surface == Surface::Terminal && surfaces::terminal::has_focus(ctx) {
-            return;
+        let scope = crate::keybindings::scope_for_surface(self.ui.surface);
+        let keymap = crate::keybindings::Keymap::from_settings(
+            &self.settings.keybindings,
+            &self.settings.key_surfaces,
+        )
+        .with_scope(scope);
+        let focus = crate::keybindings::Focus {
+            text: ctx.text_edit_focused(),
+            terminal: self.ui.surface == Surface::Terminal && surfaces::terminal::has_focus(ctx),
+            overlay: self.overlay_open(),
+        };
+        let now = ctx.input(|input| input.time);
+        let state_id = Id::unique("keybindings.state");
+        let mut state = ctx
+            .data(|data| data.get_temp::<crate::keybindings::KeyState>(state_id))
+            .unwrap_or_default();
+        let mut commands: Vec<crate::keybindings::Command> = Vec::new();
+        if let Some(command) = state.poll_timeout(&keymap, scope, focus, now) {
+            commands.push(command);
         }
-        let keymap = crate::keybindings::Keymap::from_settings(&self.settings.keybindings);
-        use crate::keybindings::Command;
-        if keymap.matches(ctx, Command::Palette)
-            || ctx.input(|input| {
-                input.key_pressed(egui::Key::P) && (input.modifiers.command || input.modifiers.ctrl)
-            })
-        {
-            self.ui.palette_open = !self.ui.palette_open;
-            self.ui.palette_query.clear();
-            self.ui.palette_index = 0;
-        }
-        if keymap.matches(ctx, Command::ToggleSidebar) {
-            self.toggle_sidebar();
-            if self.ui.sidebar_collapsed {
-                self.ui.search_open = false;
-                self.ui.session_search.clear();
-                self.model.search.clear();
+        if focus.overlay {
+            state.reset();
+        } else {
+            let events = ctx.input(|input| input.events.clone());
+            let mut consumed: Vec<usize> = Vec::new();
+            for (index, event) in events.iter().enumerate() {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                let key_event = crate::keybindings::KeyEvent {
+                    key: *key,
+                    modifiers: *modifiers,
+                    repeat: *repeat,
+                };
+                match state.on_key(&keymap, scope, focus, key_event, now) {
+                    crate::keybindings::KeyOutcome::Ignored => {}
+                    crate::keybindings::KeyOutcome::Pending
+                    | crate::keybindings::KeyOutcome::Consumed => consumed.push(index),
+                    crate::keybindings::KeyOutcome::Run(command) => {
+                        consumed.push(index);
+                        commands.push(command);
+                        break;
+                    }
+                }
             }
+            if !consumed.is_empty() {
+                ctx.input_mut(|input| {
+                    for index in consumed.into_iter().rev() {
+                        if index < input.events.len() {
+                            input.events.remove(index);
+                        }
+                    }
+                });
+            }
+            self.project_number_shortcut(ctx);
         }
-        if keymap.matches(ctx, Command::Terminal) {
-            self.ui.surface = Surface::Terminal;
-            self.ui.context_open = true;
+        if state.is_pending()
+            && let Some(remaining) = state.remaining(now)
+        {
+            ctx.request_repaint_after(remaining);
         }
-        if keymap.matches(ctx, Command::Search) {
-            self.ui.sidebar_collapsed = false;
-            self.ui.search_open = true;
-            self.ui.focus_search = true;
-        }
-        self.project_number_shortcut(ctx);
-        if keymap.matches(ctx, Command::ModelMenu) {
-            self.ui.model_menu = true;
-        }
-        if keymap.matches(ctx, Command::PreviousSession) {
-            self.cycle_session(-1);
-        }
-        if keymap.matches(ctx, Command::NextSession) {
-            self.cycle_session(1);
-        }
-        if keymap.matches(ctx, Command::NewSession) {
-            self.begin_new_session(None);
-        }
-        if keymap.matches(ctx, Command::Settings) {
-            self.open_settings();
+        ctx.data_mut(|data| data.insert_temp(state_id, state));
+        for command in commands {
+            self.run_command(command);
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape))
             && !self.ui.palette_open
             && !self.ui.show_settings
+            && !focus.terminal
         {
             let dismissed = self.ui.show_changes
                 || self.ui.header_menu
@@ -1223,7 +1641,10 @@ impl RustChamber {
     }
 
     fn project_number_shortcut(&mut self, ctx: &egui::Context) {
-        if ctx.text_edit_focused() {
+        if ctx.text_edit_focused()
+            || self.overlay_open()
+            || (self.ui.surface == Surface::Terminal && surfaces::terminal::has_focus(ctx))
+        {
             return;
         }
         const DIGITS: [egui::Key; 9] = [
@@ -1237,11 +1658,26 @@ impl RustChamber {
             egui::Key::Num8,
             egui::Key::Num9,
         ];
-        let slot = ctx.input(|input| {
-            if !input.modifiers.command || input.modifiers.shift || input.modifiers.alt {
+        let slot = ctx.input_mut(|input| {
+            let position = input.events.iter().position(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if modifiers.command
+                        && !modifiers.shift
+                        && !modifiers.alt
+                        && DIGITS.contains(key)
+                )
+            })?;
+            let egui::Event::Key { key, .. } = input.events.remove(position) else {
                 return None;
-            }
-            DIGITS.iter().position(|key| input.key_pressed(*key))
+            };
+            DIGITS.iter().position(|candidate| *candidate == key)
         });
         let Some(slot) = slot else {
             return;
@@ -1589,6 +2025,7 @@ impl eframe::App for RustChamber {
     }
 
     fn on_exit(&mut self) {
+        crate::os_integration::shutdown(self);
         self.model.save_draft();
         self.save_home_draft();
         self.model.workspace_store.save();
@@ -1597,9 +2034,19 @@ impl eframe::App for RustChamber {
         std::thread::sleep(Duration::from_millis(120));
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe 0.37 calls `logic` before every `ui` pass and on its own while
+        // the window is hidden or minimized. Polling events here first keeps
+        // the model current before the notification policy and tray snapshot
+        // run, and lets alerts and notification actions keep working while
+        // RustChamber sits minimized or hidden in the tray.
+        self.poll_events(ctx);
+        crate::os_integration::logic(ctx, self);
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
-        self.poll_events();
+        let perf_frame = std::time::Instant::now();
         self.handle_deep_links(&ctx);
         self.consume_extension_events(&ctx);
         crate::blocks::set_host(&ctx, crate::blocks::BlockHost::none());
@@ -2065,6 +2512,7 @@ impl eframe::App for RustChamber {
         crate::chrome::titlebar_controls(&ctx, self, &p);
 
         self.extension_install_dialog(&ctx);
+        self.capability_dialog(&ctx);
         if self.ui.show_settings {
             settings::show(&ctx, self);
         } else {
@@ -2079,6 +2527,7 @@ impl eframe::App for RustChamber {
         self.rename_dialog(&ctx);
         crate::add_project::show(&ctx, self);
         self.toasts(&ctx, layout.rail);
+        self.sync_viewer_selection(&ctx);
 
         self.frames += 1;
         if !self.screenshot_taken
@@ -2115,6 +2564,7 @@ impl eframe::App for RustChamber {
         }
 
         crate::chrome::place_traffic_lights(frame, &ctx);
+        crate::perf::on_frame(&ctx, self, perf_frame.elapsed(), self.frames);
     }
 }
 
@@ -2125,6 +2575,52 @@ mod tests {
     fn plan(width: f32, sidebar_open: bool, zone_open: bool) -> (f32, f32, f32, f32) {
         let layout = solve_layout(width, sidebar_open, true, zone_open, 280.0, 640.0);
         (layout.sidebar, layout.rail, layout.zone, layout.chat)
+    }
+
+    #[test]
+    fn viewer_selection_actions_fire_only_when_the_snapshot_changes() {
+        let mut last = None;
+        // Nothing selected on either side: no action.
+        assert!(viewer_selection_action(&mut last, None).is_none());
+        assert_eq!(last, None);
+
+        let json = r#"{"kind":"table","source":"sqlite","rowStart":2,"rowEnd":3,"text":"SQLite"}"#;
+        let action =
+            viewer_selection_action(&mut last, Some(json.to_string())).expect("first selection");
+        match action {
+            Action::SetViewerSelection(Some(value)) => {
+                assert_eq!(value["kind"], "table");
+                assert_eq!(value["rowStart"], 2);
+                assert_eq!(value["text"], "SQLite");
+            }
+            other => panic!("expected a viewer selection action, got {other:?}"),
+        }
+        assert_eq!(last.as_deref(), Some(json));
+        // Identical snapshot again: nothing is sent.
+        assert!(viewer_selection_action(&mut last, Some(json.to_string())).is_none());
+        // A different snapshot is sent.
+        let next = r#"{"kind":"passages","source":"docx","blocks":[],"text":"> Source"}"#;
+        assert!(matches!(
+            viewer_selection_action(&mut last, Some(next.to_string())),
+            Some(Action::SetViewerSelection(Some(_)))
+        ));
+        assert_eq!(last.as_deref(), Some(next));
+        // Cleared selection sends None once.
+        assert!(matches!(
+            viewer_selection_action(&mut last, None),
+            Some(Action::SetViewerSelection(None))
+        ));
+        assert_eq!(last, None);
+        assert!(viewer_selection_action(&mut last, None).is_none());
+    }
+
+    #[test]
+    fn viewer_selection_actions_treat_corrupt_json_as_cleared() {
+        let mut last = Some("previous".to_string());
+        let action = viewer_selection_action(&mut last, Some("{not json".to_string()));
+        assert!(matches!(action, Some(Action::SetViewerSelection(None))));
+        assert_eq!(last.as_deref(), Some("{not json"));
+        assert!(viewer_selection_action(&mut last, Some("{not json".to_string())).is_none());
     }
 
     #[test]

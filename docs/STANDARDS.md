@@ -211,7 +211,15 @@ Rules:
 - CI gate: `cargo fmt --all --check`, clippy with `-D warnings`, `cargo test --workspace`.
 - CI also runs `cargo check --workspace --all-targets` on Linux, macOS, and Windows.
 - Shell scripts are syntax-checked with `bash -n` / `sh -n`.
+- Accessibility tests drive AccessKit headlessly (`Context::enable_accesskit` plus
+  `run_ui`) and assert roles, labels, and state on shared widgets; high-contrast palettes
+  must meet their contrast floors across every bundled theme, and reduced motion must
+  report zero animation time and snap custom motion.
 - `RCHAMBER_SCREENSHOT=/path/out.png` captures a settled frame off-screen for docs.
+- Performance budgets live in `docs/perf/baseline-linux.json` and are documented in
+  `docs/performance.md`; `.github/workflows/perf.yml` runs the headless harness
+  (`perf_probe`) and the app probe (`RCHAMBER_PERF_REPORT`, gated by `perf_gate`). Refresh
+  baselines only from release-build artifacts and record the runner in the budget notes.
 
 ## Documentation, commits, releases
 

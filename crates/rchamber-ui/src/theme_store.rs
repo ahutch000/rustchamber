@@ -527,6 +527,7 @@ fn build_palette(theme: &ThemeDoc) -> Palette {
 
     Palette {
         dark,
+        high_contrast: false,
         bg,
         bg_soft,
         card,

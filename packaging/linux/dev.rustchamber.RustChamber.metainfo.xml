@@ -59,6 +59,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.4.0" date="2026-12-26">
+      <description>
+        <p>Nine RustChamber-ahead features: native diff workbench, viewers as context, chorded shortcuts and quick-open, local-first trust with keychain, sealed state and audit log, native editor, desktop integration, measured performance contract, accessibility, and workspace import and export.</p>
+      </description>
+    </release>
     <release version="0.3.5" date="2026-12-26">
       <description>
         <p>Signed extension registry with a searchable store, update checks and hot reload for folder extensions, plus Linux and Windows polish fixes.</p>

@@ -13,9 +13,35 @@ pub struct TrackedProject {
     pub since: f64,
 }
 
+/// Pending per-project capability prompt shown in the UI modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityPrompt {
+    pub extension_id: String,
+    pub capability: String,
+    /// Project display path (canonical directory).
+    pub project: String,
+    /// Grant scope key (full project id, or the directory until the app sends context).
+    pub project_id: String,
+    pub request_id: u64,
+}
+
 #[derive(Clone, Debug)]
 pub enum Action {
     SetTrackedProjects(Vec<TrackedProject>),
+    /// Active project directory/key used to resolve project-scoped extension grants.
+    /// Legacy form: the value is used as both scope key and display path.
+    SetActiveProject(Option<String>),
+    /// Preferred form: full project id (e.g. `dir:<server>:<canonical>`) used
+    /// as the grant scope key plus the canonical directory shown to the user.
+    SetActiveProjectContext {
+        id: Option<String>,
+        directory: Option<String>,
+    },
+    /// Enable or pause backend audit logging.
+    SetAuditEnabled(bool),
+    /// Latest viewer selection snapshot (`ViewerSelection` JSON), or `None`
+    /// when the selection was cleared.
+    SetViewerSelection(Option<Value>),
     SelectSession(String),
     CreateSession {
         directory: String,
@@ -132,6 +158,25 @@ pub enum Action {
         id: String,
         grants: Vec<String>,
     },
+    /// Approve one requested capability for one project, or everywhere.
+    ApproveExtensionCapability {
+        extension_id: String,
+        capability: String,
+        project: String,
+        global: bool,
+    },
+    /// Decline a capability prompt; the capability stays denied until asked again.
+    DenyExtensionCapability {
+        extension_id: String,
+        capability: String,
+        project: String,
+    },
+    /// Revoke a global (`project: None`) or project-scoped grant.
+    RevokeExtensionGrant {
+        extension_id: String,
+        capability: String,
+        project: Option<String>,
+    },
     SetExtensionEnabled {
         id: String,
         enabled: bool,
@@ -177,6 +222,57 @@ pub enum Action {
     },
     Reconnect,
     Shutdown,
+    GitRefresh {
+        workspace: String,
+        request_id: u64,
+    },
+    GitApplyHunk {
+        workspace: String,
+        request_id: u64,
+        file: String,
+        patch: String,
+        reverse: bool,
+    },
+    GitApplyLines {
+        workspace: String,
+        request_id: u64,
+        file: String,
+        patch: String,
+        reverse: bool,
+    },
+    GitApplyPatch {
+        workspace: String,
+        request_id: u64,
+        file: String,
+        patch: String,
+        reverse: bool,
+    },
+    GitFileAction {
+        workspace: String,
+        request_id: u64,
+        paths: Vec<String>,
+        operation: GitFileOp,
+    },
+    GitBlob {
+        workspace: String,
+        request_id: u64,
+        spec: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitFileOp {
+    Stage,
+    Unstage,
+    Discard,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitAppliedOp {
+    Hunk { reverse: bool },
+    Lines { reverse: bool },
+    Patch { reverse: bool },
+    File(GitFileOp),
 }
 
 #[derive(Clone, Debug)]
@@ -307,6 +403,11 @@ pub enum BackendEvent {
     },
     ExtensionOpenSession(String),
     ExtensionClipboard(String),
+    ExtensionContextAttachment {
+        text: String,
+        name: Option<String>,
+        description: Option<String>,
+    },
     ExtensionOpenUrl(String),
     ExtensionStoreLoading,
     ExtensionStore {
@@ -319,6 +420,38 @@ pub enum BackendEvent {
     ExtensionStoreBusy {
         id: String,
         busy: bool,
+    },
+    /// An extension needs a capability that is not covered by a global or
+    /// active-project grant. The triggering call was denied until the user
+    /// answers with ApproveExtensionCapability / DenyExtensionCapability.
+    CapabilityRequest {
+        extension_id: String,
+        capability: String,
+        /// Project display path (canonical directory) for the prompt UI.
+        project: String,
+        /// Grant scope key (full project id) that approvals/denials target.
+        project_id: String,
+        request_id: u64,
+    },
+    GitLoaded {
+        workspace: String,
+        request_id: u64,
+        root: Option<String>,
+        snapshot: Result<rchamber_git::GitSnapshot, String>,
+    },
+    GitApplied {
+        workspace: String,
+        request_id: u64,
+        file: String,
+        operation: GitAppliedOp,
+        error: Option<String>,
+        snapshot: Option<rchamber_git::GitSnapshot>,
+    },
+    GitBlobLoaded {
+        workspace: String,
+        request_id: u64,
+        spec: String,
+        result: Result<Vec<u8>, String>,
     },
 }
 
@@ -494,4 +627,5 @@ pub struct LaunchConfig {
     pub password: Option<String>,
     pub ssh: Option<String>,
     pub ssh_directory: Option<String>,
+    pub audit_enabled: bool,
 }

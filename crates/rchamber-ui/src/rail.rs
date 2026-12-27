@@ -99,6 +99,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                                     }
                                 },
                             );
+                            widgets::name(&response, project.display_name());
                             if response.clicked() {
                                 app.select_project(&project.id);
                             }
@@ -125,6 +126,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                             false,
                         )
                         .on_hover_text("Context");
+                        widgets::name(&context, "Context");
                         if context.clicked() {
                             if context_active {
                                 app.ui.context_open = false;
@@ -146,6 +148,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                                 dragged == Some(*panel),
                             )
                             .on_hover_text(panel.label());
+                            widgets::name(&response, panel.label());
                             rows.push((*panel, response.rect));
                             if response.drag_started() {
                                 dragged = Some(*panel);
@@ -194,6 +197,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                 ui.add_space(RAIL_PAD);
                 let settings = icon_item(ui, &p, Icon::Settings, app.ui.show_settings)
                     .on_hover_text(format!("Settings ({})", widgets::shortcut_label(",")));
+                widgets::name(&settings, "Settings");
                 if settings.clicked() {
                     app.open_settings();
                 }
@@ -206,6 +210,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                 ui.add_space(BOTTOM_GAP);
                 let configure = icon_item(ui, &p, Icon::SlidersHorizontal, false)
                     .on_hover_text("Configure panels…");
+                widgets::name(&configure, "Configure panels");
                 if configure.clicked() {
                     panel_config::open_dialog(ui.ctx());
                 }
@@ -323,6 +328,12 @@ fn project_item(
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(ITEM), Sense::click());
     widgets::pointer(ui, &response);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+    if ui.ctx().has_accesskit_node(response.id) {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_selected(active);
+        });
+    }
     let hovered = hover_amount(ui.ctx(), response.id.with("hover"), response.hovered());
     let corner = CornerRadius::same(theme::radius::MD);
     if active {
@@ -368,12 +379,16 @@ fn project_item(
         ui.painter()
             .circle_filled(center, BUSY_DOT * 0.5, p.primary);
     }
+    if response.has_focus() {
+        widgets::focus_ring(ui, rect.shrink(1.0), theme::radius::MD, p);
+    }
     response
 }
 
 fn empty_item(ui: &mut Ui, p: &Palette, app: &mut RustChamber) {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(ITEM), Sense::click());
     widgets::pointer(ui, &response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Add a project"));
     let hovered = hover_amount(ui.ctx(), response.id.with("hover"), response.hovered());
     let corner = CornerRadius::same(theme::radius::MD);
     if hovered > 0.01 {
@@ -385,6 +400,9 @@ fn empty_item(ui: &mut Ui, p: &Palette, app: &mut RustChamber) {
         Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
         p.fg_muted.lerp_to_gamma(p.fg, hovered),
     );
+    if response.has_focus() {
+        widgets::focus_ring(ui, rect.shrink(1.0), theme::radius::MD, p);
+    }
     if response.on_hover_text("Add a project").clicked() {
         app.open_add_project();
     }
@@ -429,6 +447,13 @@ fn surface_item(
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(ITEM), Sense::click_and_drag());
     widgets::pointer(ui, &response);
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, icon.label()));
+    if ui.ctx().has_accesskit_node(response.id) {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_selected(active);
+        });
+    }
     let hovered = hover_amount(ui.ctx(), response.id.with("hover"), response.hovered());
     let corner = CornerRadius::same(theme::radius::MD);
     if active {
@@ -464,12 +489,22 @@ fn surface_item(
         Rect::from_center_size(rect.center(), Vec2::splat(GLYPH)),
         color,
     );
+    if response.has_focus() {
+        widgets::focus_ring(ui, rect.shrink(1.0), theme::radius::MD, p);
+    }
     response
 }
 
 fn icon_item(ui: &mut Ui, p: &Palette, icon: Icon, active: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(ITEM), Sense::click());
     widgets::pointer(ui, &response);
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, icon.label()));
+    if ui.ctx().has_accesskit_node(response.id) {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_selected(active);
+        });
+    }
     let hovered = hover_amount(ui.ctx(), response.id.with("hover"), response.hovered());
     let corner = CornerRadius::same(theme::radius::MD);
     if active {
@@ -489,6 +524,9 @@ fn icon_item(ui: &mut Ui, p: &Palette, icon: Icon, active: bool) -> Response {
         Rect::from_center_size(rect.center(), Vec2::splat(GLYPH)),
         color,
     );
+    if response.has_focus() {
+        widgets::focus_ring(ui, rect.shrink(1.0), theme::radius::MD, p);
+    }
     response
 }
 
@@ -519,6 +557,7 @@ fn extensions_menu(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         .collect();
     let active = app.ui.surface == Surface::Extension && app.ui.context_open;
     let trigger = icon_item(ui, p, Icon::Puzzle, active).on_hover_text("Extensions");
+    widgets::name(&trigger, "Extensions");
     if entries.is_empty() {
         if trigger.clicked() {
             app.model

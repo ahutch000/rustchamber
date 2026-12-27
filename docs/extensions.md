@@ -60,12 +60,55 @@ The registry address and key can be overridden for local testing with
 | Run commands | `host.exec`, with your user's access. Install only if you trust the author |
 | Instructions | Add a short note to what agents read |
 | Events | Hear when a turn finishes or asks for permission |
+| Viewer selection | `host.selection`, `host.attach_context`: read the current viewer selection and attach context to chat |
+
+Viewer rows and passages selected in **Files** (SQLite, Parquet, spreadsheets, Word,
+PowerPoint, notebooks) are published to the backend as the latest snapshot. With the
+`viewer` capability an extension can read it and attach text to the composer:
+
+```lua
+function command(name, args)
+  local selected = host.selection()
+  if not selected then
+    host.toast({ kind = "info", message = "Select cells or a passage in Files first." })
+    return
+  end
+  host.attach_context({
+    text = selected.text,
+    name = "selection.csv",
+    description = selected.kind .. " · " .. selected.path,
+  })
+end
+```
+
+`host.selection()` returns `nil` when nothing is selected, otherwise the latest snapshot:
+`{ kind = "table", source, path, table?, sheet?, columns, rows, rowStart, rowEnd,
+columnRange, previewRows, previewCap, range, text }` or `{ kind = "passages", source, path,
+range, blocks = [{ label, text }], text }`. `text` arrives as a fenced CSV block or Markdown
+with a provenance line, capped at 48 KiB. `host.attach_context(text)` or
+`host.attach_context({ text, name?, description? })` adds an inline text attachment to the
+active composer without sending it; text is capped at 48 KiB. Only the latest selection is
+kept, and it is cleared when the workspace changes. Without a `viewer` grant for the active
+project the call is blocked and a permission prompt appears; the snapshot is read-only, so
+extensions cannot change the selection.
 
 An extension runs in its own process with a 32 MiB memory limit and a 5 second limit per
 call. `require`, `io`, `os`, `package` and bytecode loading are not available. Storage is
 capped at 2 MiB per extension, 64 KiB per value and 2,000 keys. A call that keeps running
 after its limit is stopped and the extension process is killed, so a pathological extension
 cannot take the app down with it.
+
+Network permissions name one canonical `https://` origin. Origins are normalized with URL
+parsing (lowercase host, default port dropped, IDN normalized), and credentials,
+backslashes, paths, queries and fragments in a capability are rejected, so a grant for one
+host or port never matches another. Capabilities are approved globally or for one project;
+the project's full id is the grant scope and its canonical directory is displayed in the
+prompt and grant list. When an extension asks for a capability the active project lacks, the
+call is blocked while the permission prompt offers **Allow for this project**, **Allow
+everywhere** or **Not now**. Worker frames, effects and host calls are validated again in
+the app process (size bounds, canonical URL origins, credential-free HTTP requests) before
+they are gated or executed. `print` and `warn` go to the extension log buffer, not the
+worker protocol.
 
 Disabling an extension stops its worker and hides every surface but keeps its data, grants
 and settings. Removing it deletes the data and the copied package. A folder install is never

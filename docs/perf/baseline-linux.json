@@ -1,0 +1,90 @@
+{
+  "version": "rchamber.perf.budget.v1",
+  "platform": "linux-x86_64 (ubuntu-24.04 runner; app ceilings shared with the macOS/Windows matrix)",
+  "updated": "2026-12-26",
+  "notes": [
+    "Initial budgets. Headless baseline_ms values are provisional: calibrated on 2026-12-26 from a local Windows 11 release run (AMD Ryzen 7 5700) and padded ~1.5-2x so ubuntu-24.04 CI runners pass; refresh from the first perf-headless-linux artifact.",
+    "limit_ms values are deliberately generous absolute caps (roughly 5-10x baseline) that only catch catastrophic regressions; the hard regression gate is actual median <= baseline_ms * regression_factor (1.3).",
+    "settings_parse_ms and workspace_parse_ms baselines are padded for clock granularity and JSON micro-benchmark noise.",
+    "App rss_limit_kb ceilings are provisional cross-OS memory ceilings (KiB) with large headroom for Linux xvfb + Mesa llvmpipe software GL and the macOS/Windows runners; peak_kb is omitted because only Linux reports VmHWM.",
+    "App report_only_ms bounds are informational only and never fail the workflow; they are deliberately loose until cross-runner variance is known.",
+    "CI app probes run release builds with RCHAMBER_PERF_FRAMES=60 and RCHAMBER_THEME=dark for the idle, transcript-500 and transcript-2000 scenarios."
+  ],
+  "regression_factor": 1.3,
+  "headless": {
+    "markdown_64k_cold_ms": {
+      "baseline_ms": 100.0,
+      "limit_ms": 1000.0,
+      "note": "64 KiB deterministic corpus, fresh egui Context + Markdown, CPU layout only"
+    },
+    "markdown_64k_warm_ms": {
+      "baseline_ms": 8.0,
+      "limit_ms": 80.0,
+      "note": "64 KiB deterministic corpus, second frame on the same Context"
+    },
+    "markdown_1m_cold_ms": {
+      "baseline_ms": 1100.0,
+      "limit_ms": 8000.0,
+      "note": "1 MiB deterministic corpus, fresh egui Context + Markdown, CPU layout only"
+    },
+    "markdown_1m_warm_ms": {
+      "baseline_ms": 120.0,
+      "limit_ms": 1200.0,
+      "note": "1 MiB deterministic corpus, second frame on the same Context"
+    },
+    "model_apply_10k_ms": {
+      "baseline_ms": 3.0,
+      "limit_ms": 60.0,
+      "note": "10,000 synthetic BackendEvents through AppModel::apply"
+    },
+    "settings_parse_ms": {
+      "baseline_ms": 0.02,
+      "limit_ms": 2.0,
+      "note": "synthetic Settings JSON parse, padded for clock granularity"
+    },
+    "workspace_parse_ms": {
+      "baseline_ms": 0.25,
+      "limit_ms": 10.0,
+      "note": "synthetic WorkspaceStore JSON parse (64 projects, 8 folders)"
+    }
+  },
+  "app": {
+    "rss_limit_kb": {
+      "idle": {
+        "after_startup_kb": 700000,
+        "after_first_frame_kb": 800000,
+        "at_end_kb": 900000
+      },
+      "transcript-500": {
+        "after_startup_kb": 700000,
+        "after_first_frame_kb": 800000,
+        "at_end_kb": 1000000
+      },
+      "transcript-2000": {
+        "after_startup_kb": 700000,
+        "after_first_frame_kb": 900000,
+        "at_end_kb": 1500000
+      }
+    },
+    "report_only_ms": {
+      "idle": {
+        "startup_total_ms": 1500.0,
+        "first_frame_ms": 4000.0,
+        "p95_frame_ms": 150.0,
+        "max_frame_ms": 1000.0
+      },
+      "transcript-500": {
+        "startup_total_ms": 1500.0,
+        "first_frame_ms": 4000.0,
+        "p95_frame_ms": 1000.0,
+        "max_frame_ms": 4000.0
+      },
+      "transcript-2000": {
+        "startup_total_ms": 1500.0,
+        "first_frame_ms": 5000.0,
+        "p95_frame_ms": 3000.0,
+        "max_frame_ms": 10000.0
+      }
+    }
+  }
+}

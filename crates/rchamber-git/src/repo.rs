@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -17,11 +17,13 @@ pub enum GitError {
     NotRepository(String),
     #[error("git timed out after {0}s")]
     Timeout(u64),
+    #[error("{0} exceeds the {1} byte output limit")]
+    TooLarge(&'static str, usize),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
     pub branch: Option<String>,
     pub upstream: Option<String>,
@@ -48,7 +50,7 @@ impl Status {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStatus {
     pub path: String,
     pub index: char,
@@ -289,15 +291,15 @@ pub fn create_branch(repo: &Path, name: &str) -> Result<(), GitError> {
 }
 
 pub fn stage(repo: &Path, path: &str) -> Result<(), GitError> {
-    let path = valid_path(path)?;
-    run(repo, &["add", "--", path]).map(|_| ())
+    let path = crate::native::resolve_repo_path(repo, path)?;
+    run(repo, &["add", "--", path.as_str()]).map(|_| ())
 }
 
 pub fn unstage(repo: &Path, path: &str) -> Result<(), GitError> {
-    let path = valid_path(path)?;
-    match run(repo, &["reset", "--quiet", "HEAD", "--", path]) {
+    let path = crate::native::resolve_repo_path(repo, path)?;
+    match run(repo, &["reset", "--quiet", "HEAD", "--", path.as_str()]) {
         Ok(_) => Ok(()),
-        Err(error) => match run(repo, &["rm", "--cached", "--quiet", "--", path]) {
+        Err(error) => match run(repo, &["rm", "--cached", "--quiet", "--", path.as_str()]) {
             Ok(_) => Ok(()),
             Err(_) => Err(error),
         },
@@ -305,7 +307,8 @@ pub fn unstage(repo: &Path, path: &str) -> Result<(), GitError> {
 }
 
 pub fn discard(repo: &Path, path: &str, staged: bool) -> Result<(), GitError> {
-    let path = valid_path(path)?;
+    let path = crate::native::resolve_repo_path(repo, path)?;
+    let path = path.as_str();
     if !is_tracked(repo, path) {
         return run(repo, &["clean", "-f", "-d", "--quiet", "--", path]).map(|_| ());
     }
@@ -435,8 +438,8 @@ pub fn clone_repo(url: &str, destination: &Path) -> Result<(), GitError> {
         .stderr
         .take()
         .ok_or_else(|| GitError::Failed("git stderr is unavailable".into()))?;
-    let out_reader = std::thread::spawn(move || read_stream(stdout));
-    let err_reader = std::thread::spawn(move || read_stream(stderr));
+    let out_reader = std::thread::spawn(move || read_capped(stdout, DEFAULT_CAPTURE_BYTES).0);
+    let err_reader = std::thread::spawn(move || read_capped(stderr, DEFAULT_CAPTURE_BYTES).0);
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -458,8 +461,8 @@ pub fn clone_repo(url: &str, destination: &Path) -> Result<(), GitError> {
             }
         }
     };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).to_string();
+    let stderr = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).to_string();
     if status.success() {
         return Ok(());
     }
@@ -491,7 +494,22 @@ fn redact_url(message: &str, url: &str) -> String {
     message.replace(url, &redacted)
 }
 
-fn run(repo: &Path, args: &[&str]) -> Result<String, GitError> {
+pub(crate) const DEFAULT_CAPTURE_BYTES: usize = 256 * 1024;
+
+pub(crate) struct Captured {
+    pub stdout: Vec<u8>,
+    pub truncated: bool,
+}
+
+/// Runs a git command with prompts and pagers disabled, optional stdin, capped stdout
+/// capture and a hard timeout. Stdin is written on a helper thread so large patches cannot
+/// deadlock against stdout.
+pub(crate) fn run_capture(
+    repo: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    stdout_limit: usize,
+) -> Result<Captured, GitError> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -511,7 +529,11 @@ fn run(repo: &Path, args: &[&str]) -> Result<String, GitError> {
         .env("PAGER", "cat")
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
@@ -531,8 +553,24 @@ fn run(repo: &Path, args: &[&str]) -> Result<String, GitError> {
         .stderr
         .take()
         .ok_or_else(|| GitError::Failed("git stderr is unavailable".into()))?;
-    let out_reader = std::thread::spawn(move || read_stream(stdout));
-    let err_reader = std::thread::spawn(move || read_stream(stderr));
+    let out_reader = std::thread::spawn(move || read_capped(stdout, stdout_limit));
+    let err_reader = std::thread::spawn(move || read_capped(stderr, DEFAULT_CAPTURE_BYTES));
+    let in_writer = match (stdin, child.stdin.take()) {
+        (Some(payload), Some(mut pipe)) => {
+            let payload = payload.to_vec();
+            Some(std::thread::spawn(move || {
+                // A fast failure may close the pipe before the patch is fully written.
+                let _ = pipe.write_all(&payload);
+                let _ = pipe.flush();
+            }))
+        }
+        (Some(_), None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GitError::Failed("git stdin is unavailable".into()));
+        }
+        _ => None,
+    };
 
     let started = Instant::now();
     let status = loop {
@@ -542,6 +580,9 @@ fn run(repo: &Path, args: &[&str]) -> Result<String, GitError> {
                 if started.elapsed() >= TIMEOUT {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(writer) = in_writer {
+                        let _ = writer.join();
+                    }
                     let _ = out_reader.join();
                     let _ = err_reader.join();
                     return Err(GitError::Timeout(TIMEOUT.as_secs()));
@@ -551,15 +592,23 @@ fn run(repo: &Path, args: &[&str]) -> Result<String, GitError> {
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(writer) = in_writer {
+                    let _ = writer.join();
+                }
                 return Err(GitError::Failed(format!("git process error: {error}")));
             }
         }
     };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
-    if status.success() {
-        return Ok(stdout);
+    if let Some(writer) = in_writer {
+        let _ = writer.join();
     }
+    let (stdout, truncated) = out_reader.join().unwrap_or_default();
+    let (stderr, _) = err_reader.join().unwrap_or_default();
+    if status.success() {
+        return Ok(Captured { stdout, truncated });
+    }
+    let stderr = String::from_utf8_lossy(&stderr);
+    let stdout = String::from_utf8_lossy(&stdout);
     let message = if stderr.trim().is_empty() {
         stdout.trim().to_string()
     } else {
@@ -575,18 +624,42 @@ fn run(repo: &Path, args: &[&str]) -> Result<String, GitError> {
     Err(GitError::Failed(message))
 }
 
-fn read_stream(stream: impl Read) -> String {
-    let mut buffer = Vec::new();
-    let _ = stream.take(256 * 1024).read_to_end(&mut buffer);
-    String::from_utf8_lossy(&buffer).to_string()
+fn run(repo: &Path, args: &[&str]) -> Result<String, GitError> {
+    let captured = run_capture(repo, args, None, DEFAULT_CAPTURE_BYTES)?;
+    Ok(String::from_utf8_lossy(&captured.stdout).to_string())
 }
 
-fn valid_path(path: &str) -> Result<&str, GitError> {
+fn read_capped(mut stream: impl Read, limit: usize) -> (Vec<u8>, bool) {
+    let mut stored = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if stored.len() < limit {
+                    let take = read.min(limit - stored.len());
+                    stored.extend_from_slice(&chunk[..take]);
+                    if take < read {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (stored, truncated)
+}
+
+pub(crate) fn valid_path(path: &str) -> Result<&str, GitError> {
     let path = path.trim();
     if path.is_empty() {
         return Err(GitError::Failed("file path is empty".into()));
     }
-    if path.starts_with('-') {
+    if path.starts_with('-') || path.contains('\0') || path.contains('\n') || path.contains('\r') {
         return Err(GitError::Failed("file path is invalid".into()));
     }
     Ok(path)
@@ -597,7 +670,7 @@ fn valid_name<'a>(name: &'a str, kind: &str) -> Result<&'a str, GitError> {
     if name.is_empty() {
         return Err(GitError::Failed(format!("{kind} name is empty")));
     }
-    if name.starts_with('-') || name.contains('\0') || name.contains('\n') {
+    if name.starts_with('-') || name.contains('\0') || name.contains('\n') || name.contains('\r') {
         return Err(GitError::Failed(format!("{kind} name is invalid")));
     }
     Ok(name)

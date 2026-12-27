@@ -7,6 +7,8 @@ use base64::Engine;
 use rchamber_api::PromptFile;
 
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_CONTEXT_BYTES: usize = 48 * 1024;
+const MAX_CONTEXT_NAME_CHARS: usize = 120;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const MAX_INLINE_BYTES: u64 = 10 * 1024 * 1024;
@@ -76,6 +78,57 @@ pub fn prepare_paths(
         }
     }
     (items, errors)
+}
+
+/// Builds an inline `text/plain` attachment from a viewer or extension context
+/// selection. Provenance travels in `name` and `description`; the body is kept
+/// verbatim so tables keep their CSV fence and passages keep their Markdown.
+pub fn context_attachment(
+    text: &str,
+    name: &str,
+    description: &str,
+) -> Result<AttachmentItem, String> {
+    let body = text.trim_end();
+    if body.trim().is_empty() {
+        return Err("the selection is empty".into());
+    }
+    if body.len() > MAX_CONTEXT_BYTES {
+        return Err(format!(
+            "the selection is {} KB; the limit is {} KB",
+            body.len().div_ceil(1024),
+            MAX_CONTEXT_BYTES / 1024
+        ));
+    }
+    let name = context_name(name);
+    let description = description.trim();
+    let data = base64::engine::general_purpose::STANDARD.encode(body.as_bytes());
+    Ok(AttachmentItem {
+        file: PromptFile::inline(
+            data,
+            "text/plain",
+            Some(name),
+            (!description.is_empty()).then(|| description.to_string()),
+        ),
+        source_document_id: None,
+        size: body.len() as u64,
+    })
+}
+
+fn context_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return "context-selection.txt".into();
+    }
+    if cleaned.chars().count() <= MAX_CONTEXT_NAME_CHARS {
+        return cleaned.to_string();
+    }
+    let mut short: String = cleaned.chars().take(MAX_CONTEXT_NAME_CHARS - 1).collect();
+    short.push('…');
+    short
 }
 
 fn prepare_regular(
@@ -597,6 +650,52 @@ mod tests {
         assert_eq!(value["data"], "");
         assert_eq!(value["source"]["type"], "uri");
         assert_eq!(value["source"]["uri"], "file:///tmp/note.txt");
+    }
+
+    #[test]
+    fn context_attachment_inlines_plain_text_with_provenance() {
+        use rchamber_api::PromptFileSource;
+
+        let text = "SQLite · data.db · table `notes` · rows 1–1 of 2 preview rows\n\n```csv\nid,body\n1,one\n```";
+        let item = context_attachment(
+            text,
+            "notes rows 1-1.csv",
+            "SQLite · data.db · table `notes`",
+        )
+        .unwrap();
+        assert_eq!(item.file.mime, "text/plain");
+        assert_eq!(item.file.name.as_deref(), Some("notes rows 1-1.csv"));
+        assert_eq!(
+            item.file.description.as_deref(),
+            Some("SQLite · data.db · table `notes`")
+        );
+        assert!(matches!(item.file.source, PromptFileSource::Inline));
+        assert_eq!(item.size, text.len() as u64);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&item.file.data)
+            .unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), text);
+    }
+
+    #[test]
+    fn context_attachment_rejects_empty_and_oversized_selections() {
+        assert!(context_attachment("  \n\t", "empty.csv", "provenance").is_err());
+        let large = "x".repeat(MAX_CONTEXT_BYTES + 1);
+        let error = context_attachment(&large, "large.csv", "").unwrap_err();
+        assert!(error.contains("limit"));
+        let exact = "x".repeat(MAX_CONTEXT_BYTES);
+        let item = context_attachment(&exact, "exact.csv", "").unwrap();
+        assert_eq!(item.size, MAX_CONTEXT_BYTES as u64);
+        assert!(item.file.description.is_none());
+    }
+
+    #[test]
+    fn context_attachment_cleans_blank_and_control_characters_in_names() {
+        let item = context_attachment("body", " \n\t ", " ").unwrap();
+        assert_eq!(item.file.name.as_deref(), Some("context-selection.txt"));
+        assert!(item.file.description.is_none());
+        let item = context_attachment("body", "report\nParagraphs 2–4.md", "Word").unwrap();
+        assert_eq!(item.file.name.as_deref(), Some("reportParagraphs 2–4.md"));
     }
 
     #[test]

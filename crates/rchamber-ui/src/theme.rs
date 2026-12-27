@@ -29,6 +29,15 @@ pub const EDGE_CONTRAST: f32 = 1.4;
 pub const INK_LUMINANCE_THRESHOLD: f32 = 0.18;
 pub const INK_CONTRAST: f32 = 4.5;
 
+pub const HIGH_CONTRAST_INK: f32 = 14.0;
+pub const HIGH_CONTRAST_BODY: f32 = 14.0;
+pub const HIGH_CONTRAST_MUTED: f32 = 8.0;
+pub const HIGH_CONTRAST_FAINT: f32 = 6.0;
+pub const HIGH_CONTRAST_DISABLED: f32 = 4.0;
+pub const HIGH_CONTRAST_STATUS: f32 = 8.0;
+pub const HIGH_CONTRAST_BORDER: f32 = 3.2;
+pub const HIGH_CONTRAST_FOCUS: f32 = 7.0;
+
 pub mod radius {
     pub const XS: u8 = 4;
     pub const SM: u8 = 5;
@@ -135,6 +144,7 @@ impl ThemeMode {
 #[derive(Clone, Debug)]
 pub struct Palette {
     pub dark: bool,
+    pub high_contrast: bool,
     pub bg: Color32,
     pub bg_soft: Color32,
     pub card: Color32,
@@ -218,6 +228,7 @@ impl Palette {
     pub fn dark() -> Self {
         let mut palette = Self {
             dark: true,
+            high_contrast: false,
             bg: hex(0x12, 0x0F, 0x0E),
             bg_soft: hex(0x0E, 0x0C, 0x0B),
             card: hex(0x1B, 0x19, 0x18),
@@ -304,6 +315,7 @@ impl Palette {
     pub fn light() -> Self {
         let mut palette = Self {
             dark: false,
+            high_contrast: false,
             bg: hex(0xFD, 0xFC, 0xFA),
             bg_soft: hex(0xF7, 0xF6, 0xF4),
             card: hex(0xF3, 0xF2, 0xF0),
@@ -414,6 +426,7 @@ impl Palette {
         };
         let mut palette = Palette {
             dark: t < 0.5,
+            high_contrast: false,
             bg,
             bg_soft: blend(self.bg_soft, other.bg_soft),
             card: blend(self.card, other.card),
@@ -599,6 +612,157 @@ impl Palette {
         self
     }
 
+    /// Strengthens every token for the high-contrast accessibility mode.
+    ///
+    /// Text and border tokens become opaque with WCAG AA/AAA floors, focus rings
+    /// become bright opaque strokes, and translucent fills are flattened onto the
+    /// background so state never relies on alpha blending alone.
+    pub fn high_contrast(mut self) -> Self {
+        self.high_contrast = true;
+        self.bg = opaque_rgb(self.bg);
+        self.bg_soft = opaque_rgb(self.bg_soft);
+        self.card = opaque_rgb(self.card);
+        self.popover = opaque_rgb(self.popover);
+        self.subtle = opaque_rgb(self.subtle);
+        self.code_bg = opaque_rgb(self.code_bg);
+        self.user_bg = opaque_rgb(self.user_bg);
+        self.inline_code_bg = opaque_rgb(self.inline_code_bg);
+        self.primary = opaque_rgb(self.primary);
+        self.primary_hover = opaque_rgb(self.primary_hover);
+        self.primary_active = opaque_rgb(self.primary_active);
+        self.red = opaque_rgb(self.red);
+        self.green = opaque_rgb(self.green);
+        self.blue = opaque_rgb(self.blue);
+        self.coral = opaque_rgb(self.coral);
+        self.purple = opaque_rgb(self.purple);
+
+        let bg = self.bg;
+        self.hover = high_contrast_fill(self.hover, bg, 1.35);
+        self.active = high_contrast_fill(self.active, bg, 1.6);
+        self.selection = high_contrast_fill(self.selection, bg, 1.75);
+        self.tag_bg = high_contrast_fill(self.tag_bg, bg, 1.3);
+        self.accent_soft = high_contrast_fill(self.accent_soft, bg, 1.3);
+        self.warning_soft = high_contrast_fill(self.warning_soft, bg, 1.3);
+        self.error_soft = high_contrast_fill(self.error_soft, bg, 1.3);
+        self.success_soft = high_contrast_fill(self.success_soft, bg, 1.3);
+        self.info_soft = high_contrast_fill(self.info_soft, bg, 1.3);
+        self.diff_added_bg = high_contrast_fill(self.diff_added_bg, bg, 1.35);
+        self.diff_added_emph = high_contrast_fill(self.diff_added_emph, bg, 1.6);
+        self.diff_removed_bg = high_contrast_fill(self.diff_removed_bg, bg, 1.35);
+        self.diff_removed_emph = high_contrast_fill(self.diff_removed_emph, bg, 1.6);
+
+        let grounds = [
+            self.bg,
+            self.bg_soft,
+            self.subtle,
+            self.card,
+            self.code_bg,
+            self.user_bg,
+        ];
+        self.fg = high_contrast_ink(self.fg, &grounds, HIGH_CONTRAST_INK);
+        self.bold = high_contrast_ink(self.bold, &grounds, HIGH_CONTRAST_INK);
+        self.body = high_contrast_ink(self.body, &grounds, HIGH_CONTRAST_BODY);
+        self.italic = high_contrast_ink(self.italic, &grounds, HIGH_CONTRAST_BODY);
+        self.tool_title = high_contrast_ink(self.tool_title, &grounds, HIGH_CONTRAST_BODY);
+        self.fg_muted = high_contrast_ink(self.fg_muted, &grounds, HIGH_CONTRAST_MUTED);
+        self.fg_faint = high_contrast_ink(self.fg_faint, &grounds, HIGH_CONTRAST_FAINT);
+        self.disabled = high_contrast_ink(
+            self.bg.blend(self.disabled),
+            &[self.bg, self.card, self.bg_soft],
+            HIGH_CONTRAST_DISABLED,
+        );
+
+        for color in [
+            &mut self.primary_text,
+            &mut self.error_text,
+            &mut self.info_text,
+            &mut self.success_text,
+            &mut self.warning_text,
+            &mut self.status_error_text,
+            &mut self.status_warning_text,
+            &mut self.status_success_text,
+            &mut self.status_info_text,
+            &mut self.markdown_link,
+            &mut self.markdown_link_hover,
+            &mut self.inline_code,
+            &mut self.blockquote,
+            &mut self.tool_icon,
+            &mut self.tool_description,
+            &mut self.diff_added,
+            &mut self.diff_removed,
+            &mut self.diff_modified,
+        ] {
+            *color = high_contrast_ink(*color, &grounds, HIGH_CONTRAST_STATUS);
+        }
+        self.list_marker = high_contrast_ink(
+            self.bg.blend(self.list_marker),
+            &grounds,
+            HIGH_CONTRAST_FAINT,
+        );
+
+        self.selection_fg = high_contrast_ink(self.selection_fg, &[self.selection], 8.0);
+        self.on_primary = high_contrast_ink(
+            self.on_primary,
+            &[self.primary, self.primary_hover, self.primary_active],
+            4.8,
+        );
+
+        let border_grounds = [
+            self.bg,
+            self.bg_soft,
+            self.subtle,
+            self.card,
+            self.popover,
+            self.selection,
+            self.accent_soft,
+            self.warning_soft,
+            self.error_soft,
+            self.success_soft,
+            self.info_soft,
+            self.tag_bg,
+        ];
+        self.border = high_contrast_ink(self.border, &border_grounds, HIGH_CONTRAST_BORDER);
+        self.border_soft = self.border;
+        self.border_hover = high_contrast_ink(
+            self.border_hover,
+            &border_grounds,
+            HIGH_CONTRAST_BORDER + 0.5,
+        );
+        self.hr = high_contrast_ink(self.hr, &border_grounds, HIGH_CONTRAST_BORDER);
+        self.blockquote_border = high_contrast_ink(
+            self.blockquote_border,
+            &border_grounds,
+            HIGH_CONTRAST_BORDER,
+        );
+        self.chat_divider =
+            high_contrast_ink(self.chat_divider, &border_grounds, HIGH_CONTRAST_BORDER);
+        self.tool_border =
+            high_contrast_ink(self.tool_border, &border_grounds, HIGH_CONTRAST_BORDER);
+        self.elevation_ring =
+            high_contrast_ink(self.elevation_ring, &border_grounds, HIGH_CONTRAST_BORDER);
+        self.accent_border =
+            high_contrast_ink(self.accent_border, &border_grounds, HIGH_CONTRAST_BORDER);
+        self.warning_border =
+            high_contrast_ink(self.warning_border, &border_grounds, HIGH_CONTRAST_BORDER);
+        self.error_border =
+            high_contrast_ink(self.error_border, &border_grounds, HIGH_CONTRAST_BORDER);
+        self.success_border =
+            high_contrast_ink(self.success_border, &border_grounds, HIGH_CONTRAST_BORDER);
+        self.info_border =
+            high_contrast_ink(self.info_border, &border_grounds, HIGH_CONTRAST_BORDER);
+
+        let control_grounds = [self.bg, self.bg_soft, self.card, self.popover];
+        self.border_focus = high_contrast_ink(
+            self.border_focus,
+            &control_grounds,
+            HIGH_CONTRAST_FOCUS - 1.5,
+        );
+        self.focus_ring = high_contrast_ink(self.focus_ring, &control_grounds, HIGH_CONTRAST_FOCUS);
+        self.scrollbar = high_contrast_ink(self.scrollbar, &control_grounds, 3.5);
+        self.scrollbar_hover = high_contrast_ink(self.scrollbar_hover, &control_grounds, 5.0);
+        self
+    }
+
     pub fn status_text(&self, color: Color32) -> Color32 {
         if color == self.red {
             self.status_error_text
@@ -669,10 +833,16 @@ impl Palette {
     }
 
     pub fn edge_muted(&self) -> Color32 {
+        if self.high_contrast {
+            return self.border;
+        }
         self.fade(self.border, EDGE_MUTED_ALPHA)
     }
 
     pub fn edge_color(&self) -> Color32 {
+        if self.high_contrast {
+            return self.border;
+        }
         self.fade(self.border, EDGE_ALPHA)
     }
 
@@ -681,18 +851,30 @@ impl Palette {
     }
 
     pub fn raised_edge(&self) -> Color32 {
+        if self.high_contrast {
+            return self.border;
+        }
         self.fade(self.fg, if self.dark { 0.14 } else { 0.16 })
     }
 
     pub fn field_edge(&self) -> Color32 {
+        if self.high_contrast {
+            return self.border;
+        }
         self.fade(self.fg, 0.16)
     }
 
     pub fn field_edge_focus(&self) -> Color32 {
+        if self.high_contrast {
+            return self.focus_ring;
+        }
         self.fade(self.fg, 0.26)
     }
 
     pub fn raised_highlight(&self) -> Option<Color32> {
+        if self.high_contrast {
+            return Some(self.border_hover);
+        }
         if self.dark {
             Some(self.wash(self.fg, 20))
         } else {
@@ -701,6 +883,9 @@ impl Palette {
     }
 
     pub fn field_highlight(&self) -> (f32, Color32) {
+        if self.high_contrast {
+            return (BORDER, self.border);
+        }
         if self.dark {
             (HAIRLINE, self.wash(self.fg, 20))
         } else {
@@ -709,18 +894,39 @@ impl Palette {
     }
 
     pub fn tile_tone(&self) -> Color32 {
+        if self.high_contrast {
+            return self.over(
+                self.card,
+                self.wash(self.fg, if self.dark { 18 } else { 16 }),
+            );
+        }
         self.wash(self.fg, if self.dark { 8 } else { 10 })
     }
 
     pub fn tile_inset(&self) -> Color32 {
+        if self.high_contrast {
+            return self.over(
+                self.card,
+                self.wash(self.fg, if self.dark { 24 } else { 22 }),
+            );
+        }
         self.wash(self.fg, if self.dark { 11 } else { 15 })
     }
 
     pub fn tile_hover(&self) -> Color32 {
+        if self.high_contrast {
+            return self.over(
+                self.card,
+                self.wash(self.fg, if self.dark { 30 } else { 28 }),
+            );
+        }
         self.wash(self.fg, if self.dark { 14 } else { 18 })
     }
 
     pub fn glass_popover_fill(&self) -> Color32 {
+        if self.high_contrast {
+            return self.popover;
+        }
         let opacity = if self.dark {
             GLASS_POPOVER_DARK
         } else {
@@ -730,6 +936,9 @@ impl Palette {
     }
 
     pub fn glass_tooltip_fill(&self) -> Color32 {
+        if self.high_contrast {
+            return self.popover;
+        }
         let opacity = if self.dark {
             GLASS_TOOLTIP_DARK
         } else {
@@ -771,6 +980,9 @@ impl Palette {
     }
 
     pub fn code_inline_bg(&self) -> Color32 {
+        if self.high_contrast {
+            return self.code_bg;
+        }
         self.fade(self.inline_code_bg, 0.5)
     }
 
@@ -850,6 +1062,50 @@ fn readable_ink(color: Color32, bg: Color32, minimum: f32) -> Color32 {
         let mid = (low + high) * 0.5;
         let candidate = sample(mid);
         if ratio(candidate) >= minimum {
+            best = candidate;
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    best
+}
+
+fn opaque_rgb(color: Color32) -> Color32 {
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    Color32::from_rgb(r, g, b)
+}
+
+fn high_contrast_fill(color: Color32, base: Color32, minimum: f32) -> Color32 {
+    high_contrast_ink(base.blend(color), &[base], minimum)
+}
+
+fn high_contrast_ink(color: Color32, grounds: &[Color32], minimum: f32) -> Color32 {
+    let start = opaque_rgb(color);
+    let dark_ground = grounds
+        .first()
+        .is_none_or(|ground| luminance(*ground) < INK_LUMINANCE_THRESHOLD);
+    let target = if dark_ground {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    let worst = |value: Color32| {
+        grounds
+            .iter()
+            .map(|ground| contrast_ratio(value, *ground))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if worst(start) >= minimum || worst(target) <= worst(start) {
+        return start;
+    }
+    let mut low = 0.0;
+    let mut high = 1.0;
+    let mut best = target;
+    for _ in 0..18 {
+        let mid = (low + high) * 0.5;
+        let candidate = blend_color(start, target, mid);
+        if worst(candidate) >= minimum {
             best = candidate;
             high = mid;
         } else {
@@ -990,10 +1246,12 @@ pub fn apply_typography(ctx: &egui::Context, settings: &ThemeSettings) {
     ctx.set_zoom_factor(settings.zoom());
     let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing *= settings.spacing();
-    style.animation_time = if settings.animated {
-        crate::motion::FAST
+    let reduced = !settings.animated || crate::motion::reduced_motion_flag();
+    style.animation_time = if reduced { 0.0 } else { crate::motion::FAST };
+    style.scroll_animation = if reduced {
+        egui::style::ScrollAnimation::none()
     } else {
-        0.0
+        egui::style::ScrollAnimation::default()
     };
     style.text_styles = text_styles();
     ctx.set_global_style(style);
@@ -1124,7 +1382,12 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
     style.interaction.tooltip_delay = 0.30;
     style.interaction.tooltip_grace_time = 0.15;
     style.interaction.selectable_labels = true;
-    style.animation_time = crate::motion::FAST;
+    if crate::motion::reduced_motion_flag() {
+        style.animation_time = 0.0;
+        style.scroll_animation = egui::style::ScrollAnimation::none();
+    } else {
+        style.animation_time = crate::motion::FAST;
+    }
     style.visuals.weak_text_color = Some(palette.blockquote);
     style.text_styles = text_styles();
     ctx.set_global_style(style);

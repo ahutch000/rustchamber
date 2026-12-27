@@ -396,7 +396,7 @@ fn target_selector(
     };
     let label_max = (max_width - 61.0).max(24.0);
     let galley = WidgetText::from(
-        RichText::new(label)
+        RichText::new(label.clone())
             .font(theme::font_medium(theme::TEXT_UI_LABEL))
             .color(p.fg),
     )
@@ -414,6 +414,9 @@ fn target_selector(
         Sense::click(),
     );
     crate::widgets::pointer(ui, &response);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Target: {label}"))
+    });
     let hovered = crate::app::hover_amount(ui.ctx(), response.id.with("hover"), response.hovered());
     if hovered > 0.0 || app.ui.home_project_menu {
         ui.painter().rect_filled(
@@ -449,6 +452,9 @@ fn target_selector(
         ),
         p.fg_muted,
     );
+    if response.has_focus() {
+        crate::widgets::focus_ring(ui, rect.shrink(1.0), theme::radius::MD, p);
+    }
 
     let projects: Vec<rchamber_app::ProjectEntry> = app
         .model
@@ -807,8 +813,14 @@ fn paint_chip(ui: &Ui, rect: Rect, starter: &Starter, p: &Palette, id: Id) -> Ch
         )
     });
     let response = ui.interact(rect, id, Sense::click());
+    let starter_label = starter.label.as_str();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, starter_label));
     let remove_response =
         remove_rect.map(|remove| ui.interact(remove, id.with("remove"), Sense::click()));
+    if let Some(remove) = remove_response.as_ref() {
+        remove
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Remove starter"));
+    }
     let remove_hovered = remove_response
         .as_ref()
         .is_some_and(|remove| remove.hovered());
@@ -865,7 +877,13 @@ fn paint_chip(ui: &Ui, rect: Rect, starter: &Starter, p: &Palette, id: Id) -> Ch
         }
         hit.submit &= !remove_response.clicked();
         hit.remove = remove_response.clicked();
+        if remove_response.has_focus() {
+            crate::widgets::focus_ring(ui, remove, theme::radius::PILL, p);
+        }
         widgets::tooltip(remove_response, "Remove");
+    }
+    if response.has_focus() {
+        crate::widgets::focus_ring(ui, rect.shrink(1.0), theme::radius::PILL, p);
     }
     hit
 }
@@ -873,6 +891,7 @@ fn paint_chip(ui: &Ui, rect: Rect, starter: &Starter, p: &Palette, id: Id) -> Ch
 fn paint_add(ui: &Ui, rect: Rect, p: &Palette) -> egui::Response {
     let id = Id::unique("home/add-starter");
     let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Add a starter"));
     let t = motion::hover_fade(ui, id.with("hover"), response.hovered());
     let painter = ui.painter();
     let radius = CornerRadius::same(theme::radius::PILL);
@@ -889,6 +908,9 @@ fn paint_add(ui: &Ui, rect: Rect, p: &Palette) -> egui::Response {
         Rect::from_center_size(rect.center(), Vec2::splat(ADD_ICON)),
         p.mix(p.fg_muted, p.fg, t),
     );
+    if response.has_focus() {
+        crate::widgets::focus_ring(ui, rect.shrink(1.0), theme::radius::PILL, p);
+    }
     widgets::tooltip(response, "Add a starter")
 }
 
@@ -1303,6 +1325,7 @@ fn onboarding(ui: &mut Ui, app: &mut RustChamber, p: &Palette, area: Rect) {
         );
         let response = ui.interact(rect, Id::unique(("home/onboard", index)), Sense::click());
         crate::widgets::pointer(ui, &response);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, *label));
         let hovered = motion::hover_fade(ui, response.id.with("hover"), response.hovered());
         ui.painter().rect_filled(
             rect,
@@ -1380,6 +1403,9 @@ fn onboarding(ui: &mut Ui, app: &mut RustChamber, p: &Palette, area: Rect) {
             description,
             p.fg_muted,
         );
+        if response.has_focus() {
+            crate::widgets::focus_ring(ui, rect, theme::radius::PANEL, p);
+        }
         if response.clicked() {
             chosen = Some(*action);
         }

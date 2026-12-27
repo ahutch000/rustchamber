@@ -10,3 +10,4 @@ Categories=Development;IDE;
 Keywords=opencode;ai;agent;terminal;git;editor;
 StartupNotify=true
 StartupWMClass=dev.rustchamber.RustChamber
+MimeType=x-scheme-handler/rchamber;

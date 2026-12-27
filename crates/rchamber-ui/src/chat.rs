@@ -2923,7 +2923,9 @@ fn busy_dots(ui: &Ui, center: Pos2, color: Color32) -> f32 {
             );
         }
     }
-    ui.ctx().request_repaint_after(Duration::from_millis(1000));
+    if !motion::reduced_motion(ui.ctx()) {
+        ui.ctx().request_repaint_after(Duration::from_millis(1000));
+    }
     advance * 3.0
 }
 fn notice_row(ui: &mut Ui, p: &Palette, md: &mut Markdown, message: &Message) {

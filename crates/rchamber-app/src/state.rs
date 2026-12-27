@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rchamber_api::models::ServerInfo;
 use rchamber_api::models::{
@@ -9,7 +9,8 @@ use rchamber_api::models::{
 use rchamber_ext::Widget;
 
 use crate::action::{
-    BackendEvent, Connection, ExecutionState, LiveEvent, ToastKind, TrackedProject,
+    BackendEvent, CapabilityPrompt, Connection, ExecutionState, LiveEvent, ToastKind,
+    TrackedProject,
 };
 use crate::attachments::AttachmentItem;
 use crate::connections::{ConnectionKind, ConnectionsStore};
@@ -25,6 +26,58 @@ pub struct Toast {
     pub kind: ToastKind,
     pub message: String,
     pub created: f64,
+}
+
+/// A permission request waiting for a decision, tracked for every session so
+/// notifications, tray status, and the active chat all read one authority.
+#[derive(Clone, Debug)]
+pub struct PendingPermission {
+    pub session_id: String,
+    pub request_id: String,
+    /// Tool or action asking for permission.
+    pub action: String,
+    /// Resources the action wants to touch.
+    pub resources: Vec<String>,
+    /// Patterns the server accepts as "always allow" for this request.
+    pub save: Vec<String>,
+    /// Human-readable title or message supplied with the request.
+    pub title: Option<String>,
+    /// Timestamp when the request was first recorded.
+    pub asked_at: f64,
+    request: PermissionRequest,
+}
+
+impl PendingPermission {
+    pub fn from_request(request: PermissionRequest, asked_at: f64) -> Self {
+        Self {
+            session_id: request.session_id.clone(),
+            request_id: request.id.clone(),
+            action: request.action.clone(),
+            resources: request.resources.clone(),
+            save: request.save.clone(),
+            title: request.message.clone(),
+            asked_at,
+            request,
+        }
+    }
+
+    /// Full wire request, used to keep the active chat's permission cards in
+    /// sync with the model-wide map.
+    pub fn request(&self) -> &PermissionRequest {
+        &self.request
+    }
+}
+
+impl PartialEq for PendingPermission {
+    fn eq(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.request_id == other.request_id
+            && self.action == other.action
+            && self.resources == other.resources
+            && self.save == other.save
+            && self.title == other.title
+            && self.asked_at == other.asked_at
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -346,6 +399,35 @@ fn clear_failure(errors: &mut HashMap<String, ExtensionFailure>, extension_id: &
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum GitBlob {
+    Loading { request_id: u64 },
+    Ready(Vec<u8>),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GitView {
+    pub workspace: String,
+    pub root: Option<String>,
+    pub status: Option<rchamber_git::Status>,
+    pub unstaged: Vec<rchamber_git::NativeFileDiff>,
+    pub staged: Vec<rchamber_git::NativeFileDiff>,
+    pub truncated: bool,
+    pub loaded: bool,
+    pub loading: bool,
+    pub applying: bool,
+    pub error: Option<String>,
+    /// Stamp of the most recent refresh or apply request issued for this workspace.
+    pub request_id: u64,
+    /// Highest request stamp accepted, so older responses are discarded.
+    pub applied_request: u64,
+    pub revision: u64,
+    pub refreshed_at: f64,
+    pub blobs: HashMap<String, GitBlob>,
+    blob_seq: u64,
+}
+
 pub struct AppModel {
     pub connection: Connection,
     pub connection_detail: Option<String>,
@@ -367,8 +449,13 @@ pub struct AppModel {
     pub files: FilesState,
     pub attachments: HashMap<String, Vec<AttachmentItem>>,
     pub vcs: Option<VcsInfo>,
+    pub git: GitView,
     pub workspace: Option<String>,
     pub active: Option<Chat>,
+    /// Pending permission requests keyed by request id across every session.
+    /// The active chat's `pending` and `awaiting_permission` fields are derived
+    /// from this map.
+    pub pending_permissions: BTreeMap<String, PendingPermission>,
     pub drafts: HashMap<String, String>,
     pub drafts_changed_at: f64,
     pub search: String,
@@ -387,6 +474,8 @@ pub struct AppModel {
     pub pending_compose: Option<String>,
     pub pending_extension_panel: Option<String>,
     pub pending_extension_approval: Option<String>,
+    /// Queued per-project capability prompts awaiting a user decision.
+    pub capability_prompts: Vec<CapabilityPrompt>,
 }
 
 impl Default for AppModel {
@@ -412,8 +501,10 @@ impl Default for AppModel {
             files: FilesState::default(),
             attachments: HashMap::new(),
             vcs: None,
+            git: GitView::default(),
             workspace: None,
             active: None,
+            pending_permissions: BTreeMap::new(),
             drafts: HashMap::new(),
             drafts_changed_at: 0.0,
             search: String::new(),
@@ -432,6 +523,7 @@ impl Default for AppModel {
             pending_compose: None,
             pending_extension_panel: None,
             pending_extension_approval: None,
+            capability_prompts: Vec::new(),
         }
     }
 }
@@ -447,6 +539,15 @@ impl AppModel {
                     Connection::Failed(_) | Connection::Disconnected => Startup::Failed,
                     Connection::Reconnecting(_) => self.startup,
                 };
+                // Requests belong to the server that asked them. A new
+                // connection attempt or a lost connection invalidates them;
+                // a transient SSE reconnect keeps the same server and map.
+                if matches!(
+                    self.connection,
+                    Connection::Connecting | Connection::Failed(_) | Connection::Disconnected
+                ) {
+                    self.clear_pending_permissions();
+                }
             }
             BackendEvent::Server(info) => {
                 self.connection_detail =
@@ -484,6 +585,7 @@ impl AppModel {
                 }
                 self.workspace_store.save();
                 self.active = Some(chat);
+                self.sync_active_permissions();
                 upsert(&mut self.sessions, session);
                 self.composer_focus = true;
             }
@@ -569,12 +671,7 @@ impl AppModel {
                 session_id,
                 requests,
             } => {
-                if let Some(chat) = &mut self.active
-                    && chat.session.id == session_id
-                {
-                    chat.awaiting_permission = !requests.is_empty();
-                    chat.pending = requests;
-                }
+                self.replace_session_permissions(&session_id, requests);
             }
             BackendEvent::Forms { session_id, forms } => {
                 if let Some(chat) = &mut self.active
@@ -640,6 +737,8 @@ impl AppModel {
                     .map(|project| project.id.clone());
                 self.workspace_store.save();
                 self.files = FilesState::default();
+                self.git = GitView::default();
+                self.clear_pending_permissions();
             }
             BackendEvent::PromptQueued { session_id } => {
                 if let Some(chat) = &mut self.active
@@ -800,6 +899,13 @@ impl AppModel {
             BackendEvent::ExtensionClipboard(text) => {
                 self.pending_clipboard = Some(text);
             }
+            BackendEvent::ExtensionContextAttachment {
+                text,
+                name,
+                description,
+            } => {
+                self.attach_extension_context(&text, name.as_deref(), description.as_deref());
+            }
             BackendEvent::ExtensionOpenUrl(url) => {
                 self.pending_open_url = Some(url);
             }
@@ -838,6 +944,218 @@ impl AppModel {
                     self.extensions.store.busy.remove(&id);
                 }
             }
+            BackendEvent::CapabilityRequest {
+                extension_id,
+                capability,
+                project,
+                project_id,
+                request_id,
+            } => {
+                let duplicate = self.capability_prompts.iter().any(|prompt| {
+                    prompt.extension_id == extension_id
+                        && prompt.capability == capability
+                        && prompt.project_id == project_id
+                });
+                if !duplicate {
+                    self.capability_prompts.push(CapabilityPrompt {
+                        extension_id,
+                        capability,
+                        project,
+                        project_id,
+                        request_id,
+                    });
+                }
+            }
+            BackendEvent::GitLoaded {
+                workspace,
+                request_id,
+                root,
+                snapshot,
+            } => self.apply_git_loaded(workspace, request_id, root, snapshot),
+            BackendEvent::GitApplied {
+                workspace,
+                request_id,
+                file,
+                operation,
+                error,
+                snapshot,
+            } => self.apply_git_applied(workspace, request_id, file, operation, error, snapshot),
+            BackendEvent::GitBlobLoaded {
+                workspace,
+                request_id,
+                spec,
+                result,
+            } => self.apply_git_blob(workspace, request_id, spec, result),
+        }
+    }
+
+    fn apply_git_loaded(
+        &mut self,
+        workspace: String,
+        request_id: u64,
+        root: Option<String>,
+        snapshot: Result<rchamber_git::GitSnapshot, String>,
+    ) {
+        if workspace != self.git.workspace || request_id != self.git.request_id {
+            return;
+        }
+        self.git.applied_request = request_id;
+        match snapshot {
+            Ok(snapshot) => self.apply_git_snapshot(root, snapshot),
+            Err(message) => {
+                // Keep the last good snapshot; only surface the failure.
+                self.git.loaded = true;
+                self.git.error = Some(message);
+                self.git.refreshed_at = now_ms();
+            }
+        }
+        self.git.loading = false;
+        self.git.applying = false;
+        if self.git.error.is_some() {
+            self.git.refreshed_at = now_ms();
+        }
+    }
+
+    fn apply_git_applied(
+        &mut self,
+        workspace: String,
+        request_id: u64,
+        file: String,
+        operation: crate::action::GitAppliedOp,
+        error: Option<String>,
+        snapshot: Option<rchamber_git::GitSnapshot>,
+    ) {
+        if workspace != self.git.workspace || request_id != self.git.request_id {
+            return;
+        }
+        self.git.applied_request = request_id;
+        if let Some(snapshot) = snapshot {
+            let root = self.git.root.clone();
+            self.apply_git_snapshot(root, snapshot);
+        }
+        self.git.applying = false;
+        self.git.loading = false;
+        self.git.refreshed_at = now_ms();
+        match error {
+            Some(message) => self.toast(
+                ToastKind::Error,
+                git_apply_failure(&operation, &file, &message),
+            ),
+            None => self.toast(ToastKind::Success, git_apply_success(&operation, &file)),
+        }
+    }
+
+    fn apply_git_blob(
+        &mut self,
+        workspace: String,
+        request_id: u64,
+        spec: String,
+        result: Result<Vec<u8>, String>,
+    ) {
+        if workspace != self.git.workspace {
+            return;
+        }
+        // Only the newest request for this spec may fill the cache; an older
+        // response arriving after a refresh must not overwrite newer bytes.
+        if !matches!(
+            self.git.blobs.get(&spec),
+            Some(GitBlob::Loading { request_id: pending }) if *pending == request_id
+        ) {
+            return;
+        }
+        let state = match result {
+            Ok(bytes) => GitBlob::Ready(bytes),
+            Err(message) => GitBlob::Failed(message),
+        };
+        self.git.blobs.insert(spec, state);
+    }
+
+    fn apply_git_snapshot(&mut self, root: Option<String>, snapshot: rchamber_git::GitSnapshot) {
+        let changed = self.git.root != root
+            || self.git.status.as_ref() != Some(&snapshot.status)
+            || self.git.unstaged != snapshot.unstaged.files
+            || self.git.staged != snapshot.staged.files;
+        self.git.root = root;
+        self.git.truncated = snapshot.unstaged.truncated || snapshot.staged.truncated;
+        self.git.status = Some(snapshot.status);
+        self.git.unstaged = snapshot.unstaged.files;
+        self.git.staged = snapshot.staged.files;
+        if changed {
+            // Blob specs address the index/worktree at a point in time. A changed
+            // snapshot invalidates them so previews cannot show stale bytes, and
+            // bumping the revision resets caches and line selections.
+            self.git.blobs.clear();
+            self.git.revision = self.git.revision.wrapping_add(1);
+        }
+        self.git.loaded = true;
+        self.git.error = None;
+        self.git.refreshed_at = now_ms();
+    }
+
+    /// Resets the native git view when the workspace changes.
+    pub fn git_sync_workspace(&mut self, workspace: &str) {
+        if self.git.workspace != workspace {
+            // A fresh revision invalidates UI caches (textures, row layouts,
+            // line selections) that were keyed by the previous workspace.
+            self.git = GitView {
+                workspace: workspace.to_string(),
+                revision: self.git.revision.wrapping_add(1),
+                ..GitView::default()
+            };
+        }
+    }
+
+    /// Allocates the request stamp for a refresh and marks it in flight. Refreshes
+    /// are refused while an apply is in flight so the apply snapshot and toast
+    /// cannot be discarded by a concurrent refresh.
+    pub fn git_request_refresh(&mut self, workspace: &str) -> Option<u64> {
+        self.git_sync_workspace(workspace);
+        if self.git.applying {
+            return None;
+        }
+        self.git.request_id = self.git.request_id.max(self.git.applied_request) + 1;
+        let request_id = self.git.request_id;
+        self.git.loading = true;
+        self.git.refreshed_at = now_ms();
+        Some(request_id)
+    }
+
+    /// Allocates the request stamp for an apply or whole-file operation.
+    pub fn git_request_apply(&mut self, workspace: &str) -> u64 {
+        self.git_sync_workspace(workspace);
+        self.git.request_id = self.git.request_id.max(self.git.applied_request) + 1;
+        let request_id = self.git.request_id;
+        self.git.applying = true;
+        request_id
+    }
+
+    /// Marks a blob as loading. Returns `None` when the spec is already cached
+    /// or in flight.
+    pub fn git_request_blob(&mut self, workspace: &str, spec: &str) -> Option<u64> {
+        self.git_sync_workspace(workspace);
+        if self.git.blobs.contains_key(spec) {
+            return None;
+        }
+        self.git.blob_seq += 1;
+        let request_id = self.git.blob_seq;
+        self.git
+            .blobs
+            .insert(spec.to_string(), GitBlob::Loading { request_id });
+        Some(request_id)
+    }
+
+    /// Appends text to the composer queue, preserving anything already queued.
+    pub fn queue_compose(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        match &mut self.pending_compose {
+            Some(existing) if !existing.is_empty() => {
+                existing.push_str("\n\n");
+                existing.push_str(text);
+            }
+            Some(existing) => *existing = text.to_string(),
+            None => self.pending_compose = Some(text.to_string()),
         }
     }
 
@@ -1185,17 +1503,12 @@ impl AppModel {
                 }
             }
             LiveEvent::PermissionAsked(request) => {
-                if self
+                let active_session = self
                     .active
                     .as_ref()
-                    .is_some_and(|chat| chat.session.id == request.session_id)
-                {
-                    if let Some(chat) = &mut self.active {
-                        if !chat.pending.iter().any(|p| p.id == request.id) {
-                            chat.pending.push(request);
-                        }
-                        chat.awaiting_permission = true;
-                    }
+                    .is_some_and(|chat| chat.session.id == request.session_id);
+                self.upsert_pending_permission(request);
+                if active_session {
                     self.toast(ToastKind::Warning, "Permission requested");
                 }
             }
@@ -1203,10 +1516,7 @@ impl AppModel {
                 session_id,
                 request_id,
             } => {
-                if let Some(chat) = self.active.as_mut().filter(|c| c.session.id == session_id) {
-                    chat.pending.retain(|p| p.id != request_id);
-                    chat.awaiting_permission = !chat.pending.is_empty();
-                }
+                self.remove_pending_permission(&session_id, &request_id);
             }
             LiveEvent::FormAsked(request) => {
                 if self
@@ -1536,6 +1846,9 @@ impl AppModel {
         {
             self.active = None;
         }
+        self.pending_permissions
+            .retain(|_, permission| permission.session_id != id);
+        self.sync_active_permissions();
         if self.workspace_store.folder_for_session(id).is_some() {
             self.workspace_store.unassign_session(id);
             self.workspace_store.save();
@@ -1588,6 +1901,94 @@ impl AppModel {
 
     pub fn active_id(&self) -> Option<&str> {
         self.active.as_ref().map(|chat| chat.session.id.as_str())
+    }
+
+    /// Title for a session, preferring the loaded active chat and falling
+    /// back to the session list.
+    pub fn session_title(&self, session_id: &str) -> Option<&str> {
+        if let Some(chat) = self
+            .active
+            .as_ref()
+            .filter(|chat| chat.session.id == session_id)
+        {
+            return Some(chat.title());
+        }
+        self.sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .map(|session| session.title())
+    }
+
+    pub fn pending_permission(&self, request_id: &str) -> Option<&PendingPermission> {
+        self.pending_permissions.get(request_id)
+    }
+
+    fn upsert_pending_permission(&mut self, request: PermissionRequest) {
+        let asked_at = self
+            .pending_permissions
+            .get(&request.id)
+            .map(|permission| permission.asked_at)
+            .unwrap_or_else(now_ms);
+        self.pending_permissions.insert(
+            request.id.clone(),
+            PendingPermission::from_request(request, asked_at),
+        );
+        self.sync_active_permissions();
+    }
+
+    fn replace_session_permissions(&mut self, session_id: &str, requests: Vec<PermissionRequest>) {
+        self.pending_permissions
+            .retain(|_, permission| permission.session_id != session_id);
+        let now = now_ms();
+        for mut request in requests {
+            request.session_id = session_id.to_string();
+            let asked_at = self
+                .pending_permissions
+                .get(&request.id)
+                .map(|permission| permission.asked_at)
+                .unwrap_or(now);
+            self.pending_permissions.insert(
+                request.id.clone(),
+                PendingPermission::from_request(request, asked_at),
+            );
+        }
+        self.sync_active_permissions();
+    }
+
+    fn remove_pending_permission(&mut self, session_id: &str, request_id: &str) -> bool {
+        let matches = self
+            .pending_permissions
+            .get(request_id)
+            .is_some_and(|permission| session_id.is_empty() || permission.session_id == session_id);
+        if !matches {
+            return false;
+        }
+        self.pending_permissions.remove(request_id);
+        self.sync_active_permissions();
+        true
+    }
+
+    fn clear_pending_permissions(&mut self) {
+        self.pending_permissions.clear();
+        self.sync_active_permissions();
+    }
+
+    /// Derive the active chat's permission fields from the model-wide map so
+    /// the existing permission cards and status labels stay in sync without
+    /// keeping a second copy of the data.
+    fn sync_active_permissions(&mut self) {
+        let Some(chat) = self.active.as_mut() else {
+            return;
+        };
+        let session_id = chat.session.id.clone();
+        let pending: Vec<PermissionRequest> = self
+            .pending_permissions
+            .values()
+            .filter(|permission| permission.session_id == session_id)
+            .map(|permission| permission.request().clone())
+            .collect();
+        chat.awaiting_permission = !pending.is_empty();
+        chat.pending = pending;
     }
 
     pub fn has_connection(&self) -> bool {
@@ -1650,6 +2051,42 @@ impl AppModel {
         self.attachments.remove(key);
     }
 
+    /// Attaches extension-provided context text to the composer of the active
+    /// session, or to the home composer when no session is open. The text goes
+    /// through the same 48 KiB / provenance rules as viewer selections and is
+    /// never sent automatically.
+    pub fn attach_extension_context(
+        &mut self,
+        text: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+    ) {
+        let name = name
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("context-selection.txt");
+        let description = description
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("Context attachment from an extension");
+        match crate::attachments::context_attachment(text, name, description) {
+            Ok(item) => {
+                let key = self.active_id().unwrap_or("home").to_string();
+                let label = item.file.name.clone().unwrap_or_else(|| name.to_string());
+                self.add_attachment(&key, item);
+                self.toast(
+                    ToastKind::Info,
+                    format!("Attached {label} to chat context."),
+                );
+            }
+            Err(error) => {
+                let message = error.trim_end_matches('.').to_string();
+                self.toast(
+                    ToastKind::Error,
+                    format!("Could not attach extension context: {message}."),
+                );
+            }
+        }
+    }
+
     pub fn save_draft(&mut self) {
         if let Some(chat) = &self.active {
             let current = self
@@ -1676,6 +2113,37 @@ impl AppModel {
         self.save_draft();
         self.active = None;
     }
+}
+
+fn git_apply_success(operation: &crate::action::GitAppliedOp, file: &str) -> String {
+    use crate::action::{GitAppliedOp, GitFileOp};
+    match operation {
+        GitAppliedOp::Hunk { reverse: false } => format!("Staged hunk in {file}"),
+        GitAppliedOp::Hunk { reverse: true } => format!("Unstaged hunk in {file}"),
+        GitAppliedOp::Lines { reverse: false } => format!("Staged selected lines in {file}"),
+        GitAppliedOp::Lines { reverse: true } => format!("Unstaged selected lines in {file}"),
+        GitAppliedOp::Patch { reverse: false } => format!("Staged changes in {file}"),
+        GitAppliedOp::Patch { reverse: true } => format!("Unstaged changes in {file}"),
+        GitAppliedOp::File(GitFileOp::Stage) => format!("Staged {file}"),
+        GitAppliedOp::File(GitFileOp::Unstage) => format!("Unstaged {file}"),
+        GitAppliedOp::File(GitFileOp::Discard) => format!("Discarded changes in {file}"),
+    }
+}
+
+fn git_apply_failure(operation: &crate::action::GitAppliedOp, file: &str, message: &str) -> String {
+    use crate::action::{GitAppliedOp, GitFileOp};
+    let action = match operation {
+        GitAppliedOp::Hunk { reverse: false } => "stage the hunk",
+        GitAppliedOp::Hunk { reverse: true } => "unstage the hunk",
+        GitAppliedOp::Lines { reverse: false } => "stage the selected lines",
+        GitAppliedOp::Lines { reverse: true } => "unstage the selected lines",
+        GitAppliedOp::Patch { reverse: false } => "stage the change",
+        GitAppliedOp::Patch { reverse: true } => "unstage the change",
+        GitAppliedOp::File(GitFileOp::Stage) => "stage",
+        GitAppliedOp::File(GitFileOp::Unstage) => "unstage",
+        GitAppliedOp::File(GitFileOp::Discard) => "discard changes in",
+    };
+    format!("Could not {action} {file}: {message}")
 }
 
 fn upsert(sessions: &mut Vec<Session>, session: Session) {
@@ -2045,6 +2513,7 @@ mod tests {
             source: rchamber_ext::InstallSource::Builtin,
             enabled: true,
             grants: Vec::new(),
+            policy: rchamber_trust::CapabilityPolicy::default(),
             installed_at: 0,
             settings: serde_json::Value::Null,
         }
@@ -2148,5 +2617,790 @@ mod tests {
         });
         assert_eq!(model.extensions.panel_revision("demo"), 2);
         assert_eq!(model.extensions.panel_revision("other"), 0);
+    }
+
+    fn native_diff(file: &str, additions: u32) -> rchamber_git::NativeFileDiff {
+        rchamber_git::NativeFileDiff {
+            file: file.into(),
+            old_path: None,
+            patch: String::new(),
+            additions,
+            deletions: 0,
+            status: "modified".into(),
+            binary: false,
+            new_file: false,
+            deleted_file: false,
+            renamed: false,
+            copied: false,
+            mode_change: false,
+            submodule: false,
+            line_stageable: true,
+        }
+    }
+
+    fn git_snapshot(files: &[&str]) -> rchamber_git::GitSnapshot {
+        rchamber_git::GitSnapshot {
+            status: rchamber_git::Status::default(),
+            unstaged: rchamber_git::DiffResult {
+                files: files.iter().map(|file| native_diff(file, 1)).collect(),
+                truncated: false,
+            },
+            staged: rchamber_git::DiffResult::default(),
+        }
+    }
+
+    #[test]
+    fn git_responses_from_another_workspace_or_an_older_request_are_discarded() {
+        let mut model = AppModel::default();
+        let first = model.git_request_refresh("/repo").expect("refresh request");
+        assert!(model.git.loading);
+        assert_eq!(first, 1);
+
+        // Another workspace's response is ignored.
+        model.apply(BackendEvent::GitLoaded {
+            workspace: "/elsewhere".into(),
+            request_id: first,
+            root: Some("/elsewhere".into()),
+            snapshot: Ok(git_snapshot(&["wrong.txt"])),
+        });
+        assert!(model.git.unstaged.is_empty());
+        assert!(model.git.loading);
+
+        let second = model.git_request_refresh("/repo").expect("refresh request");
+        assert_eq!(second, 2);
+        // A stale response for the earlier request is ignored.
+        model.apply(BackendEvent::GitLoaded {
+            workspace: "/repo".into(),
+            request_id: first,
+            root: Some("/repo".into()),
+            snapshot: Ok(git_snapshot(&["stale.txt"])),
+        });
+        assert!(model.git.unstaged.is_empty());
+        assert!(model.git.loading);
+
+        let revision = model.git.revision;
+        model.apply(BackendEvent::GitLoaded {
+            workspace: "/repo".into(),
+            request_id: second,
+            root: Some("/repo".into()),
+            snapshot: Ok(git_snapshot(&["fresh.txt"])),
+        });
+        assert!(!model.git.loading);
+        assert_eq!(model.git.root.as_deref(), Some("/repo"));
+        assert_eq!(model.git.unstaged.len(), 1);
+        assert_eq!(model.git.unstaged[0].file, "fresh.txt");
+        assert_eq!(model.git.revision, revision + 1);
+        assert!(model.git.loaded);
+        assert!(model.git.error.is_none());
+        assert_eq!(model.git.applied_request, 2);
+    }
+
+    #[test]
+    fn git_refresh_failure_keeps_the_last_good_snapshot() {
+        let mut model = AppModel::default();
+        let first = model.git_request_refresh("/repo").expect("refresh request");
+        model.apply(BackendEvent::GitLoaded {
+            workspace: "/repo".into(),
+            request_id: first,
+            root: Some("/repo".into()),
+            snapshot: Ok(git_snapshot(&["kept.txt"])),
+        });
+        let second = model.git_request_refresh("/repo").expect("refresh request");
+        model.apply(BackendEvent::GitLoaded {
+            workspace: "/repo".into(),
+            request_id: second,
+            root: None,
+            snapshot: Err("git is unavailable".into()),
+        });
+        assert!(!model.git.loading);
+        assert_eq!(model.git.error.as_deref(), Some("git is unavailable"));
+        assert_eq!(model.git.root.as_deref(), Some("/repo"));
+        assert_eq!(model.git.unstaged.len(), 1);
+        assert_eq!(model.git.unstaged[0].file, "kept.txt");
+
+        let third = model.git_request_refresh("/repo").expect("refresh request");
+        model.apply(BackendEvent::GitLoaded {
+            workspace: "/repo".into(),
+            request_id: third,
+            root: Some("/repo".into()),
+            snapshot: Ok(git_snapshot(&["new.txt"])),
+        });
+        assert!(model.git.error.is_none());
+        assert_eq!(model.git.unstaged[0].file, "new.txt");
+    }
+
+    #[test]
+    fn git_apply_results_toast_and_update_state_only_for_the_current_request() {
+        let mut model = AppModel::default();
+        let request = model.git_request_apply("/repo");
+        assert!(model.git.applying);
+        model.apply(BackendEvent::GitApplied {
+            workspace: "/repo".into(),
+            request_id: request,
+            file: "src/lib.rs".into(),
+            operation: crate::action::GitAppliedOp::Hunk { reverse: false },
+            error: None,
+            snapshot: Some(git_snapshot(&["src/lib.rs"])),
+        });
+        assert!(!model.git.applying);
+        assert_eq!(model.git.unstaged.len(), 1);
+        assert_eq!(
+            model.toasts.last().map(|toast| toast.message.as_str()),
+            Some("Staged hunk in src/lib.rs")
+        );
+
+        let request = model.git_request_apply("/repo");
+        model.apply(BackendEvent::GitApplied {
+            workspace: "/repo".into(),
+            request_id: request,
+            file: "src/lib.rs".into(),
+            operation: crate::action::GitAppliedOp::Lines { reverse: true },
+            error: Some("patch does not apply".into()),
+            snapshot: Some(git_snapshot(&["src/lib.rs", "src/other.rs"])),
+        });
+        assert!(!model.git.applying);
+        assert_eq!(model.git.unstaged.len(), 2);
+        assert_eq!(
+            model.toasts.last().map(|toast| toast.kind),
+            Some(ToastKind::Error)
+        );
+        assert!(
+            model
+                .toasts
+                .last()
+                .is_some_and(|toast| toast.message.contains("Could not unstage"))
+        );
+
+        // A late apply response for an older request must not override newer state.
+        let stale = request;
+        let current = model.git_request_refresh("/repo").expect("refresh request");
+        assert_eq!(current, stale + 1);
+        model.apply(BackendEvent::GitApplied {
+            workspace: "/repo".into(),
+            request_id: stale,
+            file: "src/lib.rs".into(),
+            operation: crate::action::GitAppliedOp::Hunk { reverse: false },
+            error: None,
+            snapshot: Some(git_snapshot(&[])),
+        });
+        assert_eq!(model.git.unstaged.len(), 2);
+        assert!(model.git.loading);
+    }
+
+    #[test]
+    fn git_blobs_are_cached_while_loading_and_cleared_by_a_new_snapshot() {
+        let mut model = AppModel::default();
+        assert!(
+            model
+                .git_request_blob("/repo", "WORKTREE:logo.png")
+                .is_some()
+        );
+        assert!(
+            model
+                .git_request_blob("/repo", "WORKTREE:logo.png")
+                .is_none()
+        );
+        model.apply(BackendEvent::GitBlobLoaded {
+            workspace: "/repo".into(),
+            request_id: 1,
+            spec: "WORKTREE:logo.png".into(),
+            result: Ok(vec![1, 2, 3]),
+        });
+        assert!(matches!(
+            model.git.blobs.get("WORKTREE:logo.png"),
+            Some(GitBlob::Ready(bytes)) if bytes == &vec![1, 2, 3]
+        ));
+
+        let request = model.git_request_refresh("/repo").expect("refresh request");
+        model.apply(BackendEvent::GitLoaded {
+            workspace: "/repo".into(),
+            request_id: request,
+            root: Some("/repo".into()),
+            snapshot: Ok(git_snapshot(&["logo.png"])),
+        });
+        assert!(model.git.blobs.is_empty());
+
+        // Blob responses without a pending load (cleared by the snapshot) are ignored.
+        model.apply(BackendEvent::GitBlobLoaded {
+            workspace: "/repo".into(),
+            request_id: 1,
+            spec: "WORKTREE:logo.png".into(),
+            result: Ok(vec![9]),
+        });
+        assert!(model.git.blobs.is_empty());
+
+        // A re-request gets a new stamp; an older response cannot fill it.
+        let fresh = model
+            .git_request_blob("/repo", "WORKTREE:logo.png")
+            .expect("blob marked loading");
+        assert_eq!(fresh, 2);
+        model.apply(BackendEvent::GitBlobLoaded {
+            workspace: "/repo".into(),
+            request_id: 1,
+            spec: "WORKTREE:logo.png".into(),
+            result: Ok(vec![9]),
+        });
+        assert!(matches!(
+            model.git.blobs.get("WORKTREE:logo.png"),
+            Some(GitBlob::Loading { request_id: 2 })
+        ));
+        model.apply(BackendEvent::GitBlobLoaded {
+            workspace: "/repo".into(),
+            request_id: 2,
+            spec: "WORKTREE:logo.png".into(),
+            result: Ok(vec![5, 6]),
+        });
+        assert!(matches!(
+            model.git.blobs.get("WORKTREE:logo.png"),
+            Some(GitBlob::Ready(bytes)) if bytes == &vec![5, 6]
+        ));
+    }
+
+    #[test]
+    fn refresh_requests_are_refused_while_an_apply_is_in_flight() {
+        let mut model = AppModel::default();
+        let apply = model.git_request_apply("/repo");
+        assert!(model.git.applying);
+        assert_eq!(model.git_request_refresh("/repo"), None);
+        assert!(!model.git.loading);
+        assert_eq!(model.git.request_id, apply);
+        model.apply(BackendEvent::GitApplied {
+            workspace: "/repo".into(),
+            request_id: apply,
+            file: "src/lib.rs".into(),
+            operation: crate::action::GitAppliedOp::Hunk { reverse: false },
+            error: None,
+            snapshot: Some(git_snapshot(&["src/lib.rs"])),
+        });
+        assert!(!model.git.applying);
+        assert_eq!(model.git.unstaged.len(), 1);
+        assert_eq!(
+            model.toasts.last().map(|toast| toast.message.as_str()),
+            Some("Staged hunk in src/lib.rs")
+        );
+        assert!(model.git_request_refresh("/repo").is_some());
+    }
+
+    #[test]
+    fn editing_an_untracked_binary_bumps_revision_and_clears_blob_cache() {
+        let mut model = AppModel::default();
+        let snapshot_with = |hash: &str| rchamber_git::GitSnapshot {
+            status: rchamber_git::Status::default(),
+            unstaged: rchamber_git::DiffResult {
+                files: vec![rchamber_git::NativeFileDiff {
+                    file: "blob.bin".into(),
+                    old_path: None,
+                    patch: format!(
+                        "diff --git a/blob.bin b/blob.bin\nnew file mode 100644\nindex 0000000..{hash}\nBinary files /dev/null and b/blob.bin differ\n"
+                    ),
+                    additions: 0,
+                    deletions: 0,
+                    status: "added".into(),
+                    binary: true,
+                    new_file: true,
+                    deleted_file: false,
+                    renamed: false,
+                    copied: false,
+                    mode_change: false,
+                    submodule: false,
+                    line_stageable: false,
+                }],
+                truncated: false,
+            },
+            staged: rchamber_git::DiffResult::default(),
+        };
+        let first = model.git_request_refresh("/repo").expect("refresh");
+        model.apply(BackendEvent::GitLoaded {
+            workspace: "/repo".into(),
+            request_id: first,
+            root: Some("/repo".into()),
+            snapshot: Ok(snapshot_with(&"a".repeat(40))),
+        });
+        let revision = model.git.revision;
+        let blob_request = model
+            .git_request_blob("/repo", "WORKTREE:blob.bin")
+            .expect("blob request");
+        model.apply(BackendEvent::GitBlobLoaded {
+            workspace: "/repo".into(),
+            request_id: blob_request,
+            spec: "WORKTREE:blob.bin".into(),
+            result: Ok(vec![0, 1, 2]),
+        });
+        assert!(matches!(
+            model.git.blobs.get("WORKTREE:blob.bin"),
+            Some(GitBlob::Ready(_))
+        ));
+
+        // Unchanged poll keeps the revision and cached preview.
+        let same = model.git_request_refresh("/repo").expect("refresh");
+        model.apply(BackendEvent::GitLoaded {
+            workspace: "/repo".into(),
+            request_id: same,
+            root: Some("/repo".into()),
+            snapshot: Ok(snapshot_with(&"a".repeat(40))),
+        });
+        assert_eq!(model.git.revision, revision);
+        assert!(model.git.blobs.contains_key("WORKTREE:blob.bin"));
+
+        // Edited untracked bytes produce a different synthetic index hash.
+        let changed = model.git_request_refresh("/repo").expect("refresh");
+        model.apply(BackendEvent::GitLoaded {
+            workspace: "/repo".into(),
+            request_id: changed,
+            root: Some("/repo".into()),
+            snapshot: Ok(snapshot_with(&"b".repeat(40))),
+        });
+        assert_eq!(model.git.revision, revision + 1);
+        assert!(model.git.blobs.is_empty());
+    }
+
+    #[test]
+    fn switching_workspace_resets_git_state_and_queue_compose_appends() {
+        let mut model = AppModel::default();
+        let request = model.git_request_refresh("/one").expect("refresh request");
+        model.apply(BackendEvent::GitLoaded {
+            workspace: "/one".into(),
+            request_id: request,
+            root: Some("/one".into()),
+            snapshot: Ok(git_snapshot(&["a.txt"])),
+        });
+        model.git_sync_workspace("/two");
+        assert_eq!(model.git.workspace, "/two");
+        assert!(model.git.root.is_none());
+        assert!(model.git.unstaged.is_empty());
+        assert!(!model.git.loaded);
+
+        model.queue_compose("first");
+        model.queue_compose("second");
+        assert_eq!(model.pending_compose.as_deref(), Some("first\n\nsecond"));
+        model.queue_compose("   ");
+        assert_eq!(model.pending_compose.as_deref(), Some("first\n\nsecond"));
+    }
+
+    #[test]
+    fn extension_context_attachments_use_active_or_home_composer_with_provenance() {
+        let mut model = AppModel::default();
+        let text = "SQLite · data.db · table notes · rows 1–1 of 1 preview rows\n\n```csv\nid,body\n1,one\n```";
+        model.apply(BackendEvent::ExtensionContextAttachment {
+            text: text.into(),
+            name: Some("notes rows 1-1.csv".into()),
+            description: Some("SQLite · data.db · table notes".into()),
+        });
+        assert_eq!(model.attachments_for("home").len(), 1);
+        let item = &model.attachment_items_for("home")[0];
+        assert_eq!(item.file.name.as_deref(), Some("notes rows 1-1.csv"));
+        assert_eq!(
+            item.file.description.as_deref(),
+            Some("SQLite · data.db · table notes")
+        );
+        assert_eq!(item.file.mime, "text/plain");
+        assert_eq!(item.size, text.len() as u64);
+        assert_eq!(
+            model.toasts.last().map(|toast| toast.kind),
+            Some(ToastKind::Info)
+        );
+        assert!(model.pending_compose.is_none());
+        assert!(model.active.is_none());
+
+        // With an active session the attachment goes to that composer, not home.
+        model.apply(BackendEvent::SessionActivated(Box::new(session(
+            "ses_active",
+            None,
+            "proj",
+            "/work",
+            false,
+            1.0,
+            None,
+        ))));
+        model.apply(BackendEvent::ExtensionContextAttachment {
+            text: "> Source: Word document · report.docx · Paragraph 1".into(),
+            name: None,
+            description: None,
+        });
+        assert_eq!(model.attachments_for("home").len(), 1);
+        let active = model.attachments_for("ses_active");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].name.as_deref(), Some("context-selection.txt"));
+        assert_eq!(
+            active[0].description.as_deref(),
+            Some("Context attachment from an extension")
+        );
+        assert!(model.pending_compose.is_none());
+
+        // Pending composer text from other flows is untouched and never sent.
+        model.pending_compose = Some("queued draft".into());
+        model.apply(BackendEvent::ExtensionContextAttachment {
+            text: "more context".into(),
+            name: Some("note.txt".into()),
+            description: Some("provenance".into()),
+        });
+        assert_eq!(model.pending_compose.as_deref(), Some("queued draft"));
+        assert_eq!(model.attachments_for("ses_active").len(), 2);
+        assert_eq!(
+            model.active.as_ref().map(|chat| chat.draft.as_str()),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn extension_context_attachments_reject_empty_and_oversized_text() {
+        let mut model = AppModel::default();
+        model.apply(BackendEvent::ExtensionContextAttachment {
+            text: "   \n".into(),
+            name: Some("empty.txt".into()),
+            description: None,
+        });
+        assert!(!model.has_attachments("home"));
+        let last = model.toasts.last().expect("empty toast");
+        assert_eq!(last.kind, ToastKind::Error);
+        assert!(last.message.contains("Could not attach extension context"));
+        assert!(last.message.contains("empty"));
+
+        let oversized = "x".repeat(crate::attachments::MAX_CONTEXT_BYTES + 1);
+        model.apply(BackendEvent::ExtensionContextAttachment {
+            text: oversized,
+            name: Some("big.txt".into()),
+            description: None,
+        });
+        assert!(!model.has_attachments("home"));
+        let last = model.toasts.last().expect("size toast");
+        assert_eq!(last.kind, ToastKind::Error);
+        assert!(last.message.contains("limit is 48 KB"), "{}", last.message);
+        assert!(last.message.ends_with('.'), "{}", last.message);
+
+        let exact = "x".repeat(crate::attachments::MAX_CONTEXT_BYTES);
+        model.apply(BackendEvent::ExtensionContextAttachment {
+            text: exact,
+            name: Some("exact.txt".into()),
+            description: None,
+        });
+        assert_eq!(model.attachments_for("home").len(), 1);
+        assert_eq!(
+            model.attachments_for("home")[0].name.as_deref(),
+            Some("exact.txt")
+        );
+    }
+
+    fn permission(id: &str, session_id: &str, action: &str) -> PermissionRequest {
+        PermissionRequest {
+            id: id.into(),
+            session_id: session_id.into(),
+            action: action.into(),
+            resources: vec!["src/main.rs".into()],
+            save: vec!["src/main.rs".into()],
+            metadata: None,
+            source: None,
+            message: Some(format!("Allow {action}?")),
+        }
+    }
+
+    fn activate(model: &mut AppModel, id: &str) {
+        model.apply(BackendEvent::SessionActivated(Box::new(session(
+            id, None, "proj", "/work", false, 1.0, None,
+        ))));
+    }
+
+    #[test]
+    fn pending_permissions_are_tracked_for_active_and_inactive_sessions() {
+        let mut model = model(vec![
+            session("ses_a", None, "proj", "/work", false, 2.0, None),
+            session("ses_b", None, "proj", "/work", false, 3.0, None),
+        ]);
+        model.sessions[1].title = Some("Review PR".into());
+        activate(&mut model, "ses_a");
+
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_b", "ses_b", "bash",
+        ))));
+        assert_eq!(model.active_id(), Some("ses_a"));
+        let active = model.active.as_ref().expect("active chat");
+        assert!(active.pending.is_empty());
+        assert!(!active.awaiting_permission);
+        let tracked = model
+            .pending_permission("req_b")
+            .expect("inactive request is tracked");
+        assert_eq!(tracked.session_id, "ses_b");
+        assert_eq!(tracked.request_id, "req_b");
+        assert_eq!(tracked.action, "bash");
+        assert_eq!(tracked.resources, vec!["src/main.rs".to_string()]);
+        assert_eq!(tracked.save, vec!["src/main.rs".to_string()]);
+        assert_eq!(tracked.title.as_deref(), Some("Allow bash?"));
+        assert_eq!(tracked.request().id, "req_b");
+        assert_eq!(model.session_title("ses_b"), Some("Review PR"));
+        assert!(model.toasts.is_empty());
+
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_a", "ses_a", "edit",
+        ))));
+        assert_eq!(model.pending_permissions.len(), 2);
+        let active = model.active.as_ref().expect("active chat");
+        assert!(active.awaiting_permission);
+        assert_eq!(
+            active
+                .pending
+                .iter()
+                .map(|request| request.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["req_a"]
+        );
+        assert_eq!(
+            model.toasts.last().map(|toast| toast.message.as_str()),
+            Some("Permission requested")
+        );
+    }
+
+    #[test]
+    fn permission_snapshot_replaces_only_its_session_and_derives_active_chat() {
+        let mut model = model(vec![
+            session("ses_a", None, "proj", "/work", false, 2.0, None),
+            session("ses_b", None, "proj", "/work", false, 3.0, None),
+        ]);
+        activate(&mut model, "ses_a");
+        model.apply(BackendEvent::Permissions {
+            session_id: "ses_a".into(),
+            requests: vec![
+                permission("req_1", "", "edit"),
+                permission("req_2", "", "bash"),
+            ],
+        });
+        assert_eq!(
+            model
+                .pending_permission("req_1")
+                .map(|permission| permission.session_id.as_str()),
+            Some("ses_a")
+        );
+        let active = model.active.as_ref().expect("active chat");
+        assert!(active.awaiting_permission);
+        assert_eq!(
+            active
+                .pending
+                .iter()
+                .map(|request| request.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["req_1", "req_2"]
+        );
+
+        // A session activated after its permission arrived shows it right away.
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_b", "ses_b", "read",
+        ))));
+        activate(&mut model, "ses_b");
+        let active = model.active.as_ref().expect("active chat");
+        assert_eq!(
+            active
+                .pending
+                .iter()
+                .map(|request| request.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["req_b"]
+        );
+        assert!(active.awaiting_permission);
+
+        model.apply(BackendEvent::Permissions {
+            session_id: "ses_b".into(),
+            requests: vec![
+                permission("req_b", "", "read"),
+                permission("req_c", "", "bash"),
+            ],
+        });
+        assert_eq!(
+            model
+                .pending_permissions
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["req_1", "req_2", "req_b", "req_c"]
+        );
+        assert_eq!(model.active.as_ref().expect("active chat").pending.len(), 2);
+
+        model.apply(BackendEvent::Permissions {
+            session_id: "ses_b".into(),
+            requests: Vec::new(),
+        });
+        assert_eq!(
+            model
+                .pending_permissions
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["req_1", "req_2"]
+        );
+        let active = model.active.as_ref().expect("active chat");
+        assert!(active.pending.is_empty());
+        assert!(!active.awaiting_permission);
+    }
+
+    #[test]
+    fn duplicate_permission_asked_updates_in_place_without_duplicating() {
+        let mut model = model(vec![session(
+            "ses_a", None, "proj", "/work", false, 2.0, None,
+        )]);
+        activate(&mut model, "ses_a");
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_1", "ses_a", "edit",
+        ))));
+        model
+            .pending_permissions
+            .get_mut("req_1")
+            .expect("tracked request")
+            .asked_at = 123.0;
+
+        let mut updated = permission("req_1", "ses_a", "bash");
+        updated.message = Some("Allow bash now?".into());
+        updated.resources = vec!["Cargo.toml".into()];
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(updated)));
+
+        assert_eq!(model.pending_permissions.len(), 1);
+        let entry = model.pending_permission("req_1").expect("tracked request");
+        assert_eq!(entry.action, "bash");
+        assert_eq!(entry.title.as_deref(), Some("Allow bash now?"));
+        assert_eq!(entry.resources, vec!["Cargo.toml".to_string()]);
+        assert_eq!(entry.asked_at, 123.0);
+        let active = model.active.as_ref().expect("active chat");
+        assert_eq!(active.pending.len(), 1);
+        assert_eq!(active.pending[0].action, "bash");
+    }
+
+    #[test]
+    fn permission_replies_remove_requests_for_active_and_inactive_sessions() {
+        let mut model = model(vec![
+            session("ses_a", None, "proj", "/work", false, 2.0, None),
+            session("ses_b", None, "proj", "/work", false, 3.0, None),
+        ]);
+        activate(&mut model, "ses_a");
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_a", "ses_a", "edit",
+        ))));
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_b", "ses_b", "bash",
+        ))));
+
+        model.apply(BackendEvent::Live(LiveEvent::PermissionReplied {
+            session_id: "ses_a".into(),
+            request_id: "req_a".into(),
+        }));
+        assert!(model.pending_permission("req_a").is_none());
+        assert!(model.pending_permission("req_b").is_some());
+        let active = model.active.as_ref().expect("active chat");
+        assert!(active.pending.is_empty());
+        assert!(!active.awaiting_permission);
+
+        // A mismatched session id does not drop another session's request.
+        model.apply(BackendEvent::Live(LiveEvent::PermissionReplied {
+            session_id: "ses_a".into(),
+            request_id: "req_b".into(),
+        }));
+        assert!(model.pending_permission("req_b").is_some());
+
+        model.apply(BackendEvent::Live(LiveEvent::PermissionReplied {
+            session_id: "ses_b".into(),
+            request_id: "req_b".into(),
+        }));
+        assert!(model.pending_permissions.is_empty());
+
+        // A partial event without a session id still resolves by request id.
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_c", "ses_b", "read",
+        ))));
+        model.apply(BackendEvent::Live(LiveEvent::PermissionReplied {
+            session_id: String::new(),
+            request_id: "req_c".into(),
+        }));
+        assert!(model.pending_permissions.is_empty());
+    }
+
+    #[test]
+    fn workspace_change_session_removal_and_reconnect_clear_pending_permissions() {
+        let mut model = model(vec![
+            session("ses_a", None, "proj", "/work", false, 2.0, None),
+            session("ses_b", None, "proj", "/work", false, 3.0, None),
+        ]);
+        activate(&mut model, "ses_a");
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_a", "ses_a", "edit",
+        ))));
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_b", "ses_b", "bash",
+        ))));
+
+        model.apply(BackendEvent::WorkspaceChanged("/work/other".into()));
+        assert!(model.pending_permissions.is_empty());
+        let active = model.active.as_ref().expect("active chat");
+        assert!(active.pending.is_empty());
+        assert!(!active.awaiting_permission);
+
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_a", "ses_a", "edit",
+        ))));
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_b", "ses_b", "bash",
+        ))));
+        model.apply(BackendEvent::SessionRemoved("ses_b".into()));
+        assert_eq!(
+            model
+                .pending_permissions
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["req_a"]
+        );
+
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_b", "ses_b", "bash",
+        ))));
+        model.apply(BackendEvent::Live(LiveEvent::SessionDeleted {
+            session_id: "ses_a".into(),
+        }));
+        assert!(model.active.is_none());
+        assert_eq!(
+            model
+                .pending_permissions
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["req_b"]
+        );
+
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_a", "ses_a", "edit",
+        ))));
+        model.apply(BackendEvent::Connection(Connection::Reconnecting(
+            "transport blip".into(),
+        )));
+        assert_eq!(model.pending_permissions.len(), 2);
+        model.apply(BackendEvent::Connection(Connection::Connecting));
+        assert!(model.pending_permissions.is_empty());
+
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_a", "ses_a", "edit",
+        ))));
+        model.apply(BackendEvent::Connection(Connection::Failed("down".into())));
+        assert!(model.pending_permissions.is_empty());
+    }
+
+    #[test]
+    fn clearing_the_active_chat_keeps_pending_permissions_tracked() {
+        let mut model = model(vec![
+            session("ses_a", None, "proj", "/work", false, 2.0, None),
+            session("ses_b", None, "proj", "/work", false, 3.0, None),
+        ]);
+        activate(&mut model, "ses_a");
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_a", "ses_a", "edit",
+        ))));
+
+        model.clear_active();
+        assert!(model.active.is_none());
+        assert!(model.pending_permission("req_a").is_some());
+
+        activate(&mut model, "ses_b");
+        let active = model.active.as_ref().expect("active chat");
+        assert!(active.pending.is_empty());
+        assert!(!active.awaiting_permission);
+
+        activate(&mut model, "ses_a");
+        let active = model.active.as_ref().expect("active chat");
+        assert!(active.awaiting_permission);
+        assert_eq!(active.pending.len(), 1);
     }
 }

@@ -1,5 +1,128 @@
 # Changelog
 
+## 0.4.0 - 2026-12-26
+
+- **Native diff workbench:** the Changes surface now loads worktree and index diffs
+  asynchronously through `rchamber-git` instead of the server for repository workspaces,
+  including untracked files, staged and unstaged sections, rename/mode/binary changes, and
+  CRLF/no-newline fidelity. Hunks and individual lines can be staged, unstaged, or discarded
+  with synthetic patches applied atomically via `git apply --cached` (and `-R` for reverse);
+  whole-file actions cover binary, mode, rename, and new/deleted files. Unified and
+  side-by-side views paint cached syntax spans with intraline emphasis, images show
+  before/after previews, binaries show metadata and hex, and Jupyter notebooks show
+  changed-cell diffs with a raw JSON toggle. Inline comments can be attached to the chat
+  composer, including stale/outdated comments. Turn diffs and non-repository workspaces keep
+  using `chat.diff`. See `docs/architecture.md`.
+- **Keyboard command grammar:** shortcuts accept one to three chorded key combinations
+  (`Mod+K Mod+T`) with canonical named-key parsing, legacy strings still load, and scopes
+  (`Global`, `Session`, `Terminal`, `Files`, `Git`, `Changes`, `Extension`) resolve surface
+  overrides before global overrides and defaults. The runtime matches modifier state from key
+  events, waits on ambiguous prefixes (1200 ms), cancels on Escape, ignores repeats, gates
+  text/terminal focus, and consumes matched events. The command palette (`Ctrl/Cmd+K`) is a
+  unified quick-open for actions (`>`), sessions/projects (`@`), files (`#`, debounced
+  search), local git branches (`:`, validated checkout with clean-tree check), and settings
+  (`/`); palette and shortcuts share one dispatch handler. **Settings → Shortcuts** gains a
+  scope selector, multi-chord capture, conflict warnings, source labels, and per-row/scope
+  reset.
+- **Local-first trust:** saved server passwords migrate to the OS keychain (Windows
+  Credential Manager, macOS Keychain, Linux Secret Service) only after a verified write and
+  read-back, keeping inline fallback with a visible explanation when the keychain is
+  unavailable; `connections.json` is v3 with keychain references in the versioned
+  `connection-secrets.json` sidecar. A corrupt sidecar is quarantined as
+  `connection-secrets.corrupt-*`, a future-version or unreadable sidecar loads read-only
+  without overwriting it, and the problem is surfaced in Settings and startup warnings.
+  Editing a connection's endpoint or kind deletes its stored keychain entry so a password
+  can never follow a server move, removing a connection or dropping stale/SSH references
+  deletes the referenced account, and a leftover legacy `settings.password` is attached to
+  the active or sole saved endpoint connection without one (or dropped as stale) rather
+  than written to a dead account. The keychain probe is cached for three seconds and lazily
+  re-probed while real operations always retry the backend. With `vault_enabled`,
+  `workspace.json` and `drafts.json` are sealed with AES-256-GCM using a keychain-held
+  master key (fresh nonce per write, AAD bound to kind/path/version); envelopes must carry
+  the `rustchamber-sealed` format marker, and unreadable, missing-key or malformed envelopes
+  are quarantined as `*.undecryptable-<stamp>` instead of being parsed as empty plaintext,
+  while a transient keychain failure leaves the file in place and blocks saving. Corrupt
+  plaintext workspace/drafts files are quarantined as `*.corrupt-*` and reported. Extension
+  capability grants gain per-project scopes with a permission prompt modal (Allow for this
+  project / Allow everywhere / Not now) and revocable project grants keyed by the full
+  project id with the canonical directory shown in prompts and Settings; switching
+  workspaces updates the active project and extension gating together. Network capabilities
+  require canonical credential-free `https://` origins and all origin checks share one URL
+  parser, while worker frames, effects and host calls are revalidated and bounded in the
+  app process. Extension `print`/`warn` go to the log frame instead of stdout. A
+  hash-chained JSONL audit log records permission and capability decisions, extension
+  lifecycle changes, connection changes, and sensitive host calls (commands redacted to
+  allowlisted flags, HTTP origins only, query values and secrets redacted, file paths
+  only) with a head checkpoint that detects missing, truncated or mismatched heads and
+  refuses to extend them, Settings controls, chain verification, and headless
+  `rchamber audit verify [--json]` / `rchamber audit path`.
+- **Deep desktop integration:** Settings → Desktop Integration adds tray/menu-bar status (Windows
+  and macOS) for connection, active-session work, and pending permission requests from any
+  session, close-to-tray, a validated global summon shortcut (Windows and macOS; bind
+  `rchamber --summon` on Linux), and desktop notifications with Allow once, Deny, and Open
+  actions. Alerts and notification actions keep working while the window is focused elsewhere,
+  minimized, or hidden in the tray: the app now runs its event polling and integration tick from
+  eframe's background logic hook. `rchamber` accepts `rchamber://` links, `--open-session`,
+  `--workspace`, `--summon`, and `--new-instance`, forwards work to the running instance over a
+  token-protected loopback bridge, and opens extra windows as separate processes. Pending
+  permissions are tracked for every session so inactive sessions still notify, mark the tray,
+  and can be allowed once or denied from the notification; persistent "always" decisions are
+  never offered from a notification. See
+  [`docs/features/desktop-integration.md`](docs/features/desktop-integration.md).
+- **Accessibility:** shared widgets, settings navigation, onboarding tiles, and the rail now
+  publish AccessKit roles, accessible names, and state (selected tabs, checked toggles,
+  slider values, combo box values) for screen readers. Settings → Accessibility adds high
+  contrast and reduced motion controls, live contrast ratios, a keyboard map, and known
+  limitations; `RCHAMBER_HIGH_CONTRAST=1` and `RCHAMBER_REDUCED_MOTION=1` override them for a
+  run. High contrast strengthens text and borders to WCAG thresholds, makes focus rings and
+  borders opaque, and flattens translucent fills. Reduced motion zeroes egui animation and
+  scroll timing and stops spinner and activity repaint loops, and settings pages support
+  arrow/Home/End navigation. See [`docs/accessibility.md`](docs/accessibility.md).
+- **Import & Export:** Settings → Import & Export exports a portable workspace bundle with
+  passwords, legacy server settings, workspace paths, and extensions stripped, and imports
+  from an export bundle, another RustChamber config folder, OpenCode config (built-in theme
+  ids and opt-in snippet copies only; `opencode.json` is never written), or OpenChamber data
+  as a best-effort source. Every import is previewed per item as add, replace, or skip with
+  reasons before applying; projects, folders, prompts, and connections union additively,
+  missing paths, drafts, snippet copies, and appearance replacement are opt-in, and
+  shortcuts only fill ids absent locally without overriding conflicts. Existing files are
+  backed up to `rustchamber/backups/import-<unix_ms>/` with a secret-free `report.json`
+  before writes. OpenChamber's schema is not published, so its import is best effort and
+  reports what it could not read. The same engine is available headlessly as
+  `rchamber import <path> [--apply] [--replace] [--merge] [--include-drafts] [--copy-snippets]
+  [--keep-missing] [--json]` (dry-run plan by default) and `rchamber export <dir> [--json]`
+  (writes directly into a new or empty folder and refuses existing bundles); these commands
+  never open a window or use single-instance forwarding, print pure JSON on stdout with
+  `--json`, and exit 0 on success, 1 for refused or failed sources, and 2 for usage errors.
+  Exported bundles exclude both `drafts.json` and `new_session_drafts` unless drafts are
+  opted in (UI toggle or `--include-drafts` on import), the preview is fingerprinted against
+  live state and re-planned immediately before applying so stale snapshots are never written,
+  and imported drafts follow the vault policy (sealed when enabled, refusing blocked or
+  sealed-unreadable files instead of overwriting them in plaintext).
+- **Measured performance contract:** a repeatable headless harness (`perf_probe`) measures
+  markdown cold/warm layout (64 KiB and 1 MiB corpora), `AppModel::apply` throughput and
+  settings/workspace JSON parsing against committed budgets in
+  `docs/perf/baseline-linux.json` with generous caps and a 30% regression band. An env-gated
+  app probe (`RCHAMBER_PERF_REPORT`, `RCHAMBER_PERF_SCENARIO=idle|transcript-500|transcript-2000`)
+  reports startup checkpoints, first frame, connection settle, frame percentiles and RSS;
+  `perf_gate` enforces memory ceilings and writes a Markdown table, and the new
+  Linux/macOS/Windows `Performance` workflow uploads JSON reports. See
+  [`docs/performance.md`](docs/performance.md).
+- **Viewers as context:** SQLite, Parquet, and spreadsheet viewers and Word, PowerPoint,
+  and notebook viewers select cells or passages (click, drag, Shift+click; Parquet column
+  chips filter attachments) and attach them to the chat composer as formatted CSV or
+  Markdown with a provenance line, a 48 KiB cap, `Sheet!A1:C4` labels, and no database
+  row-id claims. Extensions gain the `viewer` capability with `host.selection()` and
+  `host.attach_context()`; per-project capability prompts apply, attachments only queue in
+  the composer and are never sent automatically, and the backend keeps the latest snapshot
+  and clears it on workspace changes.
+- **Native editor:** bundled Tree-sitter highlighting for Rust, JSON, JavaScript, and
+  Python, offline parse diagnostics (gutter markers, toolbar error count, dismissible
+  strip), F12 / Ctrl+Click / context-menu go-to-definition with same-file jumps and a
+  background local-workspace scan, format-on-save and Format Document with direct
+  formatter commands, and a Settings → Editor page. Remote workspaces stay read-only and
+  never format or scan.
+
 ## 0.3.5 - 2026-12-26
 
 - **Signed extension registry:** Settings → Extensions now includes a searchable store of

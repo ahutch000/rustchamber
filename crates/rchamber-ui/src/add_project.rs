@@ -411,6 +411,33 @@ fn load_listing(path: &Path, projects: &[ProjectEntry]) -> Vec<DirEntry> {
     directories
 }
 
+/// Hint text for the connection dialog password field.
+///
+/// Keychain-backed passwords are blank in the edit dialog: leaving the field
+/// blank keeps the stored secret only while the endpoint target is unchanged.
+pub fn connection_password_hint(editing: bool, stored_in_keychain: bool) -> &'static str {
+    if editing && stored_in_keychain {
+        "Saved in OS keychain — leave blank to keep this server's password"
+    } else if editing {
+        "Leave blank to remove the saved password; enter a new one to replace it"
+    } else {
+        "OPENCODE_PASSWORD"
+    }
+}
+
+/// True when a stored password may be kept for the current endpoint value.
+/// The backend independently enforces this and clears the keychain entry when
+/// the target changes.
+pub fn connection_target_unchanged(
+    original_endpoint: Option<&str>,
+    current_endpoint: &str,
+) -> bool {
+    match original_endpoint {
+        Some(original) => original.trim() == current_endpoint.trim(),
+        None => true,
+    }
+}
+
 pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
     poll_clone(ctx, app);
     if !app.ui.add_project.open {
@@ -1205,7 +1232,7 @@ fn clone_status(ui: &mut Ui, state: &State, p: &Palette) {
         CloneStatus::Idle => {}
         CloneStatus::Running => {
             ui.horizontal(|ui| {
-                ui.spinner();
+                widgets::spinner(ui, 14.0, p.fg_muted);
                 ui.label(
                     RichText::new("Cloning repository…")
                         .font(theme::font(theme::TEXT_UI_LABEL))
@@ -2071,5 +2098,22 @@ mod tests {
         assert_eq!(names, vec!["Alpha", "beta"]);
         assert!(entries.iter().all(|entry| !entry.added));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn connection_password_hints_explain_keep_versus_clear_and_endpoint_changes() {
+        assert_eq!(connection_password_hint(false, false), "OPENCODE_PASSWORD");
+        assert!(connection_password_hint(true, true).contains("leave blank to keep"));
+        assert!(connection_password_hint(true, true).contains("OS keychain"));
+        assert!(connection_password_hint(true, false).contains("Leave blank to remove"));
+        assert!(connection_target_unchanged(
+            Some("https://a.example"),
+            " https://a.example "
+        ));
+        assert!(!connection_target_unchanged(
+            Some("https://a.example"),
+            "https://b.example"
+        ));
+        assert!(connection_target_unchanged(None, "https://b.example"));
     }
 }

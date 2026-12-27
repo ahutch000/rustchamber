@@ -141,13 +141,109 @@ impl WorkspaceStore {
         Self::load_path(&path)
     }
 
+    /// Loads the workspace from an explicit path.
+    ///
+    /// Mirrors [`Self::load`]: a missing file yields defaults, a corrupt file is
+    /// moved aside, and a future-version file is copied aside before defaults load.
+    pub fn load_from(path: &Path) -> Self {
+        Self::load_path(path)
+    }
+
+    /// Loads with an explicit vault mode and secret store (tests and embedders).
+    pub fn load_from_with_vault(
+        path: &Path,
+        vault_enabled: bool,
+        store: &dyn rchamber_trust::SecretStore,
+    ) -> Self {
+        Self::load_path_with(path, vault_enabled, store)
+    }
+
     fn load_path(path: &Path) -> Self {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
-            Err(_) => return Self::default(),
+        if crate::vault::enabled() {
+            return Self::load_path_with(path, true, crate::vault::keychain_store());
+        }
+        // Vault off: plaintext load unless the file on disk is a sealed envelope
+        // (vault was turned off without a rewrite); never treat sealed bytes as
+        // corrupt plaintext.
+        match std::fs::read(path) {
+            Ok(bytes) if crate::vault::looks_like_envelope(&bytes) => {
+                Self::load_path_with(path, false, crate::vault::keychain_store())
+            }
+            _ => Self::load_plain_path(path),
+        }
+    }
+
+    fn load_path_with(
+        path: &Path,
+        vault_enabled: bool,
+        store: &dyn rchamber_trust::SecretStore,
+    ) -> Self {
+        let bytes = match crate::vault::load_state_with_validator(
+            path,
+            &crate::vault::workspace_aad(),
+            vault_enabled,
+            store,
+            |bytes| serde_json::from_slice::<WorkspaceStore>(bytes).is_ok(),
+        ) {
+            crate::vault::LoadedState::Missing | crate::vault::LoadedState::Failed => {
+                return Self::default();
+            }
+            crate::vault::LoadedState::Bytes(bytes) => bytes,
         };
-        match serde_json::from_str::<Self>(&text) {
+        match String::from_utf8(bytes) {
+            Ok(text) => Self::parse_text(path, &text),
+            Err(_) => {
+                Self::quarantine_corrupt_plaintext(path, "workspace.json was not valid UTF-8");
+                Self::default()
+            }
+        }
+    }
+
+    fn load_plain_path(path: &Path) -> Self {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::vault::mark_save_blocked(path, false);
+                return Self::default();
+            }
+            Err(error) => {
+                crate::vault::mark_save_blocked(path, true);
+                crate::vault::push_notice(format!(
+                    "Could not read {}: {error}. Saving is blocked so the unreadable file is not overwritten.",
+                    path.display()
+                ));
+                return Self::default();
+            }
+        };
+        match String::from_utf8(bytes) {
+            Ok(text) => Self::parse_text(path, &text),
+            Err(_) => {
+                Self::quarantine_corrupt_plaintext(path, "workspace.json was not valid UTF-8");
+                Self::default()
+            }
+        }
+    }
+
+    /// Move a corrupt plaintext workspace aside; if moving fails, block saving
+    /// so the unreadable file is never overwritten by defaults.
+    fn quarantine_corrupt_plaintext(path: &Path, reason: &str) {
+        let corrupt = corrupt_path(path);
+        match std::fs::rename(path, &corrupt) {
+            Ok(()) => crate::vault::push_notice(format!(
+                "{reason}; preserved it as {} and started with an empty workspace.",
+                corrupt.display()
+            )),
+            Err(error) => {
+                crate::vault::mark_save_blocked(path, true);
+                crate::vault::push_notice(format!(
+                    "{reason} and could not be moved aside ({error}); saving is blocked so the file is not overwritten."
+                ));
+            }
+        }
+    }
+
+    fn parse_text(path: &Path, text: &str) -> Self {
+        match serde_json::from_str::<Self>(text) {
             Ok(store) => match accept_version(store) {
                 Some(store) => store,
                 None => {
@@ -158,8 +254,7 @@ impl WorkspaceStore {
                 }
             },
             Err(_) => {
-                let corrupt = corrupt_path(path);
-                let _ = std::fs::rename(path, corrupt);
+                Self::quarantine_corrupt_plaintext(path, "workspace.json was not valid JSON");
                 Self::default()
             }
         }
@@ -172,23 +267,96 @@ impl WorkspaceStore {
         self.save_path(&path);
     }
 
-    fn save_path(&self, path: &Path) {
+    /// Saves the workspace atomically to an explicit path. Returns `true` when
+    /// the file was replaced.
+    pub fn save_to(&self, path: &Path) -> bool {
+        self.save_path(path)
+    }
+
+    /// Saves with an explicit vault mode and secret store (tests and embedders).
+    pub fn save_to_with_vault(
+        &self,
+        path: &Path,
+        vault_enabled: bool,
+        store: &dyn rchamber_trust::SecretStore,
+    ) -> bool {
+        self.save_path_with(path, vault_enabled, store)
+    }
+
+    fn save_path(&self, path: &Path) -> bool {
+        if crate::vault::save_blocked(path) {
+            crate::vault::push_notice(crate::vault::blocked_save_notice(path));
+            return false;
+        }
+        if crate::vault::enabled() {
+            return self.save_path_with(path, true, crate::vault::keychain_store());
+        }
+        if crate::vault::file_is_envelope(path)
+            && crate::vault::must_preserve_sealed_file(path, false, crate::vault::keychain_store())
+        {
+            crate::vault::push_notice(
+                "Could not save workspace.json: the OS keychain is unavailable and the existing file is sealed. The sealed file was left untouched.",
+            );
+            return false;
+        }
+        self.save_plain_path(path)
+    }
+
+    fn save_path_with(
+        &self,
+        path: &Path,
+        vault_enabled: bool,
+        store: &dyn rchamber_trust::SecretStore,
+    ) -> bool {
+        if crate::vault::save_blocked(path) {
+            crate::vault::push_notice(crate::vault::blocked_save_notice(path));
+            return false;
+        }
+        let Ok(text) = serde_json::to_string_pretty(self) else {
+            return false;
+        };
+        if crate::vault::try_save_sealed(
+            path,
+            &crate::vault::workspace_aad(),
+            text.as_bytes(),
+            vault_enabled,
+            store,
+        ) {
+            return true;
+        }
+        if crate::vault::must_preserve_sealed_file(path, vault_enabled, store) {
+            crate::vault::push_notice(format!(
+                "Could not save {}: the OS keychain is unavailable and the existing file is sealed. The sealed file was left untouched.",
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("workspace file")
+            ));
+            return false;
+        }
+        self.write_plain_text(path, &text)
+    }
+
+    fn save_plain_path(&self, path: &Path) -> bool {
+        let Ok(text) = serde_json::to_string_pretty(self) else {
+            return false;
+        };
+        self.write_plain_text(path, &text)
+    }
+
+    fn write_plain_text(&self, path: &Path, text: &str) -> bool {
         static SAVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = SAVE.lock().unwrap_or_else(|error| error.into_inner());
         let Some(parent) = path.parent() else {
-            return;
+            return false;
         };
         if std::fs::create_dir_all(parent).is_err() {
-            return;
+            return false;
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
-        let Ok(text) = serde_json::to_string_pretty(self) else {
-            return;
-        };
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -208,14 +376,18 @@ impl WorkspaceStore {
         });
         if write.is_err() {
             let _ = std::fs::remove_file(&tmp);
-            return;
+            return false;
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
-        let _ = std::fs::rename(tmp, path);
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        true
     }
 
     pub fn add_local_project(&mut self, directory: &str, name: Option<&str>) -> String {
@@ -830,5 +1002,261 @@ mod tests {
             Some(folder.as_str())
         );
         assert_eq!(restored.sessions_in_folder(&folder), ["ses_1".to_string()]);
+    }
+
+    #[test]
+    fn vault_seals_workspace_files_and_roundtrips_with_the_same_store() {
+        use rchamber_trust::{MemoryStore, SecretStore};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let mut store = WorkspaceStore::default();
+        store.projects.push(entry("p1", "/tmp/alpha", "Alpha", 1.0));
+        store.order.push("p1".into());
+        store.active_project_id = Some("p1".into());
+
+        let secrets = MemoryStore::new();
+        assert!(store.save_to_with_vault(&path, true, &secrets));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["cipher"], "aes-256-gcm");
+        assert_eq!(value["kdf"], "keychain");
+        assert!(
+            !text.contains("/tmp/alpha"),
+            "plaintext project path must not leak"
+        );
+        assert!(secrets.get("master-key").unwrap().is_some());
+
+        let restored = WorkspaceStore::load_from_with_vault(&path, true, &secrets);
+        assert_eq!(restored.projects.len(), 1);
+        assert_eq!(restored.projects[0].canonical, "/tmp/alpha");
+        assert_eq!(restored.order, vec!["p1"]);
+        assert_eq!(restored.active_project_id.as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn vault_off_writes_plaintext_and_plaintext_migrates_on_next_save() {
+        use rchamber_trust::MemoryStore;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let mut store = WorkspaceStore::default();
+        store.projects.push(entry("p1", "/tmp/alpha", "Alpha", 1.0));
+        let secrets = MemoryStore::new();
+
+        assert!(store.save_to_with_vault(&path, false, &secrets));
+        let plaintext = std::fs::read(&path).unwrap();
+        assert!(!crate::vault::looks_like_envelope(&plaintext));
+
+        // Turning the vault on keeps the existing plaintext file readable and
+        // does not quarantine it; the next save seals it.
+        let restored = WorkspaceStore::load_from_with_vault(&path, true, &secrets);
+        assert_eq!(restored.projects.len(), 1);
+        assert!(path.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), plaintext);
+
+        assert!(restored.save_to_with_vault(&path, true, &secrets));
+        assert!(crate::vault::looks_like_envelope(
+            &std::fs::read(&path).unwrap()
+        ));
+
+        // Sealed files still open when the toggle is off (no data loss).
+        let reopened = WorkspaceStore::load_from_with_vault(&path, false, &secrets);
+        assert_eq!(reopened.projects.len(), 1);
+        assert_eq!(reopened.projects[0].id, "p1");
+    }
+
+    #[test]
+    fn vault_wrong_master_key_quarantines_the_file_without_overwriting_it() {
+        use rchamber_trust::MemoryStore;
+        use rchamber_trust::sealed::seal_for_keychain;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let mut store = WorkspaceStore::default();
+        store.projects.push(entry("p1", "/tmp/alpha", "Alpha", 1.0));
+        let owner = MemoryStore::new();
+        assert!(store.save_to_with_vault(&path, true, &owner));
+        let sealed = std::fs::read(&path).unwrap();
+
+        let other = MemoryStore::new();
+        let _ = seal_for_keychain(&other, &crate::vault::drafts_aad(), b"other").unwrap();
+
+        let restored = WorkspaceStore::load_from_with_vault(&path, true, &other);
+        assert!(restored.projects.is_empty());
+        assert!(
+            !path.exists(),
+            "the unreadable file is moved aside, not overwritten"
+        );
+        let quarantined: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(".undecryptable-")
+            })
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(std::fs::read(&quarantined[0]).unwrap(), sealed);
+        let notices = crate::vault::recent_notices();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("preserved") && notice.contains("workspace.json")),
+            "expected quarantine notice, got {notices:?}"
+        );
+        // The original owner can still recover from the quarantined file later.
+        std::fs::rename(&quarantined[0], &path).unwrap();
+        let recovered = WorkspaceStore::load_from_with_vault(&path, true, &owner);
+        assert_eq!(recovered.projects.len(), 1);
+    }
+
+    #[test]
+    fn sealed_workspace_is_not_overwritten_when_the_keychain_is_unavailable() {
+        use rchamber_trust::{Availability, MemoryStore, SecretError, SecretStore};
+
+        struct Down;
+        impl SecretStore for Down {
+            fn backend_label(&self) -> &'static str {
+                "down"
+            }
+            fn availability(&self) -> Availability {
+                Availability::Unavailable("keychain locked".into())
+            }
+            fn get(&self, _account: &str) -> Result<Option<String>, SecretError> {
+                Err(SecretError::Unavailable {
+                    detail: "keychain locked".into(),
+                })
+            }
+            fn set(&self, _account: &str, _value: &str) -> Result<(), SecretError> {
+                Err(SecretError::Unavailable {
+                    detail: "keychain locked".into(),
+                })
+            }
+            fn delete(&self, _account: &str) -> Result<bool, SecretError> {
+                Err(SecretError::Unavailable {
+                    detail: "keychain locked".into(),
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let mut store = WorkspaceStore::default();
+        store.projects.push(entry("p1", "/tmp/alpha", "Alpha", 1.0));
+        let owner = MemoryStore::new();
+        assert!(store.save_to_with_vault(&path, true, &owner));
+        let sealed = std::fs::read(&path).unwrap();
+
+        let loaded = WorkspaceStore::load_from_with_vault(&path, true, &Down);
+        assert!(loaded.projects.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), sealed);
+
+        let mut replacement = WorkspaceStore::default();
+        replacement
+            .projects
+            .push(entry("p2", "/tmp/beta", "Beta", 2.0));
+        assert!(!replacement.save_to_with_vault(&path, true, &Down));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            sealed,
+            "unreadable sealed state must never be replaced by plaintext defaults"
+        );
+
+        // A successful load with the real store clears the block; saving works again.
+        let recovered = WorkspaceStore::load_from_with_vault(&path, true, &owner);
+        assert_eq!(recovered.projects.len(), 1);
+        assert!(replacement.save_to_with_vault(&path, true, &owner));
+        let reloaded = WorkspaceStore::load_from_with_vault(&path, true, &owner);
+        assert_eq!(reloaded.projects.len(), 1);
+        assert_eq!(reloaded.projects[0].id, "p2");
+    }
+
+    #[test]
+    fn plaintext_corrupt_utf8_workspace_is_quarantined_and_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let bytes = [0xff, 0xfe, 0x00, 0x7b];
+        std::fs::write(&path, bytes).unwrap();
+        let _ = crate::vault::take_notices();
+        let restored = WorkspaceStore::load_from(&path);
+        assert!(restored.projects.is_empty());
+        assert!(!path.exists(), "non-UTF-8 workspace must be moved aside");
+        let moved: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("workspace.corrupt-")
+            })
+            .collect();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(std::fs::read(&moved[0]).unwrap(), bytes);
+        let notices = crate::vault::recent_notices();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("not valid UTF-8") && notice.contains("workspace")),
+            "expected corrupt workspace notice, got {notices:?}"
+        );
+        // The original was preserved elsewhere, so a fresh save is allowed.
+        assert!(!crate::vault::save_blocked(&path));
+        let mut replacement = WorkspaceStore::default();
+        replacement.projects.push(entry("p1", "/tmp/a", "A", 1.0));
+        assert!(replacement.save_to(&path));
+        let reloaded = WorkspaceStore::load_from(&path);
+        assert_eq!(reloaded.projects.len(), 1);
+    }
+
+    #[test]
+    fn unreadable_plaintext_workspace_blocks_saves_until_resolved() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        std::fs::create_dir(&path).unwrap();
+        let _ = crate::vault::take_notices();
+        let restored = WorkspaceStore::load_from(&path);
+        assert!(restored.projects.is_empty());
+        assert!(
+            crate::vault::save_blocked(&path),
+            "an unreadable file must block saves instead of being overwritten"
+        );
+        let store = WorkspaceStore::default();
+        assert!(!store.save_to(&path));
+        let notices = crate::vault::recent_notices();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("Could not read")
+                    && notice.contains("Saving is blocked")),
+            "expected unreadable notice, got {notices:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_path_helpers_roundtrip_and_report_write_success() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nested").join("workspace.json");
+        let mut store = WorkspaceStore::default();
+        store.projects.push(entry("p1", "/tmp/a", "A", 1.0));
+        store.order.push("p1".into());
+        assert!(store.save_to(&path));
+        let restored = WorkspaceStore::load_from(&path);
+        assert_eq!(restored.projects.len(), 1);
+        assert_eq!(restored.order, vec!["p1"]);
+
+        assert!(
+            WorkspaceStore::load_from(&directory.path().join("missing.json"))
+                .projects
+                .is_empty()
+        );
+        let blocked = directory.path().join("blocked");
+        std::fs::write(&blocked, "occupied").unwrap();
+        assert!(!store.save_to(&blocked.join("workspace.json")));
     }
 }

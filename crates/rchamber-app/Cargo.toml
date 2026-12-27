@@ -11,6 +11,8 @@ authors.workspace = true
 [dependencies]
 rchamber-api = { path = "../rchamber-api" }
 rchamber-ext = { path = "../rchamber-ext" }
+rchamber-git = { path = "../rchamber-git" }
+rchamber-trust = { path = "../rchamber-trust" }
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true

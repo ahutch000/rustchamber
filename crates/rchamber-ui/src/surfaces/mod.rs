@@ -1,3 +1,6 @@
+pub mod editor;
+pub mod editor_format;
+pub mod editor_syntax;
 pub mod files;
 pub mod git;
 pub mod terminal;

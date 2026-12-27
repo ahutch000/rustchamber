@@ -66,6 +66,47 @@ file uses atomic private writes, moves corrupt files aside, and backs up a futur
 before defaults load. The legacy settings endpoint seeds the first entry once; after that
 the settings fields are ignored.
 
+Saved endpoint passwords migrate to the OS keychain only after a write/read-back
+verification; `connection-secrets.json` is a versioned sidecar holding the keychain account
+references, while an unavailable keychain keeps the password inline in `connections.json`
+with a visible explanation. A corrupt or unreadable sidecar is moved aside (or kept
+read-only if it cannot be moved) and a future-version sidecar is read-only, never
+overwritten, with the problem surfaced to the user. Editing a connection's endpoint or kind
+deletes its stored keychain entry before the new target is saved, so a password can never
+follow a server move; a blank password field keeps a stored secret only when the target is
+unchanged. A leftover legacy settings password is attached to the active (or only) saved
+endpoint connection that has no password, or reported and dropped as stale rather than
+written to a dead keychain account. When connections are removed or references become stale
+or SSH, the actual referenced keychain account is deleted.
+
+## Local trust and audit
+
+`workspace.json` and `drafts.json` are sealed with AES-256-GCM when the vault is enabled,
+using a keychain-held master key with a fresh nonce per write and AAD bound to the state
+kind, path and version. Sealed envelopes must carry the required format marker and fields;
+anything envelope-like that fails parsing, authentication or format validation is moved
+aside as `*.undecryptable-<stamp>` instead of being read as empty plaintext. A missing or
+corrupt master key also quarantines the envelope; a transient keychain failure leaves the
+file in place and blocks saving for the session. Corrupt plaintext state (invalid UTF-8 or
+JSON) is likewise quarantined (`workspace.corrupt-*`, `drafts.corrupt-*`) and reported
+instead of being silently overwritten. The keychain probe is cached for three seconds so
+unavailable availability checks stay cheap, but every real keychain operation retries the
+backend and an unavailable keychain is re-probed after the interval without restarting.
+
+Extension network capabilities are canonical `https://` origins (scheme, host and
+non-default port only; credentials, backslashes, paths, queries and fragments are
+rejected), and origin checks in manifests, grants, the Lua runtime and the backend HTTP
+gate all use the same URL parser. Capability grants are global or per-project; the active
+project's full id is the grant scope key while its canonical directory is shown in prompts,
+audit records and Settings. Changing the workspace updates the active project and extension
+gating together.
+
+The audit log is hash-chained JSONL with a head checkpoint covering sequence and last hash.
+Verification detects deleted, reordered, duplicated or modified records, and both
+verification and append refuse a log whose head checkpoint is missing, corrupt or
+disagrees with the last record. Exec commands, URL query values and key/value arguments are
+redacted to an allowlisted form before entering audit details.
+
 SSH targets are tokenized with `shell-words`, never a shell. The parser keeps `-p`, `-i`,
 `-J`, `-F`, `-l`, safe `-o` keys, and simple boolean flags. It rejects transport flags such
 as `-N`, `-L`, `-R`, `-D`, and `-W`, agent forwarding, and `-o` keys that can run local
@@ -132,6 +173,40 @@ separate from settings. Saved servers live in `connections.json`. Both files are
 through a process-wide lock and a unique temporary file, then renamed into place. A corrupt
 file is moved aside instead of being overwritten silently.
 
+`rchamber-ui::transfer` implements workspace import/export as a pure plan/apply engine.
+`load_source` detects an export bundle, a RustChamber config folder, an OpenCode config
+folder, or OpenChamber data and parses it read-only on a worker thread; a future manifest,
+workspace, or connections version is refused with a clear message, and corrupt JSON in a
+config source is reported per file without moving the source. `plan` merges against the
+current state additively: projects union by normalized path (missing local paths are skipped
+unless kept), folders and drafts follow surviving projects, connections union by kind and
+endpoint/SSH with passwords always dropped and active never changed, shortcuts only fill
+ids absent locally, and appearance is one all-or-nothing group behind an explicit toggle.
+`apply_plan` copies existing target files to `backups/import-<unix_ms>/`, writes atomically
+and privately, copies opted-in snippets with `create_new` (never overwriting), and stores a
+secret-free `report.json`. Workspace and drafts writes follow `rchamber_app::vault`: sealed
+installs stay sealed, a blocked save is refused with an error, and a sealed file is never
+downgraded to plaintext. `export_bundle` writes `manifest.json`, sanitized JSON files, and
+a report into a new timestamped folder; `export_bundle_into` writes directly into a new or
+empty folder and refuses existing entries, and extensions are excluded on both sides. The
+drafts gate covers both `drafts.json` and `workspace.new_session_drafts`: without
+`include_drafts` the exported workspace copy has those drafts cleared. The settings page
+fingerprints the live target state with each cached preview and rebuilds the plan against the
+current state immediately before applying, so a preview that survived closing Settings can
+never write a stale merge snapshot.
+
+The headless CLI commands `rchamber import` and `rchamber export` call `cli_import` and
+`cli_export` in the same module. They load the local settings, workspace, connections, and
+drafts read-only from the explicit config root (`RCHAMBER_CONFIG_DIR` wins, else the platform
+config folder), refuse corrupt or future-version target files instead of overwriting them,
+and reuse `plan`/`apply_plan`/`export_bundle_into`. Workspace and drafts reads go through the
+vault policy, and drafts are only read or unsealed when drafts are opted in (`--include-drafts`
+or the UI export toggle); a default export bundle contains neither `drafts.json` nor
+new-session draft text. `main()` dispatches them before tracing
+initialization, the single-instance listener, and eframe startup, so they never open a window
+or forward to a running instance. `import` prints the plan unless `--apply` is passed;
+`--json` prints one JSON object on stdout and keeps diagnostics on stderr.
+
 RustChamber does not import the whole OpenCode session history. `AppModel::tracked_projects`
 turns the local project registry into a small set of directories; the backend lists only
 those directories and drops sessions older than the project's `added_at` timestamp. A fresh
@@ -189,6 +264,11 @@ sessions or prompts; the extension's Lua deadline is paused while a host call is
 The app still keeps a thread-based worker for tests and as a fallback when the process
 cannot start. `WorkerEvent` carries results and logs, `BridgeMessage` carries host
 calls/effects from a thread worker, and `WorkerRequest::Reply` answers a process worker.
+The parent treats the worker as untrusted: frames and payloads are size-limited, HTTP URLs
+and `open_url` targets are revalidated against canonical origins, and every effect or host
+call is checked again before a capability prompt or execution. Lua `print` and `warn` are
+routed through the log frame with control characters stripped and bounded line length, so
+extension text cannot forge protocol frames.
 Extension instructions are appended to the prompt just before it is sent, and
 `turn.finished` / `permission.asked` events are broadcast to extensions that declared them.
 

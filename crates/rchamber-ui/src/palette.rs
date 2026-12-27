@@ -1,14 +1,17 @@
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, EventFilter, Id, Key, Layout, Margin, Modifiers,
     Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
+use rchamber_api::models::FileEntry;
 use rchamber_app::format::relative_time;
-use rchamber_app::{Action, Connection};
+use rchamber_app::{Action, Connection, ToastKind};
 
 use crate::app::RustChamber;
 use crate::icons::{self, Icon};
+use crate::keybindings::{self, Keymap, Scope};
 use crate::motion;
 use crate::settings;
 use crate::surfaces::Surface;
@@ -37,20 +40,24 @@ const MOTION_SECONDS: f32 = motion::FAST;
 const SCALE_FROM: f32 = 0.98;
 const SESSION_LIMIT: usize = 5;
 const RESULT_LIMIT: usize = 7;
+const PREFIX_LIMIT: usize = 32;
+const FILE_SEARCH_MIN_CHARS: usize = 2;
+const FILE_SEARCH_DEBOUNCE_SECONDS: f64 = 0.25;
+const BRANCH_CACHE_SECONDS: f64 = 2.0;
+const HINT: &str = "Search…  > actions  @ sessions  # files  : branches  / settings";
 
 #[derive(Clone, Debug)]
-enum Command {
-    NewSession,
-    Settings,
+enum PaletteCommand {
+    Key(keybindings::Command),
     SettingsPage(usize),
     ToggleTheme,
-    ToggleSidebar,
-    ToggleTerminal,
     OpenFolder,
     Reconnect,
     Home,
     OpenSession(String),
     OpenProject(String),
+    OpenFile(String),
+    CheckoutBranch { root: PathBuf, branch: String },
 }
 
 #[derive(Clone, Debug)]
@@ -59,7 +66,7 @@ struct Entry {
     detail: String,
     icon: Icon,
     shortcut: Option<String>,
-    command: Command,
+    command: PaletteCommand,
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +74,60 @@ struct Group {
     title: &'static str,
     score: u32,
     items: Vec<Entry>,
+}
+
+/// Prefix modes for the unified palette:
+/// `>` commands and actions, `@` sessions and projects, `#` files,
+/// `:` local git branches, `/` settings pages. No prefix searches everything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    All,
+    Actions,
+    Sessions,
+    Files,
+    Branches,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Commands,
+    Sessions,
+    Projects,
+    Files,
+    Branches,
+    Settings,
+}
+
+impl Mode {
+    fn allows(self, source: Source) -> bool {
+        match self {
+            Mode::All => true,
+            Mode::Actions => source == Source::Commands,
+            Mode::Sessions => matches!(source, Source::Sessions | Source::Projects),
+            Mode::Files => source == Source::Files,
+            Mode::Branches => source == Source::Branches,
+            Mode::Settings => source == Source::Settings,
+        }
+    }
+
+    fn is_prefixed(self) -> bool {
+        self != Mode::All
+    }
+}
+
+fn parse_query(query: &str) -> (Mode, String) {
+    let trimmed = query.trim_start();
+    let mut chars = trimmed.chars();
+    let mode = match chars.next() {
+        Some('>') => Mode::Actions,
+        Some('@') => Mode::Sessions,
+        Some('#') => Mode::Files,
+        Some(':') => Mode::Branches,
+        Some('/') => Mode::Settings,
+        _ => return (Mode::All, trimmed.trim().to_lowercase()),
+    };
+    (mode, chars.as_str().trim().to_lowercase())
 }
 
 #[derive(Clone)]
@@ -98,6 +159,12 @@ pub fn reset(ctx: &egui::Context) {
         .is_some()
     {
         ctx.data_mut(|data| data.remove_temp::<State>(state_id()));
+    }
+    if ctx
+        .data(|data| data.get_temp::<FileSearchDebounce>(file_search_id()))
+        .is_some()
+    {
+        ctx.data_mut(|data| data.remove_temp::<FileSearchDebounce>(file_search_id()));
     }
 }
 
@@ -150,7 +217,8 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
         .min(screen.width());
     let top = top_offset(screen.height());
 
-    let groups = groups(app, &app.ui.palette_query);
+    let query = app.ui.palette_query.clone();
+    let groups = groups(app, ctx, now, &query);
     let total: usize = groups.iter().map(|group| group.items.len()).sum();
     let list_content: f32 = groups
         .iter()
@@ -171,7 +239,7 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
     }
 
     let mut moved = false;
-    let mut run: Option<Command> = None;
+    let mut run: Option<PaletteCommand> = None;
     let mut close_requested = false;
 
     if !closing {
@@ -272,8 +340,8 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
                 .frame(egui::Frame::NONE)
                 .margin(Margin::ZERO)
                 .hint_text(
-                    RichText::new("Search sessions, commands, settings…")
-                        .font(theme::font(14.0))
+                    RichText::new(HINT)
+                        .font(theme::font(13.0))
                         .color(p.fg_muted),
                 )
                 .text_color(p.fg)
@@ -671,54 +739,89 @@ fn match_score(text: &str, needle: &str) -> Option<u32> {
         .then_some(1)
 }
 
-fn groups(app: &RustChamber, query: &str) -> Vec<Group> {
-    let needle = query.trim().to_lowercase();
+fn active_keymap(app: &RustChamber) -> Keymap {
+    let scope = Scope::from_surface(app.ui.surface);
+    Keymap::from_settings(&app.settings.keybindings, &app.settings.key_surfaces).with_scope(scope)
+}
+
+fn groups(app: &RustChamber, ctx: &egui::Context, now: f64, query: &str) -> Vec<Group> {
+    let (mode, needle) = parse_query(query);
     let has_query = !needle.is_empty();
+    let limit = if mode.is_prefixed() {
+        PREFIX_LIMIT
+    } else {
+        RESULT_LIMIT
+    };
+    let keymap = active_keymap(app);
     let mut groups: Vec<Group> = Vec::new();
 
-    let commands = command_entries(app, &needle, has_query);
-    let sessions = session_entries(app, &needle, has_query);
-    if !has_query {
-        if !sessions.items.is_empty() {
-            groups.push(sessions);
-        }
-        if !commands.items.is_empty() {
-            groups.push(commands);
-        }
-    } else {
-        if !commands.items.is_empty() {
-            groups.push(commands);
-        }
-        groups.push(settings_group(&needle));
-        if !sessions.items.is_empty() {
-            groups.push(sessions);
-        }
-        let projects = project_entries(app, &needle);
-        if !projects.items.is_empty() {
-            groups.push(projects);
-        }
-        groups.sort_by_key(|group| std::cmp::Reverse(group.score));
+    if mode.allows(Source::Commands) {
+        let include_secondary = has_query || mode.is_prefixed();
+        groups.push(command_entries(
+            app,
+            &keymap,
+            &needle,
+            has_query,
+            limit,
+            include_secondary,
+        ));
+    }
+    if mode.allows(Source::Settings) && (has_query || mode.is_prefixed()) {
+        groups.push(settings_group(&needle, has_query, limit));
+    }
+    if mode.allows(Source::Sessions) {
+        let session_limit = if !has_query && !mode.is_prefixed() {
+            SESSION_LIMIT
+        } else {
+            limit
+        };
+        groups.push(session_entries(app, &needle, has_query, session_limit));
+    }
+    if mode.allows(Source::Projects) && (has_query || mode.is_prefixed()) {
+        groups.push(project_entries(app, &needle, has_query, limit));
+    }
+    if mode.allows(Source::Files) && (has_query || mode.is_prefixed()) {
+        groups.push(file_entries(app, ctx, now, &needle, has_query, limit));
+    }
+    if mode.allows(Source::Branches) && (has_query || mode.is_prefixed()) {
+        groups.push(branch_entries(app, ctx, now, &needle, has_query, limit));
     }
 
     groups.retain(|group| !group.items.is_empty());
+    if mode.is_prefixed() {
+        if has_query {
+            groups.sort_by_key(|group| std::cmp::Reverse(group.score));
+        }
+    } else if has_query {
+        groups.sort_by_key(|group| std::cmp::Reverse(group.score));
+    } else {
+        groups.sort_by_key(|group| match group.title {
+            "Sessions" => 0,
+            "Commands" => 1,
+            _ => 2,
+        });
+    }
     groups
 }
 
-fn settings_group(needle: &str) -> Group {
+fn settings_group(needle: &str, has_query: bool, limit: usize) -> Group {
     let mut items = Vec::new();
     let mut score = 0;
     for (index, page) in settings::PAGES.iter().enumerate() {
-        if let Some(match_score) = match_score(page.label, needle) {
+        if has_query {
+            let Some(match_score) = match_score(page.label, needle) else {
+                continue;
+            };
             score = score.max(match_score);
-            items.push(Entry {
-                label: page.label.to_string(),
-                detail: String::new(),
-                icon: Icon::Settings,
-                shortcut: None,
-                command: Command::SettingsPage(index),
-            });
         }
-        if items.len() >= RESULT_LIMIT {
+        items.push(Entry {
+            label: page.label.to_string(),
+            detail: String::new(),
+            icon: Icon::Settings,
+            shortcut: None,
+            command: PaletteCommand::SettingsPage(index),
+        });
+        if items.len() >= limit {
             break;
         }
     }
@@ -729,141 +832,197 @@ fn settings_group(needle: &str) -> Group {
     }
 }
 
-fn command_entries(app: &RustChamber, needle: &str, has_query: bool) -> Group {
-    let mut entries = vec![
-        Entry {
-            label: "New session".into(),
-            detail: "start a fresh agent session".into(),
-            icon: Icon::Plus,
-            shortcut: Some(
-                if cfg!(target_os = "macos") {
-                    "⌘N"
-                } else {
-                    "Ctrl N"
+fn is_palette_navigation(command: keybindings::Command) -> bool {
+    matches!(
+        command,
+        keybindings::Command::Palette
+            | keybindings::Command::QuickOpen
+            | keybindings::Command::QuickFiles
+            | keybindings::Command::QuickBranches
+            | keybindings::Command::QuickActions
+    )
+}
+
+fn key_command_icon(command: keybindings::Command) -> Icon {
+    use keybindings::Command;
+    match command {
+        Command::NewSession => Icon::Plus,
+        Command::Settings => Icon::Settings,
+        Command::ToggleSidebar => Icon::Sidebar,
+        Command::Terminal | Command::SurfaceTerminal => Icon::Terminal,
+        Command::Search => Icon::Search,
+        Command::ModelMenu => Icon::Spark,
+        Command::PreviousSession | Command::NextSession => Icon::Clock,
+        Command::QuickFiles | Command::SurfaceFiles => Icon::File,
+        Command::QuickBranches | Command::SurfaceGit => Icon::Branch,
+        Command::SurfaceSession => Icon::Layers,
+        Command::SurfaceChanges => Icon::Diff,
+        Command::PermissionApprove => Icon::Check,
+        Command::PermissionDeny => Icon::Close,
+        Command::Palette | Command::QuickOpen | Command::QuickActions => Icon::Command,
+    }
+}
+
+fn key_command_detail(command: keybindings::Command) -> &'static str {
+    use keybindings::Command;
+    match command {
+        Command::NewSession => "start a fresh agent session",
+        Command::Palette => "open the unified command palette",
+        Command::Settings => "appearance, workspace, server",
+        Command::ToggleSidebar => "show or hide the session list",
+        Command::Terminal => "toggle the terminal panel",
+        Command::Search => "filter sessions in the sidebar",
+        Command::ModelMenu => "choose the active model",
+        Command::PreviousSession => "switch to the previous session",
+        Command::NextSession => "switch to the next session",
+        Command::QuickOpen => "jump to sessions, files, branches and actions",
+        Command::QuickFiles => "open a workspace file",
+        Command::QuickBranches => "switch local git branches",
+        Command::QuickActions => "run an action",
+        Command::SurfaceSession => "switch to the session surface",
+        Command::SurfaceFiles => "show the files panel",
+        Command::SurfaceGit => "show the git panel",
+        Command::SurfaceTerminal => "show the terminal panel",
+        Command::SurfaceChanges => "show the changes panel",
+        Command::PermissionApprove => "allow the pending permission once",
+        Command::PermissionDeny => "reject the pending permission",
+    }
+}
+
+fn key_command_catalog(keymap: &Keymap) -> Vec<Entry> {
+    keybindings::Command::ALL
+        .into_iter()
+        .filter(|command| !is_palette_navigation(*command))
+        .map(|command| Entry {
+            label: command.label().to_string(),
+            detail: key_command_detail(command).to_string(),
+            icon: key_command_icon(command),
+            shortcut: keymap.shortcut_label(command),
+            command: PaletteCommand::Key(command),
+        })
+        .collect()
+}
+
+fn rank_entries(
+    entries: Vec<Entry>,
+    needle: &str,
+    has_query: bool,
+    limit: usize,
+) -> (u32, Vec<Entry>) {
+    let mut score = 0;
+    let items = entries
+        .into_iter()
+        .filter(|entry| {
+            if !has_query {
+                return true;
+            }
+            let haystack = format!(
+                "{} {} {}",
+                entry.label,
+                entry.detail,
+                entry.shortcut.as_deref().unwrap_or_default()
+            );
+            match match_score(&haystack, needle) {
+                Some(value) => {
+                    score = score.max(value);
+                    true
                 }
-                .into(),
-            ),
-            command: Command::NewSession,
-        },
-        Entry {
-            label: "Settings".into(),
-            detail: "appearance, workspace, server".into(),
-            icon: Icon::Settings,
-            shortcut: Some(
-                if cfg!(target_os = "macos") {
-                    "⌘,"
-                } else {
-                    "Ctrl ,"
-                }
-                .into(),
-            ),
-            command: Command::Settings,
-        },
-        Entry {
-            label: "Toggle theme".into(),
-            detail: "dark and light".into(),
-            icon: Icon::Sun,
-            shortcut: None,
-            command: Command::ToggleTheme,
-        },
-        Entry {
-            label: "Toggle sidebar".into(),
-            detail: if app.ui.sidebar_collapsed {
-                "show the session list".into()
-            } else {
-                "hide the session list".into()
-            },
-            icon: Icon::Sidebar,
-            shortcut: Some(
-                if cfg!(target_os = "macos") {
-                    "⌘B"
-                } else {
-                    "Ctrl B"
-                }
-                .into(),
-            ),
-            command: Command::ToggleSidebar,
-        },
-        Entry {
-            label: "Toggle terminal".into(),
-            detail: "open the terminal panel".into(),
-            icon: Icon::Terminal,
-            shortcut: Some(
-                if cfg!(target_os = "macos") {
-                    "⌘J"
-                } else {
-                    "Ctrl J"
-                }
-                .into(),
-            ),
-            command: Command::ToggleTerminal,
-        },
-        Entry {
-            label: "Open folder…".into(),
-            detail: "switch workspace".into(),
-            icon: Icon::Folder,
-            shortcut: None,
-            command: Command::OpenFolder,
-        },
-        Entry {
-            label: "Reconnect".into(),
-            detail: match app.model.connection {
-                Connection::Failed(_) => "retry the OpenCode connection".into(),
-                _ => "restart the connection".into(),
-            },
-            icon: Icon::Refresh,
-            shortcut: None,
-            command: Command::Reconnect,
-        },
-    ];
-    if has_query {
+                None => false,
+            }
+        })
+        .take(limit)
+        .collect();
+    (score, items)
+}
+
+fn action_entries(
+    keymap: &Keymap,
+    needle: &str,
+    has_query: bool,
+    limit: usize,
+    reconnect_detail: &str,
+    include_secondary: bool,
+) -> (u32, Vec<Entry>) {
+    let mut entries = key_command_catalog(keymap);
+    entries.push(Entry {
+        label: "Toggle theme".into(),
+        detail: "dark and light".into(),
+        icon: Icon::Sun,
+        shortcut: None,
+        command: PaletteCommand::ToggleTheme,
+    });
+    entries.push(Entry {
+        label: "Open folder…".into(),
+        detail: "switch workspace".into(),
+        icon: Icon::Folder,
+        shortcut: None,
+        command: PaletteCommand::OpenFolder,
+    });
+    entries.push(Entry {
+        label: "Reconnect".into(),
+        detail: reconnect_detail.to_string(),
+        icon: Icon::Refresh,
+        shortcut: None,
+        command: PaletteCommand::Reconnect,
+    });
+    if include_secondary {
         entries.push(Entry {
             label: "Home".into(),
             detail: "return to the overview".into(),
             icon: Icon::Layers,
             shortcut: None,
-            command: Command::Home,
+            command: PaletteCommand::Home,
         });
+    } else {
+        entries.retain(|entry| !is_secondary(entry));
     }
-    let mut score = 0;
-    entries.retain(|entry| {
-        if !has_query {
-            return !is_secondary(entry);
-        }
-        let haystack = format!("{} {}", entry.label, entry.detail);
-        match match_score(&haystack, needle) {
-            Some(value) => {
-                score = score.max(value);
-                true
-            }
-            None => false,
-        }
-    });
-    entries.truncate(RESULT_LIMIT);
+    rank_entries(entries, needle, has_query, limit)
+}
+
+fn command_entries(
+    app: &RustChamber,
+    keymap: &Keymap,
+    needle: &str,
+    has_query: bool,
+    limit: usize,
+    include_secondary: bool,
+) -> Group {
+    let reconnect_detail = match app.model.connection {
+        Connection::Failed(_) => "retry the OpenCode connection",
+        _ => "restart the connection",
+    };
+    let (score, items) = action_entries(
+        keymap,
+        needle,
+        has_query,
+        limit,
+        reconnect_detail,
+        include_secondary,
+    );
     Group {
         title: "Commands",
         score,
-        items: entries,
+        items,
     }
 }
 
-fn session_entries(app: &RustChamber, needle: &str, has_query: bool) -> Group {
-    let limit = if has_query {
-        RESULT_LIMIT
-    } else {
-        SESSION_LIMIT
-    };
+fn session_entries(app: &RustChamber, needle: &str, has_query: bool, limit: usize) -> Group {
     let mut score = 0;
     let items = app
         .model
         .sorted_sessions()
         .into_iter()
-        .filter(|session| match match_score(session.title(), needle) {
-            Some(value) => {
-                score = score.max(value);
-                true
+        .filter(|session| {
+            if !has_query {
+                return true;
             }
-            None => false,
+            match match_score(session.title(), needle) {
+                Some(value) => {
+                    score = score.max(value);
+                    true
+                }
+                None => false,
+            }
         })
         .take(limit)
         .map(|session| Entry {
@@ -871,7 +1030,7 @@ fn session_entries(app: &RustChamber, needle: &str, has_query: bool) -> Group {
             detail: relative_time(session.time.updated),
             icon: Icon::Clock,
             shortcut: None,
-            command: Command::OpenSession(session.id.clone()),
+            command: PaletteCommand::OpenSession(session.id.clone()),
         })
         .collect();
     Group {
@@ -881,21 +1040,27 @@ fn session_entries(app: &RustChamber, needle: &str, has_query: bool) -> Group {
     }
 }
 
-fn project_entries(app: &RustChamber, needle: &str) -> Group {
+fn project_entries(app: &RustChamber, needle: &str, has_query: bool, limit: usize) -> Group {
     let mut score = 0;
     let server = app.model.connection_label(&app.model.active_server_key());
     let items = app
         .model
         .projects
         .iter()
-        .filter(|project| match match_score(&project.canonical, needle) {
-            Some(value) => {
-                score = score.max(value);
-                true
+        .filter(|project| {
+            if !has_query {
+                return true;
             }
-            None => false,
+            let haystack = format!("{} {}", project.canonical, project.display_name());
+            match match_score(&haystack, needle) {
+                Some(value) => {
+                    score = score.max(value);
+                    true
+                }
+                None => false,
+            }
         })
-        .take(RESULT_LIMIT)
+        .take(limit)
         .map(|project| Entry {
             label: project.display_name(),
             detail: match &server {
@@ -904,7 +1069,7 @@ fn project_entries(app: &RustChamber, needle: &str) -> Group {
             },
             icon: Icon::Folder,
             shortcut: None,
-            command: Command::OpenProject(project.canonical.clone()),
+            command: PaletteCommand::OpenProject(project.canonical.clone()),
         })
         .collect();
     Group {
@@ -914,15 +1079,358 @@ fn project_entries(app: &RustChamber, needle: &str) -> Group {
     }
 }
 
-fn execute(app: &mut RustChamber, command: Command, ctx: &egui::Context) {
+fn is_directory(entry: &FileEntry) -> bool {
+    entry.kind == "directory" || entry.kind == "dir"
+}
+
+fn display_file_path(root: &str, path: &str) -> String {
+    if !root.is_empty()
+        && let Some(rest) = path.strip_prefix(root)
+    {
+        let trimmed = rest.trim_start_matches(['/', '\\']);
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    path.to_string()
+}
+
+#[derive(Clone, Debug, Default)]
+struct FileSearchDebounce {
+    query: String,
+    changed_at: f64,
+    sent: String,
+}
+
+fn file_search_id() -> Id {
+    Id::unique("palette/file-search")
+}
+
+/// Send `Action::SearchFiles` once the query has settled. Returns true when the
+/// backend results currently in `model.files.search` were requested for `needle`.
+fn drive_file_search(app: &RustChamber, ctx: &egui::Context, needle: &str, now: f64) -> bool {
+    let id = file_search_id();
+    let mut state = ctx
+        .data(|data| data.get_temp::<FileSearchDebounce>(id))
+        .unwrap_or_default();
+    if needle.chars().count() < FILE_SEARCH_MIN_CHARS {
+        if !state.sent.is_empty() || !state.query.is_empty() {
+            state.query.clear();
+            state.sent.clear();
+            ctx.data_mut(|data| data.insert_temp(id, state));
+        }
+        return false;
+    }
+    if state.query != needle {
+        state.query = needle.to_string();
+        state.changed_at = now;
+    }
+    let needs_send = state.sent != needle;
+    let sent_for_query = !needs_send;
+    if needs_send && now - state.changed_at >= FILE_SEARCH_DEBOUNCE_SECONDS {
+        app.backend.send(Action::SearchFiles(needle.to_string()));
+        state.sent = needle.to_string();
+        ctx.data_mut(|data| data.insert_temp(id, state));
+        return true;
+    }
+    let wait = (FILE_SEARCH_DEBOUNCE_SECONDS - (now - state.changed_at)).max(0.016);
+    ctx.data_mut(|data| data.insert_temp(id, state));
+    if needs_send {
+        ctx.request_repaint_after(Duration::from_secs_f64(wait));
+    }
+    sent_for_query
+}
+
+fn file_entries(
+    app: &RustChamber,
+    ctx: &egui::Context,
+    now: f64,
+    needle: &str,
+    has_query: bool,
+    limit: usize,
+) -> Group {
+    let sent_for_query = drive_file_search(app, ctx, needle, now);
+    let root = app.workspace_directory();
+    let mut paths: Vec<String> = Vec::new();
+    for entry in &app.model.files.search {
+        if is_directory(entry) {
+            continue;
+        }
+        if !sent_for_query && has_query && match_score(&entry.path, needle).is_none() {
+            continue;
+        }
+        if !paths.contains(&entry.path) {
+            paths.push(entry.path.clone());
+        }
+        if paths.len() >= limit {
+            break;
+        }
+    }
+    if paths.len() < limit {
+        let mut tree: Vec<String> = Vec::new();
+        for entries in app.model.files.tree.values() {
+            for entry in entries {
+                if !is_directory(entry) && !tree.contains(&entry.path) {
+                    tree.push(entry.path.clone());
+                }
+            }
+        }
+        tree.sort();
+        for path in tree {
+            if paths.contains(&path) {
+                continue;
+            }
+            if has_query && match_score(&path, needle).is_none() {
+                continue;
+            }
+            paths.push(path);
+            if paths.len() >= limit {
+                break;
+            }
+        }
+    }
+    let mut score = 0;
+    let items: Vec<Entry> = paths
+        .into_iter()
+        .map(|path| {
+            if has_query && let Some(value) = match_score(&path, needle) {
+                score = score.max(value.max(1));
+            }
+            let label = display_file_path(&root, &path);
+            Entry {
+                label,
+                detail: "file".into(),
+                icon: Icon::File,
+                shortcut: None,
+                command: PaletteCommand::OpenFile(path),
+            }
+        })
+        .collect();
+    Group {
+        title: "Files",
+        score,
+        items,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct BranchCache {
+    root: PathBuf,
+    current: Option<String>,
+    branches: Vec<String>,
+    fetched_at: f64,
+}
+
+fn local_repo(app: &RustChamber) -> Option<PathBuf> {
+    if app
+        .model
+        .connections
+        .active_connection()
+        .is_some_and(|connection| connection.is_ssh())
+    {
+        return None;
+    }
+    let workspace = app.workspace_directory();
+    rchamber_git::discover(Path::new(&workspace))
+}
+
+fn cached_branches(ctx: &egui::Context, root: &Path, now: f64) -> BranchCache {
+    let id = Id::unique("palette/branch-cache");
+    if let Some(cache) = ctx.data(|data| data.get_temp::<BranchCache>(id))
+        && cache.root == root
+        && now - cache.fetched_at < BRANCH_CACHE_SECONDS
+    {
+        return cache;
+    }
+    let branches = rchamber_git::branches(root).unwrap_or_default();
+    let current = rchamber_git::status(root)
+        .ok()
+        .and_then(|status| status.branch);
+    let cache = BranchCache {
+        root: root.to_path_buf(),
+        current,
+        branches,
+        fetched_at: now,
+    };
+    ctx.data_mut(|data| data.insert_temp(id, cache.clone()));
+    cache
+}
+
+fn branch_entries(
+    app: &RustChamber,
+    ctx: &egui::Context,
+    now: f64,
+    needle: &str,
+    has_query: bool,
+    limit: usize,
+) -> Group {
+    let Some(root) = local_repo(app) else {
+        return Group {
+            title: "Branches",
+            score: 0,
+            items: Vec::new(),
+        };
+    };
+    let cache = cached_branches(ctx, &root, now);
+    let mut score = 0;
+    let items = cache
+        .branches
+        .iter()
+        .filter(|branch| {
+            if !has_query {
+                return true;
+            }
+            match match_score(branch, needle) {
+                Some(value) => {
+                    score = score.max(value);
+                    true
+                }
+                None => false,
+            }
+        })
+        .take(limit)
+        .map(|branch| {
+            let current = cache.current.as_deref() == Some(branch.as_str());
+            Entry {
+                label: branch.clone(),
+                detail: if current {
+                    "current branch".into()
+                } else {
+                    "checkout branch".into()
+                },
+                icon: Icon::Branch,
+                shortcut: None,
+                command: PaletteCommand::CheckoutBranch {
+                    root: root.clone(),
+                    branch: branch.clone(),
+                },
+            }
+        })
+        .collect();
+    Group {
+        title: "Branches",
+        score,
+        items,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckoutBlock {
+    Empty,
+    InvalidName,
+    UnknownBranch,
+    AlreadyCurrent,
+    Dirty,
+}
+
+impl CheckoutBlock {
+    fn message(self) -> &'static str {
+        match self {
+            CheckoutBlock::Empty => "Branch name is empty.",
+            CheckoutBlock::InvalidName => "That branch name is not valid.",
+            CheckoutBlock::UnknownBranch => "That branch does not exist locally.",
+            CheckoutBlock::AlreadyCurrent => "Already on that branch.",
+            CheckoutBlock::Dirty => "Commit or stash your changes before switching branches.",
+        }
+    }
+}
+
+fn valid_branch_target(name: &str) -> bool {
+    if name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with('.')
+        || name.ends_with(".lock")
+        || name.contains("..")
+        || name.contains("@{")
+        || name.contains("//")
+    {
+        return false;
+    }
+    !name.chars().any(|character| {
+        character.is_control()
+            || character.is_whitespace()
+            || matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    })
+}
+
+/// Pure pre-flight validation before a local branch checkout.
+fn validate_checkout(
+    status: &rchamber_git::Status,
+    known: &[String],
+    target: &str,
+) -> Result<(), CheckoutBlock> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(CheckoutBlock::Empty);
+    }
+    if !valid_branch_target(target) {
+        return Err(CheckoutBlock::InvalidName);
+    }
+    if status.branch.as_deref() == Some(target) {
+        return Err(CheckoutBlock::AlreadyCurrent);
+    }
+    if !known.is_empty() && !known.iter().any(|branch| branch == target) {
+        return Err(CheckoutBlock::UnknownBranch);
+    }
+    if !status.is_clean() {
+        return Err(CheckoutBlock::Dirty);
+    }
+    Ok(())
+}
+
+fn checkout_branch(app: &mut RustChamber, ctx: &egui::Context, root: &Path, branch: &str) {
+    let status = match rchamber_git::status(root) {
+        Ok(status) => status,
+        Err(error) => {
+            app.model.toast(ToastKind::Error, format!("Git: {error}"));
+            ctx.request_repaint();
+            return;
+        }
+    };
+    let known = rchamber_git::branches(root).unwrap_or_default();
+    match validate_checkout(&status, &known, branch) {
+        Ok(()) => match rchamber_git::checkout(root, branch) {
+            Ok(()) => {
+                ctx.data_mut(|data| {
+                    data.remove_temp::<BranchCache>(Id::unique("palette/branch-cache"))
+                });
+                crate::surfaces::git::mark_hidden(ctx);
+                app.model
+                    .toast(ToastKind::Success, format!("Checked out {branch}"));
+            }
+            Err(error) => app.model.toast(ToastKind::Error, format!("Git: {error}")),
+        },
+        Err(CheckoutBlock::AlreadyCurrent) => app
+            .model
+            .toast(ToastKind::Info, format!("Already on branch {branch}")),
+        Err(CheckoutBlock::Dirty) => app
+            .model
+            .toast(ToastKind::Warning, CheckoutBlock::Dirty.message()),
+        Err(block) => app.model.toast(ToastKind::Error, block.message()),
+    }
+    ctx.request_repaint();
+}
+
+fn open_file(app: &mut RustChamber, path: &str) {
+    app.ui.context_open = true;
+    app.ui.surface = Surface::Files;
+    let files = &mut app.model.files;
+    if !files.open_tabs.iter().any(|tab| tab == path) {
+        files.open_tabs.push(path.to_string());
+    }
+    files.active_tab = Some(path.to_string());
+    app.backend.send(Action::LoadFile(path.to_string()));
+}
+
+fn execute(app: &mut RustChamber, command: PaletteCommand, ctx: &egui::Context) {
     match command {
-        Command::NewSession => app.begin_new_session(None),
-        Command::Settings => app.open_settings(),
-        Command::SettingsPage(index) => {
+        PaletteCommand::Key(command) => app.run_command(command),
+        PaletteCommand::SettingsPage(index) => {
             settings::open_page(ctx, index);
             app.open_settings();
         }
-        Command::ToggleTheme => {
+        PaletteCommand::ToggleTheme => {
             app.settings.theme = if app.palette.dark {
                 theme::ThemeMode::Light
             } else {
@@ -931,32 +1439,36 @@ fn execute(app: &mut RustChamber, command: Command, ctx: &egui::Context) {
             app.apply_theme(ctx);
             app.settings.save();
         }
-        Command::ToggleSidebar => {
-            app.ui.sidebar_collapsed = !app.ui.sidebar_collapsed;
-        }
-        Command::ToggleTerminal => {
-            if app.ui.surface == Surface::Terminal && app.ui.context_open {
-                app.ui.context_open = false;
-            } else {
-                app.ui.surface = Surface::Terminal;
-                app.ui.context_open = true;
-            }
-        }
-        Command::Reconnect => app.backend.send(Action::Reconnect),
-        Command::OpenFolder => {
+        PaletteCommand::OpenFolder => {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                 app.set_workspace(folder.to_string_lossy().to_string());
             }
         }
-        Command::Home => app.model.clear_active(),
-        Command::OpenSession(id) => app.open_session(id),
-        Command::OpenProject(directory) => app.set_workspace(directory),
+        PaletteCommand::Reconnect => app.backend.send(Action::Reconnect),
+        PaletteCommand::Home => app.model.clear_active(),
+        PaletteCommand::OpenSession(id) => app.open_session(id),
+        PaletteCommand::OpenProject(directory) => app.set_workspace(directory),
+        PaletteCommand::OpenFile(path) => open_file(app, &path),
+        PaletteCommand::CheckoutBranch { root, branch } => {
+            checkout_branch(app, ctx, &root, &branch)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keybindings::Binding;
+
+    fn entry(label: &str, detail: &str) -> Entry {
+        Entry {
+            label: label.into(),
+            detail: detail.into(),
+            icon: Icon::Command,
+            shortcut: None,
+            command: PaletteCommand::Home,
+        }
+    }
 
     #[test]
     fn palette_starts_at_the_designed_offset() {
@@ -997,5 +1509,189 @@ mod tests {
         assert_eq!(reopened.opened_at, 6.0);
         assert!(!reopened.focus_taken);
         assert!(reopened.query.is_empty());
+    }
+
+    #[test]
+    fn prefix_modes_parse_and_restrict_sources() {
+        assert_eq!(parse_query("> new"), (Mode::Actions, "new".into()));
+        assert_eq!(parse_query("  @fix"), (Mode::Sessions, "fix".into()));
+        assert_eq!(parse_query("#palette"), (Mode::Files, "palette".into()));
+        assert_eq!(parse_query(":main"), (Mode::Branches, "main".into()));
+        assert_eq!(parse_query("/theme"), (Mode::Settings, "theme".into()));
+        assert_eq!(parse_query("Hello"), (Mode::All, "hello".into()));
+        assert_eq!(parse_query("   "), (Mode::All, "".into()));
+        assert_eq!(parse_query(">"), (Mode::Actions, "".into()));
+
+        assert!(Mode::Actions.allows(Source::Commands));
+        assert!(!Mode::Actions.allows(Source::Files));
+        assert!(Mode::Sessions.allows(Source::Sessions));
+        assert!(Mode::Sessions.allows(Source::Projects));
+        assert!(!Mode::Sessions.allows(Source::Commands));
+        assert!(Mode::Files.allows(Source::Files));
+        assert!(!Mode::Files.allows(Source::Settings));
+        assert!(Mode::Branches.allows(Source::Branches));
+        assert!(!Mode::Branches.allows(Source::Files));
+        assert!(Mode::Settings.allows(Source::Settings));
+        assert!(!Mode::Settings.allows(Source::Commands));
+        for source in [
+            Source::Commands,
+            Source::Sessions,
+            Source::Projects,
+            Source::Files,
+            Source::Branches,
+            Source::Settings,
+        ] {
+            assert!(Mode::All.allows(source));
+        }
+    }
+
+    #[test]
+    fn rank_entries_filters_scores_and_limits() {
+        let entries = vec![
+            entry("Open settings", "preferences"),
+            entry("Open folder", "workspace"),
+            entry("New session", "start a fresh agent session"),
+        ];
+        let (score, items) = rank_entries(entries.clone(), "open", true, 1);
+        assert_eq!(score, 3);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "Open settings");
+
+        let (score, items) = rank_entries(entries.clone(), "folder", true, 7);
+        assert_eq!(score, 2);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "Open folder");
+
+        let (score, items) = rank_entries(entries.clone(), "", false, 2);
+        assert_eq!(score, 0);
+        assert_eq!(items.len(), 2);
+
+        let (_, items) = rank_entries(entries, "zzz", true, 7);
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn action_entries_use_keymap_resolved_shortcuts() {
+        let default_map = Keymap::default();
+        let default_label = default_map
+            .binding(keybindings::Command::NewSession)
+            .label();
+        let (_, items) = action_entries(&default_map, "", false, 30, "restart", true);
+        let new_session = items
+            .iter()
+            .find(|entry| entry.label == "New session")
+            .unwrap();
+        assert_eq!(
+            new_session.shortcut.as_deref(),
+            Some(default_label.as_str())
+        );
+
+        let overrides = std::collections::BTreeMap::from([(
+            "new-session".to_string(),
+            "Mod+Alt+N".to_string(),
+        )]);
+        let custom = Keymap::from_settings(&overrides, &std::collections::BTreeMap::new());
+        let expected = Binding::parse("Mod+Alt+N").unwrap().label();
+        let (_, items) = action_entries(&custom, "new session", true, 30, "restart", true);
+        let new_session = items
+            .iter()
+            .find(|entry| entry.label == "New session")
+            .unwrap();
+        assert_eq!(new_session.shortcut.as_deref(), Some(expected.as_str()));
+        assert_ne!(
+            new_session.shortcut.as_deref(),
+            Some(default_label.as_str())
+        );
+    }
+
+    #[test]
+    fn action_entries_include_extras_only_when_requested() {
+        let keymap = Keymap::default();
+        let (_, items) = action_entries(&keymap, "", false, 30, "restart", false);
+        assert!(!items.iter().any(|entry| entry.label == "Home"));
+        assert!(!items.iter().any(|entry| entry.label == "Reconnect"));
+
+        let (_, items) = action_entries(&keymap, "", true, 30, "restart", true);
+        assert!(items.iter().any(|entry| entry.label == "Home"));
+        assert!(items.iter().any(|entry| entry.label == "Reconnect"));
+        assert!(items.iter().any(|entry| entry.label == "Toggle theme"));
+        assert!(!items.iter().any(|entry| matches!(
+            &entry.command,
+            PaletteCommand::Key(command) if is_palette_navigation(*command)
+        )));
+    }
+
+    #[test]
+    fn file_paths_display_relative_to_the_workspace() {
+        assert_eq!(
+            display_file_path("/work/project", "/work/project/src/main.rs"),
+            "src/main.rs"
+        );
+        assert_eq!(
+            display_file_path("C:\\work", "C:\\work\\src\\lib.rs"),
+            "src\\lib.rs"
+        );
+        assert_eq!(
+            display_file_path("/work/project", "other/file.rs"),
+            "other/file.rs"
+        );
+    }
+
+    #[test]
+    fn branch_checkout_validation_refuses_dirty_unknown_invalid_and_current() {
+        let clean = rchamber_git::Status {
+            branch: Some("main".into()),
+            ..Default::default()
+        };
+        let known = vec!["main".to_string(), "feature/x".to_string()];
+
+        assert_eq!(validate_checkout(&clean, &known, "feature/x"), Ok(()));
+        assert_eq!(validate_checkout(&clean, &known, " feature/x "), Ok(()));
+        assert_eq!(
+            validate_checkout(&clean, &known, "main"),
+            Err(CheckoutBlock::AlreadyCurrent)
+        );
+        assert_eq!(
+            validate_checkout(&clean, &known, "missing"),
+            Err(CheckoutBlock::UnknownBranch)
+        );
+        assert_eq!(
+            validate_checkout(&clean, &known, ""),
+            Err(CheckoutBlock::Empty)
+        );
+        assert_eq!(
+            validate_checkout(&clean, &known, "-b"),
+            Err(CheckoutBlock::InvalidName)
+        );
+        assert_eq!(
+            validate_checkout(&clean, &known, "bad branch"),
+            Err(CheckoutBlock::InvalidName)
+        );
+        assert_eq!(
+            validate_checkout(&clean, &known, "a..b"),
+            Err(CheckoutBlock::InvalidName)
+        );
+        assert_eq!(
+            validate_checkout(&clean, &known, "bad~1"),
+            Err(CheckoutBlock::InvalidName)
+        );
+
+        let mut dirty = clean.clone();
+        dirty.files.push(rchamber_git::FileStatus {
+            path: "src/main.rs".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            validate_checkout(&dirty, &known, "feature/x"),
+            Err(CheckoutBlock::Dirty)
+        );
+        assert_eq!(
+            validate_checkout(&dirty, &known, "main"),
+            Err(CheckoutBlock::AlreadyCurrent)
+        );
+        assert_eq!(
+            CheckoutBlock::Dirty.message(),
+            "Commit or stash your changes before switching branches."
+        );
     }
 }

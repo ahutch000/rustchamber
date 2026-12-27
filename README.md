@@ -156,34 +156,34 @@ On Debian or Ubuntu:
 
 ```bash
 sudo apt install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
-  libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev \
-  libegl1-mesa-dev libfontconfig1-dev libwayland-dev libx11-dev libxcursor-dev \
-  libxrandr-dev libxi-dev
+  libdbus-1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+  libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev libwayland-dev \
+  libx11-dev libxcursor-dev libxrandr-dev libxi-dev
 ```
 
 On Fedora:
 
 ```bash
 sudo dnf install gcc gcc-c++ make pkgconf-pkg-config libxkbcommon-devel \
-  libxkbcommon-x11-devel libxcb-devel mesa-libGL-devel mesa-libEGL-devel \
-  fontconfig-devel wayland-devel libX11-devel libXcursor-devel libXrandr-devel \
-  libXi-devel
+  libxkbcommon-x11-devel dbus-devel libxcb-devel mesa-libGL-devel \
+  mesa-libEGL-devel fontconfig-devel wayland-devel libX11-devel \
+  libXcursor-devel libXrandr-devel libXi-devel
 ```
 
 On Arch Linux:
 
 ```bash
-sudo pacman -S base-devel pkgconf libxkbcommon libxkbcommon-x11 libxcb mesa \
-  libglvnd fontconfig wayland libx11 libxcursor libxrandr libxi
+sudo pacman -S base-devel pkgconf libxkbcommon libxkbcommon-x11 dbus libxcb \
+  mesa libglvnd fontconfig wayland libx11 libxcursor libxrandr libxi
 ```
 
 On openSUSE:
 
 ```bash
 sudo zypper install gcc gcc-c++ make pkg-config libxkbcommon-devel \
-  libxkbcommon-x11-devel libxcb-devel Mesa-libGL-devel Mesa-libEGL-devel \
-  fontconfig-devel wayland-devel libX11-devel libXcursor-devel libXrandr-devel \
-  libXi-devel
+  libxkbcommon-x11-devel dbus-1-devel libxcb-devel Mesa-libGL-devel \
+  Mesa-libEGL-devel fontconfig-devel wayland-devel libX11-devel \
+  libXcursor-devel libXrandr-devel libXi-devel
 ```
 
 HEIC attachments use `sips` on macOS and fall back to ImageMagick, `heif-convert`, or
@@ -233,13 +233,41 @@ This needs NSIS (`makensis` on `PATH`, or `MAKENSIS=/path/to/makensis`). The out
 - **UI blocks** — agents can draw native tables, charts, forms, choices and progress in a reply with `openui-lang`.
 - **Extensions** — native Lua extensions add panels, status sections, `@` mentions, slash commands, message actions, tool renderers and chat blocks. Build one with `/new-extension`; install links open an approval sheet. **Settings → Extensions** includes a searchable signed store with pinned-key verification, update checks and one-click updates, and folder installs hot-reload when their files change. See [`docs/extensions.md`](docs/extensions.md).
 - **Run commands** — shell code blocks in a finished reply have a Run button and show their output in place.
-- **Changes** — session diff and per-turn diffs with file statistics.
+- **Changes** — a native diff workbench: staged and unstaged worktree diffs with per-hunk and
+  per-line stage, unstage and discard, unified and side-by-side views with syntax highlighting,
+  image before/after previews, binary metadata, notebook changed-cell views, and inline
+  comments that attach to the composer as context. Turn diffs keep using the server
+  `chat.diff`.
+- **Native editor** — Tree-sitter highlighting for Rust, JSON, JavaScript and Python, offline
+  parse diagnostics, go-to-definition (F12, Ctrl/Cmd+click, context menu) with background
+  local-workspace lookup, and configurable format-on-save / Format Document. See
+  **Settings → Editor**.
+- **Viewers as context** — select cells in SQLite, Parquet and spreadsheet viewers or
+  paragraphs/slides/notebook cells in document viewers and attach the selection to chat with
+  provenance (CSV or Markdown, 48 KiB cap). Extensions can read the selection and attach
+  context through the `viewer` capability (`host.selection()` / `host.attach_context()`).
 - **Git** — status, stage, unstage, discard, commit, branches, log, fetch, pull, and push.
 - **Terminal** — a real PTY with tabs, colors, scrollback, alternate screen, and resize.
 - **Appearance** — light and dark theme pairs, bundled Inter, JetBrains Mono, and Instrument
   Serif, plus density, type size, and motion controls.
-- **Command palette and shortcuts** — sessions, commands and settings from `⌘K`; every global shortcut can be searched and rebound in Settings → Shortcuts.
+- **Accessibility** — AccessKit roles, names, and state for screen readers, high contrast
+  (`RCHAMBER_HIGH_CONTRAST=1`), reduced motion (`RCHAMBER_REDUCED_MOTION=1`), visible focus
+  rings, and keyboard paths through onboarding, rail, menus, and settings. See
+  [`docs/accessibility.md`](docs/accessibility.md).
+- **Command palette and shortcuts** — multi-chord bindings (for example `Mod+K Mod+T`) with
+  per-surface keymaps, conflict warnings and per-row resets in **Settings → Shortcuts**. The
+  palette (`Ctrl/Cmd+K`) searches actions (`>`), sessions and projects (`@`), files (`#`),
+  local branches (`:`) and settings (`/`) with the same command handler as shortcuts;
+  branches can be checked out from the palette after clean-tree validation.
 - **Server connections** — a managed local server, saved HTTP endpoints, and SSH hosts that start `opencode serve` remotely and tunnel it over one connection.
+- **Trust & privacy** — **Settings → Trust & Privacy** reports whether saved server passwords
+  and the vault master key live in the OS keychain (Windows Credential Manager, macOS
+  Keychain, Linux Secret Service) or fall back honestly to plaintext. With the vault on,
+  `workspace.json` and `drafts.json` are sealed with AES-256-GCM; unreadable files are
+  quarantined instead of overwritten. Extensions ask for capabilities per project, and agent
+  actions (permissions, extension changes, exec/network/file-write host calls, connections)
+  append to a hash-chained JSONL audit log with `rchamber audit verify`.
+- **Desktop integration** — tray/menu-bar status and close-to-tray (Windows and macOS), a global summon shortcut (or `rchamber --summon` on Linux), desktop notifications with Allow once / Deny / Open for any session, `rchamber://` links, and `--open-session`, `--workspace`, `--summon`, `--new-instance` CLI entry. See [`docs/features/desktop-integration.md`](docs/features/desktop-integration.md).
 
 ![RustChamber chat with session context](docs/screenshots/chat.png)
 
@@ -250,6 +278,88 @@ This needs NSIS (`makensis` on `PATH`, or `MAKENSIS=/path/to/makensis`). The out
 ![RustChamber appearance settings](docs/screenshots/settings.png)
 
 ![RustChamber about window](docs/screenshots/about.png)
+
+### Desktop integration
+
+**Settings → Desktop Integration** collects the OS-level behavior. On Windows and macOS a tray or
+menu-bar icon shows the server connection, whether the active session is working, and any session
+waiting for permission (`!`); its menu opens RustChamber, starts a new session, or quits. Closing
+the window can hide it to the tray while sessions keep running. A validated summon shortcut (for
+example `Ctrl+Alt+K`) shows and focuses the window from any app; Linux desktops bind
+`rchamber --summon` in their own keyboard settings instead.
+
+Desktop notifications report a finished agent turn while RustChamber is in the background,
+minimized, or hidden in the tray, a new permission request on any session, and a lost server
+connection. Permission alerts include **Allow once**, **Deny**, and **Open** actions; they work
+while the window is hidden and never offer a persistent "always" decision. Bodies use the session
+title only, never message content.
+
+The same integration is scriptable from a terminal:
+
+```sh
+rchamber --open-session <id>        # open a session in the running window, or at launch
+rchamber --summon                   # show and focus the running window
+rchamber --new-instance             # start another window as a separate process
+rchamber --workspace <folder>       # start with a project folder (add --new-instance if running)
+rchamber rchamber://session/<id>    # forward a link; extension install links open the review sheet
+```
+
+The first GUI instance owns `instance.json` in the config folder (loopback port plus a private
+token) and receives forwarded links, session opens, and summons; extra windows are independent
+processes with their own connection, caches, tray icon, and notification queue. The Windows
+installer registers `rchamber://` for the current user, macOS declares it in `Info.plist`, and the
+Linux desktop entry advertises `x-scheme-handler/rchamber`. See
+[`docs/features/desktop-integration.md`](docs/features/desktop-integration.md) for the protocol,
+permission tracking, and platform caveats.
+
+### Import and export
+
+**Settings → Import & Export** moves a workspace between machines without manual file
+copying. **Export workspace…** writes a `RustChamber-export-<timestamp>` folder with
+`manifest.json`, `settings.json`, `workspace.json`, `connections.json`, optional
+`drafts.json` and `snippets/*.md`, and a `report.json`. Drafts are opt-in for export too: the
+default bundle omits both `drafts.json` and `new_session_drafts` from `workspace.json`.
+Passwords, the legacy server endpoint/password, the workspace path, and extensions are never
+written; endpoint connections import without a password and never become active or connect
+automatically.
+
+**Import from folder…** scans in the background and previews every add, replace, and skip
+before anything is written. Sources are a RustChamber export bundle, another RustChamber
+config folder, an OpenCode config folder (`opencode.json`/`opencode.jsonc` and snippets), or
+OpenChamber data (best effort). Projects, folders, prompts, hidden providers, and connections
+are additive; missing local project folders, drafts, snippet copies, and appearance
+replacement (theme, accent, fonts, density) are opt-in. Unknown theme ids and invalid or
+conflicting shortcuts are skipped and reported. `opencode.json` is never modified. Before an
+import writes files, it copies the target files to `rustchamber/backups/import-<unix_ms>/` and
+stores a secret-free `report.json` there. The preview is tied to the live local state and the
+plan is recomputed against it immediately before applying, so changes made after the preview
+are never overwritten by a stale snapshot. Imported drafts follow the vault policy: sealed
+installs write `drafts.json` sealed (AES-256-GCM via the OS keychain) and refuse to overwrite a
+sealed or blocked file instead of downgrading it to plaintext. Extensions are excluded;
+reinstall them on the new machine.
+
+The same engine is available without opening a window or contacting a running instance:
+
+```sh
+rchamber import <path>                  # dry-run plan (Add / Replace / Skip + warnings), exit 0
+rchamber import <path> --apply          # back up, write, print the backup path
+rchamber import <path> --apply --replace --include-drafts --copy-snippets --keep-missing
+rchamber import <path> --json           # machine-readable plan; --apply --json prints the result
+rchamber export <dir>                   # writes a new bundle directly into <dir>
+rchamber export <dir> --json
+```
+
+`import` is a dry run unless `--apply` is given; `--merge` keeps the local appearance (default)
+and `--replace` replaces it, and the two are mutually exclusive. `export` creates a missing
+folder or reuses an empty one, and refuses any existing entries (including a prior
+`manifest.json`) so bundles are never overwritten. `--include-drafts` opts in to both
+new-session drafts and unsent chat drafts on import; `rchamber export` always omits drafts
+because it has no drafts flag (use **Settings → Import & Export** with **Include drafts** to
+export them). With `--json`, stdout is pure JSON and errors are `{"error": "..."}`; logs and
+diagnostics stay on stderr. Exit codes are 0 for success, 1 for a failed or refused
+import/export (future versions, corrupt bundles, non-empty export folder, unreadable config,
+blocked vault drafts), and 2 for usage errors. `RCHAMBER_CONFIG_DIR` relocates the config
+folder for portable runs and tests.
 
 ## Connecting to OpenCode
 
@@ -317,6 +427,8 @@ Useful environment variables:
 | `RCHAMBER_OPENCODE_BIN` | Path to the `opencode` binary |
 | `RCHAMBER_WORKSPACE` | Workspace directory for this run |
 | `RCHAMBER_THEME` | `dark`, `light`, or `system` |
+| `RCHAMBER_HIGH_CONTRAST` | `1` enables the high-contrast palette for this run |
+| `RCHAMBER_REDUCED_MOTION` | `1` disables transitions and activity animation |
 | `RCHAMBER_SURFACE` | Open `files`, `git`, `changes`, `terminal`, or `context` |
 | `RCHAMBER_ZONE` | Dock the panel `open` (right) or `bottom` |
 | `RCHAMBER_OPEN_SESSION` | Open a session id at startup |
@@ -377,6 +489,37 @@ JavaScript runtime, a real PTY, and direct control over how diffs and terminal c
 drawn. Extensions keep that promise: they run as sandboxed Lua in their own process and draw
 through the native widget renderer, not an embedded browser.
 
+## Measured numbers
+
+Performance is a contract: a headless harness (`perf_probe`) and an env-gated app probe
+(`RCHAMBER_PERF_REPORT`) publish JSON reports checked against committed budgets in
+[`docs/perf/baseline-linux.json`](docs/perf/baseline-linux.json) by
+`.github/workflows/perf.yml`.
+
+Release-build reference run on Windows 11 (AMD Ryzen 7 5700, 8 cores / 16 threads, 32 GB RAM,
+dark theme). These are local calibration numbers, not CI results:
+
+| Measurement | Result |
+| --- | ---: |
+| Startup inside `RustChamber::new` (`idle`) | 4.0 ms |
+| First UI frame since process start, warm launch (`idle`) | 444.6 ms |
+| UI frame p50 / p95 / max, `idle` | 0.26 / 0.44 / 0.56 ms |
+| UI frame p50 / p95 / max, `transcript-500` | 17.4 / 24.1 / 30.1 ms |
+| UI frame p50 / p95 / max, `transcript-2000` | 67.6 / 83.0 / 104.0 ms |
+| RSS after first frame, `idle` / `transcript-500` / `transcript-2000` | 143.0 / 144.4 / 147.1 MB |
+| RSS at report time, `idle` / `transcript-500` / `transcript-2000` | 165.6 / 200.6 / 284.6 MB |
+| Markdown layout 64 KiB, cold / warm | 54.6 / 3.6 ms |
+| Markdown layout 1 MiB, cold / warm | 662.9 / 62.0 ms |
+| `AppModel::apply`, 10,000 synthetic events | 0.79 ms |
+
+The transcript scenarios inject deterministic fixtures and intentionally re-layout every
+message on every frame (immediate mode, no virtualization), so large-transcript frame times
+expose that full cost. CI runs the headless budgets on Linux and the app probe on Linux
+(xvfb + Mesa software GL), macOS and Windows with memory ceilings and report-only timing.
+Metric definitions, caveats (startup starts in `main()`, first frame is not connected time,
+CI software GPUs are not representative) and the baseline update procedure are in
+[`docs/performance.md`](docs/performance.md).
+
 ## Status
 
 macOS and Linux are the tested targets. Windows x64 builds are published, checked in CI, and
@@ -390,6 +533,15 @@ Known limits:
 - AI session renaming, Mini Chat, and worktree moves are visible in menus but disabled
   until their backends exist.
 - Windows builds check for updates but open the release page instead of installing.
+- On macOS, `rchamber://` links passed as launch arguments open on a cold start, but links clicked
+  while RustChamber is already running arrive as Apple Events that winit 0.30 does not surface;
+  use `rchamber --open-session <id>` there. macOS notification actions use the legacy
+  `NSUserNotificationCenter` path and may not deliver callbacks reliably.
+- Windows toast notifications use notify-rust's default host app id; registering a RustChamber
+  AppUserModelID requires an installer-registered Start Menu shortcut.
+- Extra windows started with `--new-instance` are separate processes; each keeps its own
+  connection, caches, tray icon, and notification queue, so memory and background network use
+  grow per window.
 - An OpenCode CLI must be installed; the app does not bundle it.
 
 ## License

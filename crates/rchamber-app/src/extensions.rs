@@ -153,6 +153,7 @@ pub struct ExtensionHost {
     failed: HashSet<String>,
     watch: HashMap<String, WatchState>,
     context: HostContext,
+    active_project: Option<String>,
     isolation: Isolation,
     worker_command: Option<PathBuf>,
 }
@@ -187,6 +188,7 @@ impl ExtensionHost {
             failed: HashSet::new(),
             watch: HashMap::new(),
             context: HostContext::default(),
+            active_project: None,
             isolation,
             worker_command,
         }
@@ -208,16 +210,34 @@ impl ExtensionHost {
         self.context = context;
     }
 
+    /// Project used to resolve project-scoped capability grants.
+    pub fn set_active_project(&mut self, project: Option<String>) {
+        self.active_project = project;
+    }
+
+    pub fn active_project(&self) -> Option<&str> {
+        self.active_project.as_deref()
+    }
+
     pub fn is_active(&self, id: &str) -> bool {
         self.registry
             .get(id)
             .is_some_and(InstalledExtension::is_active)
     }
 
+    /// Project-aware capability check: global grants cover every project and
+    /// project grants cover only the active project.
     pub fn capability(&self, id: &str, name: &str) -> bool {
         self.registry
             .get(id)
-            .is_some_and(|extension| extension.capability(name))
+            .is_some_and(|extension| extension.capability_in(name, self.active_project.as_deref()))
+    }
+
+    pub fn extension_name(&self, id: &str) -> String {
+        self.registry
+            .get(id)
+            .map(|extension| extension.manifest.name.clone())
+            .unwrap_or_else(|| id.to_string())
     }
 
     pub fn ensure_workers(&mut self) {
@@ -261,7 +281,7 @@ impl ExtensionHost {
                 command,
                 manifest: extension.manifest.clone(),
                 root: extension.root.clone(),
-                grants: extension.grants.clone(),
+                grants: extension.worker_grants(),
                 storage: storage_path.clone(),
                 context: self.context.clone(),
                 event_tx: self.event_tx.clone(),
@@ -297,7 +317,7 @@ impl ExtensionHost {
         spawn_thread(
             extension.manifest.clone(),
             extension.root.clone(),
-            extension.grants.clone(),
+            extension.worker_grants(),
             bridge,
             self.context.clone(),
             self.event_tx.clone(),
@@ -612,6 +632,36 @@ impl ExtensionHost {
         Ok(())
     }
 
+    /// Grant one capability for the given project, or everywhere when `global`.
+    pub fn approve_capability(
+        &mut self,
+        id: &str,
+        capability: &str,
+        project: Option<&str>,
+        global: bool,
+    ) -> Result<(), String> {
+        self.registry
+            .approve_capability(id, capability, project, global)
+            .map_err(|error| error.to_string())?;
+        self.failed.remove(id);
+        self.ensure_workers();
+        Ok(())
+    }
+
+    /// Revoke one global or project-scoped grant.
+    pub fn revoke_capability(
+        &mut self,
+        id: &str,
+        capability: &str,
+        project: Option<&str>,
+    ) -> Result<(), String> {
+        self.registry
+            .revoke_capability(id, capability, project)
+            .map_err(|error| error.to_string())?;
+        self.ensure_workers();
+        Ok(())
+    }
+
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), String> {
         self.registry
             .set_enabled(id, enabled)
@@ -901,6 +951,7 @@ end
             },
             enabled: true,
             grants: Vec::new(),
+            policy: rchamber_trust::CapabilityPolicy::default(),
             installed_at: 0,
             settings: Json::Null,
         };
@@ -934,5 +985,88 @@ end
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].0.id, "old");
         assert_eq!(updates[0].0.version, "1.1.0");
+    }
+
+    #[test]
+    fn capability_checks_follow_the_active_project_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("demo");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("rchamber.json"),
+            serde_json::json!({
+                "id": "demo",
+                "name": "Demo",
+                "version": "1.0.0",
+                "capabilities": ["storage", "exec"],
+                "contributes": { "statusSection": { "title": "Demo" } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(package.join("main.lua"), "function status() return {} end").unwrap();
+        let root = dir.path().join("registry");
+        let mut host = ExtensionHost::in_process(&root);
+        host.install_path(&package).unwrap();
+        host.approve("demo", vec!["storage".into(), "exec".into()])
+            .unwrap();
+        assert!(host.capability("demo", "exec"));
+        host.revoke_capability("demo", "exec", None).unwrap();
+        assert!(!host.capability("demo", "exec"));
+        assert!(!host.is_active("demo"));
+
+        host.approve_capability("demo", "exec", Some("dir:/work/alpha"), false)
+            .unwrap();
+        host.set_active_project(Some("dir:/work/alpha".into()));
+        assert!(host.capability("demo", "exec"));
+        assert!(host.capability("demo", "storage"));
+
+        host.set_active_project(Some("dir:/work/beta".into()));
+        assert!(!host.capability("demo", "exec"));
+        assert!(host.capability("demo", "storage"));
+
+        host.set_active_project(None);
+        assert!(!host.capability("demo", "exec"));
+        host.shutdown();
+    }
+
+    #[test]
+    fn viewer_capability_follows_project_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("viewer");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("rchamber.json"),
+            serde_json::json!({
+                "id": "viewer",
+                "name": "Viewer",
+                "version": "1.0.0",
+                "capabilities": ["viewer"],
+                "contributes": { "statusSection": { "title": "Viewer" } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(package.join("main.lua"), "function status() return {} end").unwrap();
+        let root = dir.path().join("registry");
+        let mut host = ExtensionHost::in_process(&root);
+        host.install_path(&package).unwrap();
+        host.approve("viewer", Vec::new()).unwrap();
+        assert!(!host.is_active("viewer"));
+        assert!(!host.capability("viewer", "viewer"));
+
+        host.approve_capability("viewer", "viewer", Some("dir:/work/alpha"), false)
+            .unwrap();
+        host.set_active_project(Some("dir:/work/alpha".into()));
+        assert!(host.is_active("viewer"));
+        assert!(host.capability("viewer", "viewer"));
+
+        host.set_active_project(Some("dir:/work/beta".into()));
+        assert!(!host.capability("viewer", "viewer"));
+
+        host.approve_capability("viewer", "viewer", None, true)
+            .unwrap();
+        assert!(host.capability("viewer", "viewer"));
+        host.shutdown();
     }
 }

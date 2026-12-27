@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,15 +12,19 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::Instant;
 
 use crate::action::{
-    Action, BackendEvent, Connection, ExecutionState, LaunchConfig, LiveEvent, ToastKind,
-    TrackedProject,
+    Action, BackendEvent, Connection, ExecutionState, GitAppliedOp, GitFileOp, LaunchConfig,
+    LiveEvent, ToastKind, TrackedProject,
 };
-use crate::connections::{ConnectionDraft, ConnectionKind, ConnectionsStore, SavedConnection};
+use crate::connections::{
+    ConnectionDraft, ConnectionKind, ConnectionSecrets, ConnectionsStore, SavedConnection,
+    apply_connection_save, delete_connection_secret, resolve_connection_password, sync_secrets,
+};
 use crate::extensions::{BridgeMessage, ExtensionHost};
 use crate::live;
 use crate::snippets;
 use crate::workspace::paths_match;
 use rchamber_ext::{HostCall, HostContext, SessionContext, WorkerEvent, WorkerRequest};
+use rchamber_trust::{AuditEntry, AuditLog, redact_command, redact_text};
 use serde_json::json;
 
 #[cfg(windows)]
@@ -154,6 +159,7 @@ struct Inner {
     server: Option<ServerHandle>,
     ssh_directory: Option<String>,
     connections: ConnectionsStore,
+    connection_secrets: ConnectionSecrets,
     active: Option<String>,
     subscription: Option<rchamber_api::Subscription>,
     cursors: HashMap<String, Option<String>>,
@@ -176,6 +182,15 @@ struct Inner {
     store: Option<StoreCache>,
     store_busy: HashSet<String>,
     next_extension_watch: Option<Instant>,
+    /// Grant scope key (full project id, or legacy directory path).
+    active_project: Option<String>,
+    /// Canonical directory shown to the user for the active project.
+    active_project_path: Option<String>,
+    viewer_selection: ViewerSnapshot,
+    audit: Option<AuditLog>,
+    audit_enabled: bool,
+    next_capability_request: u64,
+    pending_capability: HashMap<(String, String, String), u64>,
 }
 
 enum Control {
@@ -187,14 +202,36 @@ enum Control {
 impl Inner {
     fn new(config: LaunchConfig, tx: UnboundedSender<BackendEvent>, wake: Wake) -> Self {
         let ssh_directory = config.ssh_directory.clone();
-        Self {
+        let mut connections = ConnectionsStore::load();
+        let mut connection_secrets = ConnectionSecrets::load();
+        let keychain = crate::vault::keychain_store();
+        let secret_report = sync_secrets(&mut connections, &mut connection_secrets, keychain);
+        if secret_report.changed() {
+            if !connections.save() {
+                tracing::warn!("could not save connections after secret migration");
+            }
+            if !connection_secrets.save() {
+                tracing::warn!("could not save connection secret references");
+            }
+        }
+        let audit_enabled = config.audit_enabled;
+        let active_project = config
+            .workspace
+            .clone()
+            .map(|workspace| workspace.trim().to_string())
+            .filter(|workspace| !workspace.is_empty());
+        let active_project_path = active_project.clone();
+        let pending_problem = crate::connections::take_pending_secret_problem();
+        let secret_problem = connection_secrets.load_problem.clone().or(pending_problem);
+        let mut inner = Self {
             tx,
             wake,
             config,
             client: None,
             server: None,
             ssh_directory,
-            connections: ConnectionsStore::load(),
+            connections,
+            connection_secrets,
             active: None,
             subscription: None,
             cursors: HashMap::new(),
@@ -226,7 +263,55 @@ impl Inner {
             store: None,
             store_busy: HashSet::new(),
             next_extension_watch: None,
+            active_project,
+            active_project_path,
+            viewer_selection: ViewerSnapshot::default(),
+            audit: rchamber_trust::default_audit_dir().map(AuditLog::new),
+            audit_enabled,
+            next_capability_request: 1,
+            pending_capability: HashMap::new(),
+        };
+        inner
+            .extensions
+            .set_active_project(inner.active_project.clone());
+        if let Some(problem) = secret_problem {
+            inner.audit(
+                "system",
+                "secrets",
+                problem.clone(),
+                "warning",
+                json!({ "connection_secrets_read_only": inner.connection_secrets.read_only }),
+            );
+            inner.emit(BackendEvent::Toast {
+                kind: ToastKind::Warning,
+                message: problem,
+            });
         }
+        if secret_report.changed() || secret_report.kept_inline > 0 {
+            inner.audit(
+                "system",
+                "secrets",
+                format!(
+                    "Connection password migration: {} moved to the OS keychain, {} kept inline, {} references cleaned up",
+                    secret_report.migrated, secret_report.kept_inline, secret_report.removed_refs
+                ),
+                if secret_report.migrated > 0 {
+                    "migrated"
+                } else if secret_report.kept_inline > 0 {
+                    "fallback"
+                } else {
+                    "cleaned"
+                },
+                json!({
+                    "migrated": secret_report.migrated,
+                    "kept_inline": secret_report.kept_inline,
+                    "removed_refs": secret_report.removed_refs,
+                    "keychain_available": secret_report.keychain_available,
+                    "reason": secret_report.reason,
+                }),
+            );
+        }
+        inner
     }
 
     async fn run(&mut self, mut actions: UnboundedReceiver<Action>) {
@@ -447,8 +532,56 @@ impl Inner {
             }
             return Control::Continue;
         }
+        if let Action::SetActiveProject(project) = &action {
+            self.set_active_project_context(project.clone(), project.clone());
+            return Control::Continue;
+        }
+        if let Action::SetActiveProjectContext { id, directory } = &action {
+            self.set_active_project_context(id.clone(), directory.clone());
+            return Control::Continue;
+        }
+        if let Action::SetAuditEnabled(enabled) = &action {
+            let enabled = *enabled;
+            if enabled != self.audit_enabled {
+                if enabled {
+                    self.audit_enabled = true;
+                    self.audit(
+                        "user",
+                        "audit",
+                        "Audit logging enabled",
+                        "enabled",
+                        json!({}),
+                    );
+                } else {
+                    self.audit(
+                        "user",
+                        "audit",
+                        "Audit logging disabled",
+                        "disabled",
+                        json!({}),
+                    );
+                    self.audit_enabled = false;
+                }
+            }
+            return Control::Continue;
+        }
+        if let Action::SetViewerSelection(selection) = &action {
+            self.viewer_selection.set(selection.clone());
+            return Control::Continue;
+        }
         if let Action::ConnectServer { id } = &action {
             self.connections = ConnectionsStore::load();
+            self.connection_secrets = ConnectionSecrets::load();
+            let keychain = crate::vault::keychain_store();
+            let report = sync_secrets(
+                &mut self.connections,
+                &mut self.connection_secrets,
+                keychain,
+            );
+            if report.changed() {
+                let _ = self.save_connections();
+                let _ = self.save_connection_secrets();
+            }
             let target = id
                 .as_ref()
                 .and_then(|id| self.connections.find(id).cloned());
@@ -483,6 +616,7 @@ impl Inner {
                 return Control::Continue;
             }
             self.connections = ConnectionsStore::load();
+            self.connection_secrets = ConnectionSecrets::load();
             if let Some(id) = draft.id.as_deref()
                 && self.connections.find(id).is_none()
             {
@@ -493,19 +627,88 @@ impl Inner {
                 return Control::Continue;
             }
             let active = self.connections.active_id().map(str::to_string);
+            let previous = draft
+                .id
+                .as_deref()
+                .and_then(|id| self.connections.find(id).cloned());
             let id = self
                 .connections
                 .upsert(draft.clone(), crate::state::now_ms());
+            let keychain = crate::vault::keychain_store();
+            let outcome = apply_connection_save(
+                &mut self.connections,
+                &mut self.connection_secrets,
+                keychain,
+                previous.as_ref(),
+                &id,
+            );
+            let report = &outcome.report;
             if !self.save_connections() {
                 self.connections = ConnectionsStore::load();
+                self.connection_secrets = ConnectionSecrets::load();
                 self.emit_connections();
                 return Control::Continue;
             }
+            if !self.save_connection_secrets() {
+                tracing::warn!(connection = %id, "connection saved but secret references were not");
+            }
             self.emit_connections();
-            self.emit(BackendEvent::Toast {
-                kind: ToastKind::Success,
-                message: "Server connection saved.".into(),
-            });
+            let (saved_name, saved_kind) = self
+                .connections
+                .find(&id)
+                .map(|connection| {
+                    (
+                        connection.display_name(),
+                        if connection.is_ssh() {
+                            "ssh"
+                        } else {
+                            "endpoint"
+                        },
+                    )
+                })
+                .unwrap_or_else(|| (draft.name.clone(), "endpoint"));
+            let password_cleared = outcome.target_changed
+                && self.connections.find(&id).is_some_and(|connection| {
+                    !connection.is_ssh()
+                        && connection.password.is_none()
+                        && self.connection_secrets.find(&id).is_none()
+                });
+            self.audit(
+                "user",
+                "connection",
+                format!("Saved server connection \"{saved_name}\""),
+                "saved",
+                json!({
+                    "connection": id,
+                    "kind": saved_kind,
+                    "target_changed": outcome.target_changed,
+                    "invalidated_account": outcome.invalidated_account,
+                    "passwords_moved_to_keychain": report.migrated,
+                    "passwords_kept_inline": report.kept_inline,
+                }),
+            );
+            if report.kept_inline > 0 {
+                let reason = report
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "the OS keychain is unavailable".into());
+                self.emit(BackendEvent::Toast {
+                    kind: ToastKind::Warning,
+                    message: format!(
+                        "Server connection saved. The password stays in plaintext because {reason}."
+                    ),
+                });
+            } else if password_cleared {
+                self.emit(BackendEvent::Toast {
+                    kind: ToastKind::Warning,
+                    message: "Server connection saved. The endpoint changed, so the saved password was cleared; enter it again.".into(),
+                });
+            } else {
+                self.emit(BackendEvent::Toast {
+                    kind: ToastKind::Success,
+                    message: "Server connection saved.".into(),
+                });
+            }
             let editing_active = active.as_deref() == Some(id.as_str());
             if editing_active && let Some(connection) = self.connections.find(&id).cloned() {
                 self.use_connection(&connection);
@@ -519,16 +722,45 @@ impl Inner {
         }
         if let Action::DeleteConnection { id } = &action {
             self.connections = ConnectionsStore::load();
+            self.connection_secrets = ConnectionSecrets::load();
+            let removed_name = self
+                .connections
+                .find(id)
+                .map(|connection| connection.display_name())
+                .unwrap_or_else(|| id.clone());
             self.connections.remove(id);
+            // Delete the stored secret using the reference's actual account.
+            let deleted_account = delete_connection_secret(
+                &mut self.connection_secrets,
+                crate::vault::keychain_store(),
+                id,
+            );
+            let _ = sync_secrets(
+                &mut self.connections,
+                &mut self.connection_secrets,
+                crate::vault::keychain_store(),
+            );
             if !self.save_connections() {
                 self.connections = ConnectionsStore::load();
+                self.connection_secrets = ConnectionSecrets::load();
                 self.emit_connections();
                 return Control::Continue;
             }
+            let _ = self.save_connection_secrets();
             self.emit_connections();
+            self.audit(
+                "user",
+                "connection",
+                format!("Removed server connection \"{removed_name}\""),
+                "removed",
+                json!({ "connection": id, "deleted_secret_account": deleted_account }),
+            );
             return Control::Continue;
         }
         if let Some(control) = self.handle_extension_action(&action).await {
+            return control;
+        }
+        if let Some(control) = self.handle_git_action(&action) {
             return control;
         }
         let Some(client) = self.client.clone() else {
@@ -537,6 +769,11 @@ impl Inner {
                 Action::Shutdown => return Control::Exit,
                 Action::SetWorkspace(directory) => {
                     self.config.workspace = Some(directory.clone());
+                    self.set_active_project_context(
+                        Some(directory.clone()),
+                        Some(directory.clone()),
+                    );
+                    self.viewer_selection.clear();
                     self.emit(BackendEvent::WorkspaceChanged(directory));
                     return Control::Reconnect;
                 }
@@ -550,7 +787,11 @@ impl Inner {
             }
         };
         match action {
-            Action::SetTrackedProjects(_) => {}
+            Action::SetTrackedProjects(_)
+            | Action::SetActiveProject(_)
+            | Action::SetActiveProjectContext { .. }
+            | Action::SetAuditEnabled(_)
+            | Action::SetViewerSelection(_) => {}
             Action::SelectSession(id) => {
                 self.activate(client, id).await;
             }
@@ -717,12 +958,24 @@ impl Inner {
                     serde_json::json!([])
                 };
                 match client.update_session_permissions(&id, &permissions).await {
-                    Ok(()) => match client.get_session(&id).await {
-                        Ok(session) => {
-                            self.emit(BackendEvent::SessionUpsert(Box::new(session)));
+                    Ok(()) => {
+                        self.audit(
+                            "user",
+                            "permission",
+                            format!(
+                                "Session permissions set to {}",
+                                if allow_all { "allow all" } else { "ask" }
+                            ),
+                            if allow_all { "allowed" } else { "updated" },
+                            json!({ "session": id, "allow_all": allow_all }),
+                        );
+                        match client.get_session(&id).await {
+                            Ok(session) => {
+                                self.emit(BackendEvent::SessionUpsert(Box::new(session)));
+                            }
+                            Err(err) => self.error("Could not reload session", err),
                         }
-                        Err(err) => self.error("Could not reload session", err),
-                    },
+                    }
                     Err(err) => self.error("Could not change permissions", err),
                 }
             }
@@ -820,18 +1073,45 @@ impl Inner {
                 session_id,
                 request_id,
                 decision,
-            } => match client
-                .reply_permission(&session_id, &request_id, &decision, None)
-                .await
-            {
-                Ok(()) => {
-                    self.emit(BackendEvent::Live(LiveEvent::PermissionReplied {
-                        session_id,
-                        request_id,
-                    }));
+            } => {
+                let decision_label = match decision.as_str() {
+                    "once" | "always" => "approved",
+                    "reject" => "denied",
+                    _ => "answered",
+                };
+                match client
+                    .reply_permission(&session_id, &request_id, &decision, None)
+                    .await
+                {
+                    Ok(()) => {
+                        self.audit(
+                            "user",
+                            "permission",
+                            format!("Permission {decision_label} for {request_id}"),
+                            decision_label,
+                            json!({
+                                "session": session_id,
+                                "request_id": request_id,
+                                "reply": decision,
+                            }),
+                        );
+                        self.emit(BackendEvent::Live(LiveEvent::PermissionReplied {
+                            session_id,
+                            request_id,
+                        }));
+                    }
+                    Err(err) => {
+                        self.audit(
+                            "user",
+                            "permission",
+                            format!("Permission reply failed for {request_id}"),
+                            "failed",
+                            json!({ "session": session_id, "request_id": request_id }),
+                        );
+                        self.error("Could not answer permission", err);
+                    }
                 }
-                Err(err) => self.error("Could not answer permission", err),
-            },
+            }
             Action::ReplyForm {
                 session_id,
                 form_id,
@@ -865,6 +1145,8 @@ impl Inner {
                     return Control::Continue;
                 }
                 self.config.workspace = Some(directory.clone());
+                self.set_active_project_context(Some(directory.clone()), Some(directory.clone()));
+                self.viewer_selection.clear();
                 let mut next = client.clone();
                 next.set_directory(Some(directory.clone()));
                 self.client = Some(next.clone());
@@ -938,6 +1220,9 @@ impl Inner {
             | Action::InstallExtension { .. }
             | Action::InstallExtensionUrl { .. }
             | Action::ApproveExtension { .. }
+            | Action::ApproveExtensionCapability { .. }
+            | Action::DenyExtensionCapability { .. }
+            | Action::RevokeExtensionGrant { .. }
             | Action::SetExtensionEnabled { .. }
             | Action::RemoveExtension(_)
             | Action::ReloadExtension(_)
@@ -951,10 +1236,226 @@ impl Inner {
             | Action::InstallStoreExtension { .. }
             | Action::UpdateStoreExtension { .. }
             | Action::SetExtensionAppearance { .. } => {}
+            Action::GitRefresh { .. }
+            | Action::GitApplyHunk { .. }
+            | Action::GitApplyLines { .. }
+            | Action::GitApplyPatch { .. }
+            | Action::GitFileAction { .. }
+            | Action::GitBlob { .. } => {}
             Action::Reconnect => return Control::Reconnect,
             Action::Shutdown => return Control::Exit,
         }
         Control::Continue
+    }
+
+    fn handle_git_action(&mut self, action: &Action) -> Option<Control> {
+        match action {
+            Action::GitRefresh {
+                workspace,
+                request_id,
+            } => {
+                let workspace = workspace.clone();
+                let request_id = *request_id;
+                let fallback_workspace = workspace.clone();
+                self.spawn_git(move || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        git_load_events(&workspace, request_id)
+                    }))
+                    .unwrap_or_else(|_| {
+                        vec![BackendEvent::GitLoaded {
+                            workspace: fallback_workspace,
+                            request_id,
+                            root: None,
+                            snapshot: Err("The changes list could not be loaded.".into()),
+                        }]
+                    })
+                });
+                Some(Control::Continue)
+            }
+            Action::GitApplyHunk {
+                workspace,
+                request_id,
+                file,
+                patch,
+                reverse,
+            } => {
+                let workspace = workspace.clone();
+                let request_id = *request_id;
+                let file = file.clone();
+                let patch = patch.clone();
+                let reverse = *reverse;
+                let fallback = (workspace.clone(), request_id, file.clone());
+                self.spawn_git(move || {
+                    let operation = GitAppliedOp::Hunk { reverse };
+                    let fallback_operation = operation.clone();
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        git_apply_events(&workspace, request_id, &file, operation, |root| {
+                            rchamber_git::apply_cached(root, &patch, reverse)
+                        })
+                    }))
+                    .unwrap_or_else(|_| {
+                        vec![BackendEvent::GitApplied {
+                            workspace: fallback.0,
+                            request_id: fallback.1,
+                            file: fallback.2,
+                            operation: fallback_operation,
+                            error: Some("The hunk could not be applied.".into()),
+                            snapshot: None,
+                        }]
+                    })
+                });
+                Some(Control::Continue)
+            }
+            Action::GitApplyLines {
+                workspace,
+                request_id,
+                file,
+                patch,
+                reverse,
+            } => {
+                let workspace = workspace.clone();
+                let request_id = *request_id;
+                let file = file.clone();
+                let patch = patch.clone();
+                let reverse = *reverse;
+                let fallback = (workspace.clone(), request_id, file.clone());
+                self.spawn_git(move || {
+                    let operation = GitAppliedOp::Lines { reverse };
+                    let fallback_operation = operation.clone();
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        git_apply_events(&workspace, request_id, &file, operation, |root| {
+                            rchamber_git::apply_cached(root, &patch, reverse)
+                        })
+                    }))
+                    .unwrap_or_else(|_| {
+                        vec![BackendEvent::GitApplied {
+                            workspace: fallback.0,
+                            request_id: fallback.1,
+                            file: fallback.2,
+                            operation: fallback_operation,
+                            error: Some("The selected lines could not be applied.".into()),
+                            snapshot: None,
+                        }]
+                    })
+                });
+                Some(Control::Continue)
+            }
+            Action::GitApplyPatch {
+                workspace,
+                request_id,
+                file,
+                patch,
+                reverse,
+            } => {
+                let workspace = workspace.clone();
+                let request_id = *request_id;
+                let file = file.clone();
+                let patch = patch.clone();
+                let reverse = *reverse;
+                let fallback = (workspace.clone(), request_id, file.clone());
+                self.spawn_git(move || {
+                    let operation = GitAppliedOp::Patch { reverse };
+                    let fallback_operation = operation.clone();
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        git_apply_events(&workspace, request_id, &file, operation, |root| {
+                            rchamber_git::apply_cached(root, &patch, reverse)
+                        })
+                    }))
+                    .unwrap_or_else(|_| {
+                        vec![BackendEvent::GitApplied {
+                            workspace: fallback.0,
+                            request_id: fallback.1,
+                            file: fallback.2,
+                            operation: fallback_operation,
+                            error: Some("The change could not be applied.".into()),
+                            snapshot: None,
+                        }]
+                    })
+                });
+                Some(Control::Continue)
+            }
+            Action::GitFileAction {
+                workspace,
+                request_id,
+                paths,
+                operation,
+            } => {
+                let workspace = workspace.clone();
+                let request_id = *request_id;
+                let paths = paths.clone();
+                let operation = *operation;
+                let fallback_workspace = workspace.clone();
+                self.spawn_git(move || {
+                    let fallback_label = if paths.len() == 1 {
+                        paths[0].clone()
+                    } else {
+                        format!("{} files", paths.len())
+                    };
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        git_file_events(&workspace, request_id, &paths, operation)
+                    }))
+                    .unwrap_or_else(|_| {
+                        vec![BackendEvent::GitApplied {
+                            workspace: fallback_workspace,
+                            request_id,
+                            file: fallback_label,
+                            operation: GitAppliedOp::File(operation),
+                            error: Some("The file operation could not be completed.".into()),
+                            snapshot: None,
+                        }]
+                    })
+                });
+                Some(Control::Continue)
+            }
+            Action::GitBlob {
+                workspace,
+                request_id,
+                spec,
+            } => {
+                let workspace = workspace.clone();
+                let request_id = *request_id;
+                let spec = spec.clone();
+                let fallback = (workspace.clone(), spec.clone());
+                self.spawn_git(move || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        git_blob_events(&workspace, request_id, &spec)
+                    }))
+                    .unwrap_or_else(|_| {
+                        vec![BackendEvent::GitBlobLoaded {
+                            workspace: fallback.0,
+                            request_id,
+                            spec: fallback.1,
+                            result: Err("The file could not be read.".into()),
+                        }]
+                    })
+                });
+                Some(Control::Continue)
+            }
+            _ => None,
+        }
+    }
+
+    /// Runs a blocking git task off the actor loop so refreshes never delay chat
+    /// traffic, then forwards its events and wakes the UI once.
+    fn spawn_git<F>(&self, task: F)
+    where
+        F: FnOnce() -> Vec<BackendEvent> + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        tokio::spawn(async move {
+            let events = match tokio::task::spawn_blocking(task).await {
+                Ok(events) => events,
+                Err(error) => vec![BackendEvent::Toast {
+                    kind: ToastKind::Error,
+                    message: format!("A native Git task failed: {error}"),
+                }],
+            };
+            for event in events {
+                let _ = tx.send(event);
+            }
+            wake();
+        });
     }
 
     async fn handle_extension_action(&mut self, action: &Action) -> Option<Control> {
@@ -971,55 +1472,263 @@ impl Inner {
                 };
                 match result {
                     Ok(extension) => {
+                        let name = extension.manifest.name.clone();
+                        let id = extension.manifest.id.clone();
                         self.emit(BackendEvent::Extensions(self.extensions.catalog()));
                         self.emit(BackendEvent::ExtensionInstalled {
-                            extension_id: extension.manifest.id.clone(),
+                            extension_id: id.clone(),
                         });
                         self.emit(BackendEvent::Toast {
                             kind: ToastKind::Success,
-                            message: format!(
-                                "Added {}. Review its permissions to turn it on.",
-                                extension.manifest.name
-                            ),
+                            message: format!("Added {name}. Review its permissions to turn it on."),
                         });
+                        self.audit(
+                            "user",
+                            "extension",
+                            format!("Installed extension {name} ({id}) from a folder or archive"),
+                            "installed",
+                            json!({"extension": id, "version": extension.manifest.version}),
+                        );
                         self.sync_extension_context();
                     }
-                    Err(error) => self.emit(BackendEvent::Toast {
-                        kind: ToastKind::Error,
-                        message: format!("Could not add the extension: {error}"),
-                    }),
+                    Err(error) => {
+                        self.audit(
+                            "user",
+                            "extension",
+                            format!("Extension install failed: {error}"),
+                            "failed",
+                            json!({"source": "path"}),
+                        );
+                        self.emit(BackendEvent::Toast {
+                            kind: ToastKind::Error,
+                            message: format!("Could not add the extension: {error}"),
+                        });
+                    }
                 }
                 Some(Control::Continue)
             }
             Action::InstallExtensionUrl { url } => {
                 match self.install_extension_from_url(url).await {
                     Ok(extension) => {
+                        let name = extension.manifest.name.clone();
+                        let id = extension.manifest.id.clone();
                         self.emit(BackendEvent::Extensions(self.extensions.catalog()));
                         self.emit(BackendEvent::ExtensionInstalled {
-                            extension_id: extension.manifest.id.clone(),
+                            extension_id: id.clone(),
                         });
                         self.emit(BackendEvent::Toast {
                             kind: ToastKind::Success,
-                            message: format!(
-                                "Added {}. Review its permissions to turn it on.",
-                                extension.manifest.name
-                            ),
+                            message: format!("Added {name}. Review its permissions to turn it on."),
                         });
+                        self.audit(
+                            "user",
+                            "extension",
+                            format!("Installed extension {name} ({id}) from {}", audit_origin(url)),
+                            "installed",
+                            json!({"extension": id, "version": extension.manifest.version, "origin": audit_origin(url)}),
+                        );
                         self.sync_extension_context();
                     }
-                    Err(error) => self.emit(BackendEvent::Toast {
-                        kind: ToastKind::Error,
-                        message: format!("Could not add the extension: {error}"),
-                    }),
+                    Err(error) => {
+                        self.audit(
+                            "user",
+                            "extension",
+                            format!("Extension install failed: {error}"),
+                            "failed",
+                            json!({"origin": audit_origin(url)}),
+                        );
+                        self.emit(BackendEvent::Toast {
+                            kind: ToastKind::Error,
+                            message: format!("Could not add the extension: {error}"),
+                        });
+                    }
                 }
                 Some(Control::Continue)
             }
             Action::ApproveExtension { id, grants } => {
                 match self.extensions.approve(id, grants.clone()) {
                     Ok(()) => {
+                        let name = self.extension_name(id);
+                        self.pending_capability
+                            .retain(|(extension, _, _), _| extension != id);
                         self.emit(BackendEvent::Extensions(self.extensions.catalog()));
                         self.sync_extension_context();
                         self.refresh_extension_status();
+                        self.audit(
+                            "user",
+                            "extension",
+                            format!(
+                                "Approved {name} permissions for every project: {}",
+                                grants.join(", ")
+                            ),
+                            "approved",
+                            json!({"extension": id, "grants": grants}),
+                        );
+                    }
+                    Err(error) => self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: error,
+                    }),
+                }
+                Some(Control::Continue)
+            }
+            Action::ApproveExtensionCapability {
+                extension_id,
+                capability,
+                project,
+                global,
+            } => {
+                let canonical = rchamber_trust::canonical_capability(capability);
+                let capability = canonical.as_str();
+                let project_scope = if *global {
+                    String::new()
+                } else {
+                    self.resolve_project_scope(project)
+                };
+                let project_display = if *global {
+                    String::new()
+                } else {
+                    self.project_display_for(&project_scope)
+                };
+                let scope_project =
+                    (!*global && !project_scope.is_empty()).then_some(project_scope.as_str());
+                match self.extensions.approve_capability(
+                    extension_id,
+                    capability,
+                    scope_project,
+                    *global,
+                ) {
+                    Ok(()) => {
+                        if *global {
+                            self.pending_capability
+                                .retain(|(extension, granted, _), _| {
+                                    !(extension == extension_id && granted == capability)
+                                });
+                        } else {
+                            self.pending_capability.remove(&(
+                                extension_id.clone(),
+                                capability.to_string(),
+                                project_scope.clone(),
+                            ));
+                        }
+                        let name = self.extension_name(extension_id);
+                        let label = rchamber_ext::capability_label(capability);
+                        let scope = if *global {
+                            "all projects".to_string()
+                        } else {
+                            format!("project {project_display}")
+                        };
+                        self.emit(BackendEvent::Toast {
+                            kind: ToastKind::Success,
+                            message: format!("Allowed \"{label}\" for {name} in {scope}."),
+                        });
+                        self.audit(
+                            "user",
+                            "capability",
+                            format!("Allowed \"{capability}\" for {name} in {scope}"),
+                            "allowed",
+                            json!({
+                                "extension": extension_id,
+                                "capability": capability,
+                                "label": label,
+                                "project": if *global || project_display.is_empty() { serde_json::Value::Null } else { json!(project_display) },
+                                "project_id": if *global || project_scope.is_empty() { serde_json::Value::Null } else { json!(project_scope) },
+                                "scope": if *global { "global" } else { "project" },
+                            }),
+                        );
+                        self.emit(BackendEvent::Extensions(self.extensions.catalog()));
+                        self.sync_extension_context();
+                        self.refresh_extension_status();
+                    }
+                    Err(error) => self.emit(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: format!("Could not allow the capability: {error}"),
+                    }),
+                }
+                Some(Control::Continue)
+            }
+            Action::DenyExtensionCapability {
+                extension_id,
+                capability,
+                project,
+            } => {
+                let canonical = rchamber_trust::canonical_capability(capability);
+                let capability = canonical.as_str();
+                let project_scope = self.resolve_project_scope(project);
+                let project_display = self.project_display_for(&project_scope);
+                // Keep the pending key so repeated calls stay silently blocked
+                // until the extension is approved, reloaded or re-enabled.
+                let name = self.extension_name(extension_id);
+                let label = rchamber_ext::capability_label(capability);
+                self.emit(BackendEvent::Toast {
+                    kind: ToastKind::Info,
+                    message: format!("Not now: \"{label}\" stays blocked for {name}."),
+                });
+                self.audit(
+                    "user",
+                    "capability",
+                    format!(
+                        "Denied \"{capability}\" for {name} in {}",
+                        if project_display.is_empty() {
+                            "no project".to_string()
+                        } else {
+                            format!("project {project_display}")
+                        }
+                    ),
+                    "denied",
+                    json!({
+                        "extension": extension_id,
+                        "capability": capability,
+                        "project": if project_display.is_empty() { serde_json::Value::Null } else { json!(project_display) },
+                        "project_id": if project_scope.is_empty() { serde_json::Value::Null } else { json!(project_scope) },
+                    }),
+                );
+                Some(Control::Continue)
+            }
+            Action::RevokeExtensionGrant {
+                extension_id,
+                capability,
+                project,
+            } => {
+                let canonical = rchamber_trust::canonical_capability(capability);
+                let capability = canonical.as_str();
+                let project_scope = project
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|project| !project.is_empty())
+                    .map(|project| self.resolve_project_scope(project));
+                let project_display = project_scope
+                    .as_deref()
+                    .map(|scope| self.project_display_for(scope));
+                match self.extensions.revoke_capability(
+                    extension_id,
+                    capability,
+                    project_scope.as_deref(),
+                ) {
+                    Ok(()) => {
+                        let name = self.extension_name(extension_id);
+                        self.emit(BackendEvent::Extensions(self.extensions.catalog()));
+                        self.sync_extension_context();
+                        self.refresh_extension_status();
+                        self.emit(BackendEvent::Toast {
+                            kind: ToastKind::Info,
+                            message: format!("Revoked \"{capability}\" from {name}."),
+                        });
+                        self.audit(
+                            "user",
+                            "capability",
+                            format!(
+                                "Revoked \"{capability}\" from {name} for {}",
+                                project_display.as_deref().unwrap_or("all projects")
+                            ),
+                            "revoked",
+                            json!({
+                                "extension": extension_id,
+                                "capability": capability,
+                                "project": project_display,
+                                "project_id": project_scope,
+                            }),
+                        );
                     }
                     Err(error) => self.emit(BackendEvent::Toast {
                         kind: ToastKind::Error,
@@ -1031,9 +1740,24 @@ impl Inner {
             Action::SetExtensionEnabled { id, enabled } => {
                 match self.extensions.set_enabled(id, *enabled) {
                     Ok(()) => {
+                        if !*enabled {
+                            self.pending_capability
+                                .retain(|(extension, _, _), _| extension != id);
+                        }
+                        let name = self.extension_name(id);
                         self.emit(BackendEvent::Extensions(self.extensions.catalog()));
                         self.sync_extension_context();
                         self.refresh_extension_status();
+                        self.audit(
+                            "user",
+                            "extension",
+                            format!(
+                                "{} extension {name} ({id})",
+                                if *enabled { "Enabled" } else { "Disabled" }
+                            ),
+                            if *enabled { "enabled" } else { "disabled" },
+                            json!({"extension": id}),
+                        );
                     }
                     Err(error) => self.emit(BackendEvent::Toast {
                         kind: ToastKind::Error,
@@ -1043,13 +1767,23 @@ impl Inner {
                 Some(Control::Continue)
             }
             Action::RemoveExtension(id) => {
+                let name = self.extension_name(id);
                 match self.extensions.remove(id) {
                     Ok(()) => {
+                        self.pending_capability
+                            .retain(|(extension, _, _), _| extension != id);
                         self.emit(BackendEvent::Extensions(self.extensions.catalog()));
                         self.emit(BackendEvent::Toast {
                             kind: ToastKind::Info,
                             message: "Extension removed".into(),
                         });
+                        self.audit(
+                            "user",
+                            "extension",
+                            format!("Removed extension {name} ({id})"),
+                            "removed",
+                            json!({"extension": id}),
+                        );
                         self.sync_extension_context();
                     }
                     Err(error) => self.emit(BackendEvent::Toast {
@@ -1062,9 +1796,19 @@ impl Inner {
             Action::ReloadExtension(id) => {
                 match self.extensions.reload(id) {
                     Ok(()) => {
+                        self.pending_capability
+                            .retain(|(extension, _, _), _| extension != id);
+                        let name = self.extension_name(id);
                         self.emit(BackendEvent::Extensions(self.extensions.catalog()));
                         self.sync_extension_context();
                         self.refresh_extension_status();
+                        self.audit(
+                            "user",
+                            "extension",
+                            format!("Reloaded extension {name} ({id})"),
+                            "reloaded",
+                            json!({"extension": id}),
+                        );
                     }
                     Err(error) => self.emit(BackendEvent::Toast {
                         kind: ToastKind::Error,
@@ -1238,6 +1982,23 @@ impl Inner {
             Ok(extension) => {
                 self.emit(BackendEvent::Extensions(self.extensions.catalog()));
                 self.sync_extension_context();
+                self.audit(
+                    "user",
+                    "extension",
+                    format!(
+                        "{} extension {} ({}) to v{} from the store",
+                        if update { "Updated" } else { "Installed" },
+                        extension.manifest.name,
+                        extension.manifest.id,
+                        extension.manifest.version
+                    ),
+                    if update { "updated" } else { "installed" },
+                    json!({
+                        "extension": extension.manifest.id,
+                        "version": extension.manifest.version,
+                        "source": "store",
+                    }),
+                );
                 if update {
                     self.emit(BackendEvent::Toast {
                         kind: ToastKind::Success,
@@ -1352,6 +2113,13 @@ impl Inner {
                     .unwrap_or_else(|| id.clone());
                 match result {
                     Ok(()) => {
+                        self.audit(
+                            "system",
+                            "extension",
+                            format!("Reloaded {name} ({id}) after a folder change"),
+                            "reloaded",
+                            json!({ "extension": id, "auto": true }),
+                        );
                         let has_panel = self.extensions.catalog().into_iter().any(|extension| {
                             extension.manifest.id == id
                                 && extension.is_active()
@@ -1365,10 +2133,19 @@ impl Inner {
                             message: format!("Reloaded {name} after a folder change."),
                         });
                     }
-                    Err(error) => self.emit(BackendEvent::Toast {
-                        kind: ToastKind::Error,
-                        message: format!("Could not reload {name}: {error}"),
-                    }),
+                    Err(error) => {
+                        self.audit(
+                            "system",
+                            "extension",
+                            format!("Could not reload {name} ({id}): {error}"),
+                            "failed",
+                            json!({ "extension": id, "auto": true }),
+                        );
+                        self.emit(BackendEvent::Toast {
+                            kind: ToastKind::Error,
+                            message: format!("Could not reload {name}: {error}"),
+                        });
+                    }
                 }
             }
             self.sync_extension_context();
@@ -1535,6 +2312,11 @@ impl Inner {
             reply.send(Err("the extension is no longer active".into()));
             return;
         }
+        if let Err(message) = self.gate_host_call(&extension_id, &call) {
+            tracing::debug!(extension = %extension_id, %message, "host call denied pending capability approval");
+            reply.send(Err(message));
+            return;
+        }
         if runs_off_loop(&call) {
             let env = self.host_env();
             tokio::spawn(async move {
@@ -1553,6 +2335,7 @@ impl Inner {
 
     async fn host_call_inline(&mut self, call: HostCall) -> Result<serde_json::Value, String> {
         match call {
+            HostCall::ViewerSelection => Ok(self.viewer_selection.get()),
             HostCall::SessionOpen { id } => {
                 self.emit(BackendEvent::ExtensionOpenSession(id));
                 Ok(json!({}))
@@ -1591,7 +2374,25 @@ impl Inner {
 
     async fn host_effect(&mut self, extension_id: &str, effect: rchamber_ext::HostEffect) {
         use rchamber_ext::HostEffect;
-        let allows = |capability: &str| self.extensions.capability(extension_id, capability);
+        // Defense in depth for anything received from a worker: bound sizes and
+        // validate URLs before a capability prompt can even be shown.
+        if let Err(reason) = validate_effect(&effect) {
+            tracing::warn!(extension = %extension_id, %reason, "dropped invalid extension effect");
+            let name = self.extension_name(extension_id);
+            self.audit(
+                "agent",
+                "extension_effect",
+                format!("{name}: dropped invalid effect"),
+                "denied",
+                json!({ "reason": reason }),
+            );
+            return;
+        }
+        if let Some((capability, action, details)) = host_effect_gate(&effect)
+            && !self.gate_effect(extension_id, capability, &action, details)
+        {
+            return;
+        }
         match effect {
             HostEffect::Toast { kind, message } => {
                 let kind = match kind.as_str() {
@@ -1603,9 +2404,6 @@ impl Inner {
                 self.emit(BackendEvent::Toast { kind, message });
             }
             HostEffect::Compose { text, send } => {
-                if send && !allows("prompt") {
-                    return;
-                }
                 if send {
                     if let (Some(client), Some(session)) =
                         (self.client.clone(), self.active.clone())
@@ -1618,9 +2416,6 @@ impl Inner {
                 }
             }
             HostEffect::Prompt { text, send } => {
-                if !allows("prompt") {
-                    return;
-                }
                 if send {
                     if let (Some(client), Some(session)) =
                         (self.client.clone(), self.active.clone())
@@ -1637,17 +2432,12 @@ impl Inner {
                 id,
                 title,
                 url,
-            } => {
-                if !allows("prompt") {
-                    return;
-                }
-                self.emit(BackendEvent::ExtensionAttach {
-                    provider_id,
-                    id,
-                    title,
-                    url,
-                })
-            }
+            } => self.emit(BackendEvent::ExtensionAttach {
+                provider_id,
+                id,
+                title,
+                url,
+            }),
             HostEffect::SetBadge { count } => {
                 self.emit(BackendEvent::ExtensionBadge {
                     id: extension_id.to_string(),
@@ -1655,34 +2445,33 @@ impl Inner {
                 });
             }
             HostEffect::Answer { text } => {
-                if !allows("prompt") {
-                    return;
-                }
                 if let (Some(client), Some(session)) = (self.client.clone(), self.active.clone()) {
                     self.send_prompt(&client, &session, &text, &[], "steer")
                         .await;
                 }
             }
             HostEffect::OpenUrl { url } => {
-                if !allows("prompt") {
-                    return;
-                }
                 self.emit(BackendEvent::ExtensionOpenUrl(url));
             }
             HostEffect::Notify { title, body } => {
-                if !allows("notifications") {
-                    return;
-                }
                 self.emit(BackendEvent::Toast {
                     kind: ToastKind::Info,
                     message: format!("{title}: {body}"),
                 });
             }
             HostEffect::Clipboard(text) => {
-                if !allows("clipboard") {
-                    return;
-                }
                 self.emit(BackendEvent::ExtensionClipboard(text));
+            }
+            HostEffect::ContextAttachment {
+                text,
+                name,
+                description,
+            } => {
+                self.emit(BackendEvent::ExtensionContextAttachment {
+                    text,
+                    name,
+                    description,
+                });
             }
         }
     }
@@ -2085,6 +2874,18 @@ impl Inner {
                 );
             }
             LiveEvent::PermissionAsked(request) => {
+                self.audit(
+                    "agent",
+                    "permission",
+                    format!("Permission requested for {}", request.action),
+                    "asked",
+                    json!({
+                        "request_id": request.id,
+                        "action": request.action,
+                        "resources": request.resources.len(),
+                        "session": request.session_id,
+                    }),
+                );
                 self.sync_extension_context();
                 self.extensions.broadcast_event(
                     "permission.asked",
@@ -2339,7 +3140,11 @@ impl Inner {
             ConnectionKind::Endpoint => {
                 self.config.ssh = None;
                 self.config.endpoint = Some(connection.endpoint.clone());
-                self.config.password = connection.password.clone();
+                self.config.password = resolve_connection_password(
+                    connection,
+                    &self.connection_secrets,
+                    crate::vault::keychain_store(),
+                );
                 self.ssh_directory = None;
             }
         }
@@ -2363,6 +3168,185 @@ impl Inner {
         true
     }
 
+    fn save_connection_secrets(&self) -> bool {
+        if !self.connection_secrets.save() {
+            self.emit(BackendEvent::Toast {
+                kind: ToastKind::Error,
+                message: "Could not save connection secret references.".into(),
+            });
+            return false;
+        }
+        true
+    }
+
+    /// Append one audit record when audit logging is enabled. Failures are
+    /// logged and never stop the action that triggered them.
+    fn audit(
+        &self,
+        actor: &str,
+        kind: &str,
+        summary: impl Into<String>,
+        decision: &str,
+        details: serde_json::Value,
+    ) {
+        if !self.audit_enabled {
+            return;
+        }
+        let Some(log) = &self.audit else {
+            return;
+        };
+        let summary = redact_text(&summary.into());
+        let entry = AuditEntry::new(kind, actor, summary, decision)
+            .project(self.active_project_path.clone().unwrap_or_default())
+            .session(self.active.clone().unwrap_or_default())
+            .details(details);
+        if let Err(error) = log.append(entry) {
+            tracing::warn!(%error, "could not append audit record");
+        }
+    }
+
+    fn extension_name(&self, id: &str) -> String {
+        self.extensions.extension_name(id)
+    }
+
+    fn project_label(&self) -> String {
+        match &self.active_project_path {
+            Some(project) => project.clone(),
+            None => "no project open".to_string(),
+        }
+    }
+
+    /// Update the active project scope key (full project id) and the directory
+    /// shown to the user. Switching projects also updates extension gating.
+    fn set_active_project_context(&mut self, id: Option<String>, directory: Option<String>) {
+        let changed = apply_active_project(
+            &mut self.active_project,
+            &mut self.active_project_path,
+            &mut self.extensions,
+            id,
+            directory,
+        );
+        if changed {
+            self.sync_extension_context();
+        }
+    }
+
+    /// Map an approval/denial `project` argument back to the grant scope key.
+    /// Accepts either the scope key (full project id) or the display directory
+    /// of the active project, so older UI code sending the prompt's displayed
+    /// path still targets the right policy bucket.
+    fn resolve_project_scope(&self, project: &str) -> String {
+        resolve_project_scope_for(
+            self.active_project.as_deref(),
+            self.active_project_path.as_deref(),
+            project,
+        )
+    }
+
+    fn project_display_for(&self, scope_key: &str) -> String {
+        project_display_for_scope(
+            self.active_project.as_deref(),
+            self.active_project_path.as_deref(),
+            scope_key,
+        )
+    }
+
+    /// Ask the user for one capability the extension needs in the active
+    /// project. Repeated calls while a prompt is already pending reuse it.
+    fn request_capability(&mut self, extension_id: &str, capability: &str) -> u64 {
+        let capability = rchamber_trust::canonical_capability(capability);
+        let capability = capability.as_str();
+        let project_scope = self.active_project.clone().unwrap_or_default();
+        let project_display = self.active_project_path.clone().unwrap_or_default();
+        let key = (
+            extension_id.to_string(),
+            capability.to_string(),
+            project_scope.clone(),
+        );
+        if let Some(request_id) = self.pending_capability.get(&key) {
+            return *request_id;
+        }
+        let request_id = self.next_capability_request;
+        self.next_capability_request = self.next_capability_request.wrapping_add(1).max(1);
+        self.pending_capability.insert(key, request_id);
+        let name = self.extension_name(extension_id);
+        let label = rchamber_ext::capability_label(capability);
+        self.audit(
+            "agent",
+            "capability_request",
+            format!(
+                "{name} asked for permission to {} in {}",
+                label.to_lowercase(),
+                self.project_label()
+            ),
+            "prompted",
+            json!({
+                "extension": extension_id,
+                "capability": capability,
+                "label": label,
+                "project": if project_display.is_empty() { serde_json::Value::Null } else { json!(project_display) },
+                "project_id": if project_scope.is_empty() { serde_json::Value::Null } else { json!(project_scope) },
+                "request_id": request_id,
+            }),
+        );
+        self.emit(BackendEvent::CapabilityRequest {
+            extension_id: extension_id.to_string(),
+            capability: capability.to_string(),
+            project: project_display,
+            project_id: project_scope,
+            request_id,
+        });
+        request_id
+    }
+
+    /// Enforce project-aware capability policy for a host call before it runs.
+    fn gate_host_call(&mut self, extension_id: &str, call: &HostCall) -> Result<(), String> {
+        validate_host_call(call)?;
+        let Some((capability, summary, details, audited)) = host_call_gate(call)? else {
+            return Ok(());
+        };
+        if self.extensions.capability(extension_id, &capability) {
+            if audited {
+                let name = self.extension_name(extension_id);
+                self.audit(
+                    "agent",
+                    "host_call",
+                    format!("{name}: {summary}"),
+                    "allowed",
+                    details,
+                );
+            }
+            return Ok(());
+        }
+        self.request_capability(extension_id, &capability);
+        Err(format!(
+            "capability \"{capability}\" is not approved for this project yet"
+        ))
+    }
+
+    /// Enforce project-aware capability policy for an extension effect.
+    fn gate_effect(
+        &mut self,
+        extension_id: &str,
+        capability: &str,
+        action: &str,
+        details: serde_json::Value,
+    ) -> bool {
+        if self.extensions.capability(extension_id, capability) {
+            let name = self.extension_name(extension_id);
+            self.audit(
+                "agent",
+                "extension_effect",
+                format!("{name}: {action}"),
+                "allowed",
+                details,
+            );
+            return true;
+        }
+        self.request_capability(extension_id, capability);
+        false
+    }
+
     fn emit(&self, event: BackendEvent) {
         tracing::debug!(target: "rchamber::event", kind = event_kind(&event), "emit");
         let _ = self.tx.send(event);
@@ -2377,6 +3361,119 @@ impl Inner {
             message,
         });
     }
+}
+
+fn git_load_events(workspace: &str, request_id: u64) -> Vec<BackendEvent> {
+    match rchamber_git::discover(Path::new(workspace)) {
+        None => vec![BackendEvent::GitLoaded {
+            workspace: workspace.to_string(),
+            request_id,
+            root: None,
+            snapshot: Ok(rchamber_git::GitSnapshot {
+                status: rchamber_git::Status::default(),
+                unstaged: rchamber_git::DiffResult::default(),
+                staged: rchamber_git::DiffResult::default(),
+            }),
+        }],
+        Some(root) => match rchamber_git::load_snapshot(&root) {
+            Ok(snapshot) => vec![BackendEvent::GitLoaded {
+                workspace: workspace.to_string(),
+                request_id,
+                root: Some(root.to_string_lossy().to_string()),
+                snapshot: Ok(snapshot),
+            }],
+            Err(error) => vec![BackendEvent::GitLoaded {
+                workspace: workspace.to_string(),
+                request_id,
+                root: None,
+                snapshot: Err(error.to_string()),
+            }],
+        },
+    }
+}
+
+fn resolve_action_path(root: &Path, path: &str) -> Result<String, rchamber_git::GitError> {
+    // Canonical containment, symlink/junction rejection and absolute-to-relative
+    // conversion are shared with the git crate's mutating file operations.
+    rchamber_git::resolve_repo_path(root, path)
+}
+
+fn git_apply_events(
+    workspace: &str,
+    request_id: u64,
+    file: &str,
+    operation: GitAppliedOp,
+    run: impl FnOnce(&Path) -> Result<(), rchamber_git::GitError>,
+) -> Vec<BackendEvent> {
+    let root = rchamber_git::discover(Path::new(workspace));
+    let outcome = match root.as_deref() {
+        Some(root) => run(root).map_err(|error| error.to_string()),
+        None => Err("This workspace is not a Git repository".to_string()),
+    };
+    let snapshot = root
+        .as_deref()
+        .and_then(|root| rchamber_git::load_snapshot(root).ok());
+    let reload_failed = outcome.is_ok() && snapshot.is_none();
+    let mut events = vec![BackendEvent::GitApplied {
+        workspace: workspace.to_string(),
+        request_id,
+        file: file.to_string(),
+        operation,
+        error: outcome.err(),
+        snapshot,
+    }];
+    if reload_failed {
+        events.push(BackendEvent::Toast {
+            kind: ToastKind::Warning,
+            message: "The change was applied, but the changes list could not be reloaded.".into(),
+        });
+    }
+    events
+}
+
+fn git_file_events(
+    workspace: &str,
+    request_id: u64,
+    paths: &[String],
+    operation: GitFileOp,
+) -> Vec<BackendEvent> {
+    let label = if paths.len() == 1 {
+        paths[0].clone()
+    } else {
+        format!("{} files", paths.len())
+    };
+    git_apply_events(
+        workspace,
+        request_id,
+        &label,
+        GitAppliedOp::File(operation),
+        |root| {
+            for path in paths {
+                // Server diffs can carry absolute worktree paths; convert them
+                // back to repository-relative form and reject anything outside.
+                let target = resolve_action_path(root, path)?;
+                match operation {
+                    GitFileOp::Stage => rchamber_git::stage(root, &target)?,
+                    GitFileOp::Unstage => rchamber_git::unstage(root, &target)?,
+                    GitFileOp::Discard => rchamber_git::discard(root, &target, false)?,
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+fn git_blob_events(workspace: &str, request_id: u64, spec: &str) -> Vec<BackendEvent> {
+    let result = match rchamber_git::discover(Path::new(workspace)) {
+        Some(root) => rchamber_git::blob(&root, spec).map_err(|error| error.to_string()),
+        None => Err("This workspace is not a Git repository".to_string()),
+    };
+    vec![BackendEvent::GitBlobLoaded {
+        workspace: workspace.to_string(),
+        request_id,
+        spec: spec.to_string(),
+        result,
+    }]
 }
 
 fn preview_text(message: &Message) -> String {
@@ -2497,8 +3594,32 @@ impl ReplySink {
 fn runs_off_loop(call: &HostCall) -> bool {
     !matches!(
         call,
-        HostCall::SessionOpen { .. } | HostCall::Prompt { .. } | HostCall::Generate { .. }
+        HostCall::SessionOpen { .. }
+            | HostCall::Prompt { .. }
+            | HostCall::Generate { .. }
+            | HostCall::ViewerSelection
     )
+}
+
+/// Latest viewer selection published by the UI. The backend owns it so
+/// extension host calls read it on the actor loop and workspace changes clear
+/// it in one place.
+#[derive(Default)]
+struct ViewerSnapshot(Option<serde_json::Value>);
+
+impl ViewerSnapshot {
+    fn set(&mut self, value: Option<serde_json::Value>) {
+        self.0 = value;
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// Snapshot value, or JSON null when nothing is selected.
+    fn get(&self) -> serde_json::Value {
+        self.0.clone().unwrap_or(serde_json::Value::Null)
+    }
 }
 
 #[derive(Clone)]
@@ -2533,6 +3654,25 @@ impl HostEnv {
                 headers,
                 body,
             } => {
+                if rchamber_trust::canonical_origin(&url).is_none() {
+                    return Err(
+                        "the URL must be an absolute http(s) URL without credentials, backslashes or control characters"
+                            .into(),
+                    );
+                }
+                if headers.len() > 64
+                    || headers
+                        .iter()
+                        .any(|(name, value)| name.len() > 256 || value.len() > 8192)
+                {
+                    return Err("the request headers are too large".into());
+                }
+                if body
+                    .as_ref()
+                    .is_some_and(|body| body.len() > 2 * 1024 * 1024)
+                {
+                    return Err("the request body is larger than 2 MiB".into());
+                }
                 let client = reqwest::Client::builder()
                     .timeout(Duration::from_secs(20))
                     .redirect(reqwest::redirect::Policy::none())
@@ -2761,9 +3901,10 @@ impl HostEnv {
                     "stderr": stderr,
                 }))
             }
-            HostCall::SessionOpen { .. } | HostCall::Prompt { .. } | HostCall::Generate { .. } => {
-                Err("this call runs on the backend loop".into())
-            }
+            HostCall::SessionOpen { .. }
+            | HostCall::Prompt { .. }
+            | HostCall::Generate { .. }
+            | HostCall::ViewerSelection => Err("this call runs on the backend loop".into()),
         }
     }
 }
@@ -2933,6 +4074,413 @@ async fn fetch_store_index() -> Result<StoreCache, String> {
     })
 }
 
+/// Canonical scheme + host (+ port) of a URL for audit details, without
+/// credentials, path, query or fragment. Invalid URLs never echo raw text.
+/// Trim and drop an empty active-project value.
+fn normalize_active_project(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Resolve the active-project scope key (full project id, used for per-project
+/// grants) and display directory (canonical path shown in prompts and audit).
+/// Older callers that only provide one value use it for both.
+fn active_project_context(
+    id: Option<&str>,
+    directory: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let directory = normalize_active_project(directory);
+    let id = normalize_active_project(id).or_else(|| directory.clone());
+    let display = directory.or_else(|| id.clone());
+    (id, display)
+}
+
+/// Update scope, display and extension gating together. Returns true when the
+/// grant scope key changed (so callers refresh extension context).
+fn apply_active_project(
+    scope: &mut Option<String>,
+    display: &mut Option<String>,
+    extensions: &mut ExtensionHost,
+    id: Option<String>,
+    directory: Option<String>,
+) -> bool {
+    let (id, new_display) = active_project_context(id.as_deref(), directory.as_deref());
+    let changed = id != *scope;
+    *scope = id.clone();
+    *display = new_display;
+    extensions.set_active_project(id);
+    changed
+}
+
+/// Map an approval/denial/revoke `project` argument back to the grant scope
+/// key. Accepts the scope key (full project id) or the active project's
+/// display directory, so older UI code sending the prompt's displayed path
+/// still targets the right policy bucket.
+fn resolve_project_scope_for(
+    active_id: Option<&str>,
+    active_dir: Option<&str>,
+    project: &str,
+) -> String {
+    let trimmed = project.trim();
+    if trimmed.is_empty() {
+        return active_id.unwrap_or_default().to_string();
+    }
+    if active_id == Some(trimmed) {
+        return trimmed.to_string();
+    }
+    if active_dir == Some(trimmed)
+        && let Some(active) = active_id
+    {
+        return active.to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Human-readable project scope for prompts and audit details.
+fn project_display_for_scope(
+    active_id: Option<&str>,
+    active_dir: Option<&str>,
+    scope_key: &str,
+) -> String {
+    if active_id == Some(scope_key) {
+        active_dir.unwrap_or(scope_key).to_string()
+    } else {
+        scope_key.to_string()
+    }
+}
+
+fn audit_origin(raw: &str) -> String {
+    rchamber_trust::canonical_origin(raw).unwrap_or_else(|| "[invalid-url]".to_string())
+}
+
+fn check_effect_len(what: &str, value: &str, max: usize) -> Result<(), String> {
+    if value.len() > max {
+        Err(format!("{what} is larger than {max} bytes"))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_http_url(url: &str) -> Result<(), String> {
+    if url.len() > 8 * 1024 {
+        return Err("URL is larger than 8 KiB".into());
+    }
+    if rchamber_trust::canonical_origin(url).is_none() {
+        return Err(
+            "URL must be an absolute http(s) URL without credentials or backslashes".into(),
+        );
+    }
+    Ok(())
+}
+
+/// URLs the host may open: absolute http(s) without credentials/tricks, or a
+/// simple `mailto:` link (the scheme the extension API exposes).
+fn check_open_url(url: &str) -> Result<(), String> {
+    if url.len() > 8 * 1024 {
+        return Err("URL is larger than 8 KiB".into());
+    }
+    let lower = url.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        if rest.is_empty()
+            || url.chars().any(|character| {
+                character.is_control() || character.is_whitespace() || character == '\\'
+            })
+        {
+            return Err("mailto link is malformed".into());
+        }
+        return Ok(());
+    }
+    check_http_url(url)
+}
+
+/// Upper bounds for arguments received from an extension worker. The worker is
+/// a separate process; the parent validates every call again before gating or
+/// executing it.
+fn validate_host_call(call: &HostCall) -> Result<(), String> {
+    match call {
+        HostCall::Http {
+            method,
+            url,
+            headers,
+            body,
+        } => {
+            check_effect_len("HTTP method", method, 32)?;
+            check_http_url(url)?;
+            if headers.len() > 64 {
+                return Err("HTTP request has more than 64 headers".into());
+            }
+            for (name, value) in headers {
+                check_effect_len("header name", name, 256)?;
+                check_effect_len("header value", value, 8192)?;
+            }
+            if let Some(body) = body {
+                check_effect_len("request body", body, 2 * 1024 * 1024)?;
+            }
+            Ok(())
+        }
+        HostCall::ReadFile { path } | HostCall::ListDir { path } | HostCall::Stat { path } => {
+            check_effect_len("path", path, 4096)
+        }
+        HostCall::WriteFile { path, content } => {
+            check_effect_len("path", path, 4096)?;
+            check_effect_len("file content", content, 1024 * 1024)
+        }
+        HostCall::SessionsList | HostCall::ViewerSelection => Ok(()),
+        HostCall::SessionStart { project, title } => {
+            if let Some(project) = project {
+                check_effect_len("project", project, 4096)?;
+            }
+            if let Some(title) = title {
+                check_effect_len("session title", title, 256)?;
+            }
+            Ok(())
+        }
+        HostCall::SessionOpen { id } => check_effect_len("session id", id, 256),
+        HostCall::Prompt { session, text } => {
+            if let Some(session) = session {
+                check_effect_len("session id", session, 256)?;
+            }
+            check_effect_len("prompt text", text, 256 * 1024)
+        }
+        HostCall::Generate { prompt, system } => {
+            check_effect_len("prompt", prompt, 256 * 1024)?;
+            if let Some(system) = system {
+                check_effect_len("system prompt", system, 256 * 1024)?;
+            }
+            Ok(())
+        }
+        HostCall::Exec { command, args, cwd } => {
+            check_effect_len("command", command, 4096)?;
+            if args.len() > 256 {
+                return Err("command has more than 256 arguments".into());
+            }
+            let mut total = 0usize;
+            for arg in args {
+                check_effect_len("argument", arg, 64 * 1024)?;
+                total = total.saturating_add(arg.len());
+            }
+            if total > 1024 * 1024 {
+                return Err("command arguments exceed 1 MiB".into());
+            }
+            if let Some(cwd) = cwd {
+                check_effect_len("working directory", cwd, 4096)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_effect(effect: &rchamber_ext::HostEffect) -> Result<(), String> {
+    use rchamber_ext::HostEffect;
+    match effect {
+        HostEffect::Toast { message, .. } => check_effect_len("toast message", message, 8 * 1024),
+        HostEffect::Compose { text, .. }
+        | HostEffect::Prompt { text, .. }
+        | HostEffect::Answer { text } => check_effect_len("text", text, 256 * 1024),
+        HostEffect::Attach {
+            provider_id,
+            id,
+            title,
+            url,
+        } => {
+            check_effect_len("provider", provider_id, 256)?;
+            check_effect_len("item id", id, 256)?;
+            check_effect_len("title", title, 512)?;
+            if let Some(url) = url {
+                check_http_url(url)?;
+            }
+            Ok(())
+        }
+        HostEffect::OpenUrl { url } => check_open_url(url),
+        HostEffect::Notify { title, body } => {
+            check_effect_len("title", title, 256)?;
+            check_effect_len("body", body, 4096)
+        }
+        HostEffect::Clipboard(text) => check_effect_len("clipboard text", text, 1024 * 1024),
+        HostEffect::ContextAttachment {
+            text,
+            name,
+            description,
+        } => {
+            check_effect_len("attachment text", text, 48 * 1024)?;
+            if let Some(name) = name {
+                check_effect_len("attachment name", name, 256)?;
+            }
+            if let Some(description) = description {
+                check_effect_len("attachment description", description, 512)?;
+            }
+            Ok(())
+        }
+        HostEffect::SetBadge { .. } => Ok(()),
+    }
+}
+
+/// Required capability, audit summary and audit details for one effect.
+/// `None` means the effect needs no capability.
+fn host_effect_gate(
+    effect: &rchamber_ext::HostEffect,
+) -> Option<(&'static str, String, serde_json::Value)> {
+    use rchamber_ext::HostEffect;
+    match effect {
+        HostEffect::Compose { send: true, .. } => Some((
+            "prompt",
+            "compose extension text to a session".to_string(),
+            json!({ "effect": "compose" }),
+        )),
+        HostEffect::Compose { send: false, .. } => None,
+        HostEffect::Prompt { .. } => Some((
+            "prompt",
+            "send a prompt to a session".to_string(),
+            json!({ "effect": "prompt" }),
+        )),
+        HostEffect::Attach {
+            provider_id, id, ..
+        } => Some((
+            "prompt",
+            "attach a provider item".to_string(),
+            json!({ "effect": "attach", "provider": provider_id, "item": id }),
+        )),
+        HostEffect::SetBadge { .. } | HostEffect::Toast { .. } => None,
+        HostEffect::Answer { .. } => Some((
+            "prompt",
+            "send an answer to a session".to_string(),
+            json!({ "effect": "answer" }),
+        )),
+        HostEffect::OpenUrl { url } => {
+            let origin = audit_origin(url);
+            Some((
+                "prompt",
+                format!("open {origin}"),
+                json!({ "effect": "open_url", "origin": origin }),
+            ))
+        }
+        HostEffect::Notify { .. } => Some((
+            "notifications",
+            "show a notification".to_string(),
+            json!({ "effect": "notify" }),
+        )),
+        HostEffect::Clipboard(_) => Some((
+            "clipboard",
+            "copy text to the clipboard".to_string(),
+            json!({ "effect": "clipboard" }),
+        )),
+        HostEffect::ContextAttachment { text, name, .. } => Some((
+            "viewer",
+            format!(
+                "attach context to chat ({} characters)",
+                text.chars().count()
+            ),
+            json!({
+                "effect": "context_attachment",
+                "characters": text.chars().count(),
+                "name": name,
+            }),
+        )),
+    }
+}
+
+/// Required capability, audit summary, audit details and whether an allowed
+/// call is audited for one host call. `None` means the call needs no
+/// capability. Session open/prompt/generate calls are also gated here.
+fn host_call_gate(
+    call: &HostCall,
+) -> Result<Option<(String, String, serde_json::Value, bool)>, String> {
+    let invalid_url = || {
+        "the URL must be an absolute http(s) URL without credentials, backslashes or control characters"
+            .to_string()
+    };
+    match call {
+        HostCall::ViewerSelection => Ok(Some((
+            "viewer".into(),
+            "read the viewer selection".into(),
+            json!({ "transport": "viewer", "operation": "selection" }),
+            false,
+        ))),
+        HostCall::Http { method, url, .. } => {
+            let origin = rchamber_trust::canonical_origin(url).ok_or_else(invalid_url)?;
+            let capability = format!("network:{origin}");
+            Ok(Some((
+                capability,
+                format!("HTTP {method} {origin}"),
+                json!({ "transport": "http", "method": method, "origin": origin }),
+                true,
+            )))
+        }
+        HostCall::ReadFile { path } => Ok(Some((
+            "files".into(),
+            format!("read file {path}"),
+            json!({ "transport": "files", "operation": "read", "path": redact_text(path) }),
+            false,
+        ))),
+        HostCall::WriteFile { path, .. } => Ok(Some((
+            "files".into(),
+            format!("write file {path}"),
+            json!({ "transport": "files", "operation": "write", "path": redact_text(path) }),
+            true,
+        ))),
+        HostCall::ListDir { path } => Ok(Some((
+            "files".into(),
+            format!("list folder {path}"),
+            json!({ "transport": "files", "operation": "list", "path": redact_text(path) }),
+            false,
+        ))),
+        HostCall::Stat { path } => Ok(Some((
+            "files".into(),
+            format!("inspect {path}"),
+            json!({ "transport": "files", "operation": "stat", "path": redact_text(path) }),
+            false,
+        ))),
+        HostCall::SessionsList => Ok(Some((
+            "sessions".into(),
+            "list sessions".into(),
+            json!({ "transport": "sessions", "operation": "list" }),
+            false,
+        ))),
+        HostCall::SessionStart { .. } => Ok(Some((
+            "sessions".into(),
+            "start a session".into(),
+            json!({ "transport": "sessions", "operation": "start" }),
+            false,
+        ))),
+        HostCall::SessionOpen { id } => Ok(Some((
+            "sessions".into(),
+            format!("open session {id}"),
+            json!({ "transport": "sessions", "operation": "open", "session": id }),
+            false,
+        ))),
+        HostCall::Prompt { text, .. } => Ok(Some((
+            "prompt".into(),
+            format!("send a prompt ({} characters)", text.chars().count()),
+            json!({
+                "transport": "prompt",
+                "operation": "prompt",
+                "characters": text.chars().count(),
+            }),
+            true,
+        ))),
+        HostCall::Generate { .. } => Ok(Some((
+            "model".into(),
+            "generate text".into(),
+            json!({ "transport": "prompt", "operation": "generate" }),
+            true,
+        ))),
+        HostCall::Exec { command, args, .. } => {
+            let mut argv = Vec::with_capacity(args.len() + 1);
+            argv.push(command.clone());
+            argv.extend(args.iter().cloned());
+            let summary = redact_command(&argv);
+            Ok(Some((
+                "exec".into(),
+                format!("run command {summary}"),
+                json!({ "transport": "exec", "command": summary }),
+                true,
+            )))
+        }
+    }
+}
+
 fn event_kind(event: &BackendEvent) -> &'static str {
     match event {
         BackendEvent::Connection(_) => "connection",
@@ -2980,11 +4528,16 @@ fn event_kind(event: &BackendEvent) -> &'static str {
         BackendEvent::ExtensionBadge { .. } => "extension-badge",
         BackendEvent::ExtensionOpenSession(_) => "extension-open-session",
         BackendEvent::ExtensionClipboard(_) => "extension-clipboard",
+        BackendEvent::ExtensionContextAttachment { .. } => "extension-context-attachment",
         BackendEvent::ExtensionOpenUrl(_) => "extension-open-url",
         BackendEvent::ExtensionStoreLoading => "extension-store-loading",
         BackendEvent::ExtensionStore { .. } => "extension-store",
         BackendEvent::ExtensionStoreError { .. } => "extension-store-error",
         BackendEvent::ExtensionStoreBusy { .. } => "extension-store-busy",
+        BackendEvent::CapabilityRequest { .. } => "capability-request",
+        BackendEvent::GitLoaded { .. } => "git-loaded",
+        BackendEvent::GitApplied { .. } => "git-applied",
+        BackendEvent::GitBlobLoaded { .. } => "git-blob-loaded",
     }
 }
 
@@ -2997,6 +4550,7 @@ impl Drop for Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rchamber_ext::HostEffect;
 
     #[test]
     fn confines_extension_paths_to_the_project() {
@@ -3026,6 +4580,178 @@ mod tests {
         assert!(validate_store_url("file:///tmp/index.json").is_err());
     }
 
+    fn git_cmd(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    }
+
+    #[test]
+    fn git_load_events_report_non_repositories_as_empty_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().to_string_lossy().to_string();
+        let events = git_load_events(&workspace, 4);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            BackendEvent::GitLoaded {
+                workspace: event_workspace,
+                request_id,
+                root,
+                snapshot: Ok(snapshot),
+            } => {
+                assert_eq!(event_workspace, &workspace);
+                assert_eq!(*request_id, 4);
+                assert!(root.is_none());
+                assert!(snapshot.unstaged.files.is_empty());
+                assert!(snapshot.staged.files.is_empty());
+            }
+            _ => panic!("expected an empty GitLoaded event"),
+        }
+    }
+
+    #[test]
+    fn file_action_paths_resolve_inside_the_repository_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("src").join("lib.rs");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::write(&inside, "fn main() {}\n").unwrap();
+        assert_eq!(
+            resolve_action_path(dir.path(), &inside.to_string_lossy()).unwrap(),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            resolve_action_path(dir.path(), "src/lib.rs").unwrap(),
+            "src/lib.rs"
+        );
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, "secret").unwrap();
+        assert!(resolve_action_path(dir.path(), &outside_file.to_string_lossy()).is_err());
+        assert!(resolve_action_path(dir.path(), "../escape.txt").is_err());
+        assert!(resolve_action_path(dir.path(), "src/../../escape.txt").is_err());
+    }
+
+    #[test]
+    fn git_events_apply_hunks_unstage_and_read_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_cmd(root, &["init", "-q"]);
+        git_cmd(root, &["config", "user.email", "test@example.com"]);
+        git_cmd(root, &["config", "user.name", "Test"]);
+        git_cmd(root, &["config", "core.autocrlf", "false"]);
+        std::fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        git_cmd(root, &["add", "-A"]);
+        git_cmd(root, &["commit", "-qm", "init"]);
+        std::fs::write(root.join("a.txt"), "one\nTWO\nthree\n").unwrap();
+        let workspace = root.to_string_lossy().to_string();
+
+        let events = git_load_events(&workspace, 1);
+        let snapshot = match &events[0] {
+            BackendEvent::GitLoaded {
+                root: Some(event_root),
+                snapshot: Ok(snapshot),
+                ..
+            } => {
+                assert_eq!(event_root, &workspace);
+                snapshot.clone()
+            }
+            _ => panic!("expected a repository snapshot"),
+        };
+        let mut current = snapshot;
+        let file = current.unstaged.files.first().expect("modified file");
+        let parsed = rchamber_git::parse_file_patch(&file.patch).unwrap();
+        let patch = rchamber_git::select_hunk_patch(&parsed, 0, false).unwrap();
+
+        let events = git_apply_events(
+            &workspace,
+            2,
+            "a.txt",
+            GitAppliedOp::Hunk { reverse: false },
+            |root| rchamber_git::apply_cached(root, &patch, false),
+        );
+        match &events[0] {
+            BackendEvent::GitApplied {
+                request_id,
+                file,
+                error,
+                snapshot: Some(snapshot),
+                ..
+            } => {
+                assert_eq!(*request_id, 2);
+                assert_eq!(file, "a.txt");
+                assert!(error.is_none());
+                assert_eq!(snapshot.staged.files.len(), 1);
+                assert!(snapshot.unstaged.files.is_empty());
+            }
+            _ => panic!("expected a successful GitApplied event"),
+        }
+
+        let events = git_file_events(&workspace, 3, &["a.txt".to_string()], GitFileOp::Unstage);
+        match &events[0] {
+            BackendEvent::GitApplied {
+                error,
+                snapshot: Some(snapshot),
+                ..
+            } => {
+                assert!(error.is_none());
+                assert!(snapshot.staged.files.is_empty());
+                assert_eq!(snapshot.unstaged.files.len(), 1);
+                current = snapshot.clone();
+            }
+            _ => panic!("expected an unstage result"),
+        }
+
+        // A stale patch fails cleanly and reports the error without a bogus toast.
+        let parsed = rchamber_git::parse_file_patch(&current.unstaged.files[0].patch).unwrap();
+        let stale = rchamber_git::select_hunk_patch(&parsed, 0, false).unwrap();
+        git_cmd(root, &["add", "a.txt"]);
+        let events = git_apply_events(
+            &workspace,
+            4,
+            "a.txt",
+            GitAppliedOp::Patch { reverse: false },
+            |root| rchamber_git::apply_cached(root, &stale, false),
+        );
+        match &events[0] {
+            BackendEvent::GitApplied { error, .. } => {
+                assert!(
+                    error
+                        .as_deref()
+                        .is_some_and(|message| message.contains("patch"))
+                );
+            }
+            _ => panic!("expected a GitApplied error"),
+        }
+
+        let events = git_blob_events(&workspace, 5, "HEAD:a.txt");
+        match &events[0] {
+            BackendEvent::GitBlobLoaded { spec, result, .. } => {
+                assert_eq!(spec, "HEAD:a.txt");
+                assert_eq!(result.as_deref().unwrap(), b"one\ntwo\nthree\n");
+            }
+            _ => panic!("expected a blob result"),
+        }
+        let events = git_blob_events(&workspace, 6, "WORKTREE:a.txt");
+        match &events[0] {
+            BackendEvent::GitBlobLoaded { result, .. } => {
+                assert_eq!(result.as_deref().unwrap(), b"one\nTWO\nthree\n");
+            }
+            _ => panic!("expected a blob result"),
+        }
+    }
+
     #[test]
     fn same_origin_compares_scheme_host_and_port() {
         let base = url::Url::parse("https://rustchamber.dev/extensions/index.json").unwrap();
@@ -3036,5 +4762,415 @@ mod tests {
         let port =
             url::Url::parse("https://rustchamber.dev:8443/extensions/packages/a.zip").unwrap();
         assert!(!same_origin(&base, &port));
+    }
+
+    #[test]
+    fn audit_origin_uses_canonical_url_parsing_and_hides_credentials() {
+        assert_eq!(
+            audit_origin("https://alice:secret@api.example.com:8443/v1/run?token=abc#frag"),
+            "[invalid-url]"
+        );
+        assert_eq!(
+            audit_origin("http://127.0.0.1:4100/path"),
+            "http://127.0.0.1:4100"
+        );
+        assert_eq!(
+            audit_origin("HTTPS://API.Example.COM:443/"),
+            "https://api.example.com"
+        );
+        // Backslash tricks and credentials are not echoed raw.
+        assert_eq!(
+            audit_origin("https://evil.com\\@api.example.com/"),
+            "[invalid-url]"
+        );
+        assert_eq!(
+            audit_origin("https://user:pass@api.example.com/"),
+            "[invalid-url]"
+        );
+    }
+
+    #[test]
+    fn http_gate_rejects_backslash_and_credential_urls_and_uses_canonical_origin() {
+        for url in [
+            "https://evil.com\\@api.example.com/",
+            "https://alice:secret@api.example.com/v1",
+            "https://user@api.example.com/",
+            "https://api.example.com:443@evil.com/",
+            "https:///missing-host",
+            "http:api.example.com",
+            "https://api.example.com\n/",
+            "javascript:alert(1)",
+        ] {
+            let error = host_call_gate(&HostCall::Http {
+                method: "GET".into(),
+                url: url.into(),
+                headers: Vec::new(),
+                body: None,
+            })
+            .unwrap_err();
+            assert!(error.contains("absolute http(s) URL"), "{url}: {error}");
+        }
+
+        let (capability, summary, details, audited) = host_call_gate(&HostCall::Http {
+            method: "POST".into(),
+            url: "HTTPS://API.Example.COM:443/v1/run?token=abc".into(),
+            headers: vec![("authorization".into(), "Bearer topsecret".into())],
+            body: Some("password=hunter2".into()),
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(capability, "network:https://api.example.com");
+        assert!(audited);
+        assert!(summary.contains("POST https://api.example.com"));
+        let text = details.to_string();
+        for secret in ["token=abc", "topsecret", "hunter2"] {
+            assert!(!summary.contains(secret), "summary leaked {secret}");
+            assert!(!text.contains(secret), "details leaked {secret}");
+        }
+    }
+
+    #[test]
+    fn host_call_gate_maps_capabilities_and_never_keeps_secrets_in_audit_fields() {
+        let (capability, summary, details, audited) = host_call_gate(&HostCall::Exec {
+            command: "git".into(),
+            args: vec!["push".into(), "--token".into(), "ghp_supersecret".into()],
+            cwd: None,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(capability, "exec");
+        assert!(audited);
+        let text = details.to_string();
+        assert!(!summary.contains("ghp_supersecret"));
+        assert!(!text.contains("ghp_supersecret"));
+        assert!(!text.contains("push"));
+        assert!(text.contains("[redacted]"));
+
+        let (capability, _, details, audited) = host_call_gate(&HostCall::WriteFile {
+            path: "src/main.rs".into(),
+            content: "private file body".into(),
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(capability, "files");
+        assert!(audited);
+        assert!(!details.to_string().contains("private file body"));
+
+        let (capability, _, details, audited) = host_call_gate(&HostCall::Prompt {
+            session: None,
+            text: "do not log my prompt".into(),
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(capability, "prompt");
+        assert!(audited);
+        assert!(!details.to_string().contains("do not log my prompt"));
+
+        let (capability, _, _, audited) = host_call_gate(&HostCall::ReadFile {
+            path: "README.md".into(),
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(capability, "files");
+        assert!(!audited);
+
+        let (capability, _, _, _) = host_call_gate(&HostCall::Generate {
+            prompt: "private".into(),
+            system: None,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(capability, "model");
+
+        let (capability, _, _, _) = host_call_gate(&HostCall::SessionsList).unwrap().unwrap();
+        assert_eq!(capability, "sessions");
+    }
+
+    #[test]
+    fn active_project_context_keeps_grant_id_separate_from_display_path_and_syncs_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut extensions = ExtensionHost::in_process(dir.path());
+        let mut scope = None;
+        let mut display = None;
+
+        // Workspace switch: full project id scopes grants, canonical path displays.
+        assert!(apply_active_project(
+            &mut scope,
+            &mut display,
+            &mut extensions,
+            Some("dir:local:/work/demo".into()),
+            Some(" /work/demo ".into()),
+        ));
+        assert_eq!(scope.as_deref(), Some("dir:local:/work/demo"));
+        assert_eq!(display.as_deref(), Some("/work/demo"));
+        assert_eq!(extensions.active_project(), Some("dir:local:/work/demo"));
+
+        // Legacy single-value caller fills both.
+        assert!(apply_active_project(
+            &mut scope,
+            &mut display,
+            &mut extensions,
+            Some("/work/legacy".into()),
+            None,
+        ));
+        assert_eq!(scope.as_deref(), Some("/work/legacy"));
+        assert_eq!(display.as_deref(), Some("/work/legacy"));
+        assert_eq!(extensions.active_project(), Some("/work/legacy"));
+
+        // Display-only change keeps the same scope key (no context refresh).
+        assert!(apply_active_project(
+            &mut scope,
+            &mut display,
+            &mut extensions,
+            Some("dir:local:/work/legacy".into()),
+            Some("/work/legacy".into()),
+        ));
+        assert!(!apply_active_project(
+            &mut scope,
+            &mut display,
+            &mut extensions,
+            Some("dir:local:/work/legacy".into()),
+            Some("/work/legacy".into()),
+        ));
+
+        // Clearing the workspace clears scope, display and extension gating.
+        assert!(apply_active_project(
+            &mut scope,
+            &mut display,
+            &mut extensions,
+            None,
+            Some("  ".into()),
+        ));
+        assert!(scope.is_none());
+        assert!(display.is_none());
+        assert!(extensions.active_project().is_none());
+    }
+
+    #[test]
+    fn project_scope_resolution_accepts_full_id_and_display_directory() {
+        let id = Some("dir:local:/work/demo");
+        let dir = Some("/work/demo");
+        assert_eq!(
+            resolve_project_scope_for(id, dir, "dir:local:/work/demo"),
+            "dir:local:/work/demo"
+        );
+        // Older UI sends the prompt's display directory: still targets the id.
+        assert_eq!(
+            resolve_project_scope_for(id, dir, " /work/demo "),
+            "dir:local:/work/demo"
+        );
+        // Empty project falls back to the active scope key.
+        assert_eq!(
+            resolve_project_scope_for(id, dir, "  "),
+            "dir:local:/work/demo"
+        );
+        // Unrelated project is kept verbatim (revoke of an inactive project).
+        assert_eq!(
+            resolve_project_scope_for(id, dir, "dir:local:/work/other"),
+            "dir:local:/work/other"
+        );
+        assert_eq!(
+            project_display_for_scope(id, dir, "dir:local:/work/demo"),
+            "/work/demo"
+        );
+        assert_eq!(
+            project_display_for_scope(id, dir, "dir:local:/work/other"),
+            "dir:local:/work/other"
+        );
+    }
+
+    #[test]
+    fn worker_effects_and_host_calls_are_bounded_and_urls_validated_in_parent() {
+        use rchamber_ext::HostEffect;
+        assert!(
+            validate_effect(&HostEffect::OpenUrl {
+                url: "https://example.com/path?x=1".into()
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_effect(&HostEffect::OpenUrl {
+                url: "mailto:support@example.com?subject=Hello%20world".into()
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_effect(&HostEffect::OpenUrl {
+                url: "mailto:".into()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_effect(&HostEffect::OpenUrl {
+                url: "mailto:a b".into()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_effect(&HostEffect::OpenUrl {
+                url: "https://user:secret@example.com/".into()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_effect(&HostEffect::OpenUrl {
+                url: "javascript:alert(1)".into()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_effect(&HostEffect::Toast {
+                kind: "info".into(),
+                message: "x".repeat(8 * 1024 + 1),
+            })
+            .is_err()
+        );
+        assert!(validate_effect(&HostEffect::Clipboard("x".repeat(1024 * 1024 + 1))).is_err());
+        assert!(
+            validate_effect(&HostEffect::Attach {
+                provider_id: "p".into(),
+                id: "i".into(),
+                title: "t".into(),
+                url: Some("https://example.com".into()),
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_effect(&HostEffect::Attach {
+                provider_id: "p".into(),
+                id: "i".into(),
+                title: "t".into(),
+                url: Some("https://example.com\\@evil.com/".into()),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_effect(&HostEffect::Prompt {
+                text: "x".repeat(256 * 1024 + 1),
+                send: false,
+            })
+            .is_err()
+        );
+
+        assert!(
+            validate_host_call(&HostCall::WriteFile {
+                path: "a.txt".into(),
+                content: "x".repeat(1024 * 1024 + 1),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_host_call(&HostCall::Http {
+                method: "GET".into(),
+                url: "https://evil.com\\@api.example.com/".into(),
+                headers: Vec::new(),
+                body: None,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_host_call(&HostCall::Http {
+                method: "POST".into(),
+                url: "https://api.example.com/v1".into(),
+                headers: vec![("authorization".into(), "x".repeat(8193))],
+                body: None,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_host_call(&HostCall::Exec {
+                command: "git".into(),
+                args: vec!["x".repeat(64 * 1024 + 1)],
+                cwd: None,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_host_call(&HostCall::Exec {
+                command: "git".into(),
+                args: vec!["x".repeat(64 * 1024); 17],
+                cwd: None,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_host_call(&HostCall::Prompt {
+                session: None,
+                text: "x".repeat(256 * 1024 + 1),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_host_call(&HostCall::Generate {
+                prompt: "ok".into(),
+                system: Some("x".repeat(256 * 1024 + 1)),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_host_call(&HostCall::ReadFile {
+                path: "x".repeat(4097),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_host_call(&HostCall::ReadFile {
+                path: "src/main.rs".into(),
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn viewer_selection_and_context_attachment_gates_use_the_viewer_capability() {
+        // Reading the snapshot runs inline on the actor loop, where it lives.
+        assert!(!runs_off_loop(&HostCall::ViewerSelection));
+        let (capability, summary, details, audited) =
+            host_call_gate(&HostCall::ViewerSelection).unwrap().unwrap();
+        assert_eq!(capability, "viewer");
+        assert_eq!(summary, "read the viewer selection");
+        assert_eq!(details["transport"], "viewer");
+        assert_eq!(details["operation"], "selection");
+        assert!(!audited);
+
+        let (capability, summary, details) = host_effect_gate(&HostEffect::ContextAttachment {
+            text: "SQLite · data.db · private selected rows".into(),
+            name: Some("notes rows 1-1.csv".into()),
+            description: Some("SQLite · data.db".into()),
+        })
+        .unwrap();
+        assert_eq!(capability, "viewer");
+        assert!(summary.contains("characters"), "{summary}");
+        assert_eq!(details["effect"], "context_attachment");
+        assert_eq!(details["name"], "notes rows 1-1.csv");
+        assert!(!details.to_string().contains("private selected rows"));
+        assert!(!summary.contains("private selected rows"));
+
+        // Unrelated effects keep their existing capability gates.
+        assert!(
+            host_effect_gate(&HostEffect::Toast {
+                kind: "info".into(),
+                message: "hi".into(),
+            })
+            .is_none()
+        );
+        assert!(
+            host_effect_gate(&HostEffect::Clipboard("x".into()))
+                .is_some_and(|(capability, _, _)| capability == "clipboard")
+        );
+    }
+
+    #[test]
+    fn viewer_snapshot_stores_replaces_and_clears() {
+        let mut snapshot = ViewerSnapshot::default();
+        assert_eq!(snapshot.get(), Value::Null);
+        let table = json!({ "kind": "table", "source": "sqlite", "rowStart": 2 });
+        snapshot.set(Some(table.clone()));
+        assert_eq!(snapshot.get(), table);
+        snapshot.set(None);
+        assert_eq!(snapshot.get(), Value::Null);
+        snapshot.set(Some(table));
+        snapshot.clear();
+        assert_eq!(snapshot.get(), Value::Null);
     }
 }

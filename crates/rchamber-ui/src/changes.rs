@@ -1,15 +1,26 @@
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Id, Key, Layout, Modifiers, RichText, ScrollArea,
-    Sense, Stroke, Ui, Vec2,
+    self, Align, Align2, Color32, CornerRadius, Id, Key, Layout, Margin, Modifiers, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2,
 };
 use rchamber_api::models::{FileDiff, Message, Part};
-use rchamber_app::ToastKind;
+use rchamber_app::{Action, GitBlob, GitFileOp};
+use rchamber_git::{
+    FilePatch, HunkLineKind, NativeFileDiff, parse_file_patch, select_hunk_patch,
+    select_lines_patch,
+};
 
 use crate::app::RustChamber;
+use crate::diff_comments::{
+    self, CommentDraft, CommentSide, CommentStore, DiffComment, format_comment, format_comments,
+    snippet_matches,
+};
+use crate::diff_media::{self, NotebookDiffRow};
+use crate::diff_syntax::{self, SyntaxKind, SyntaxSpan, TokenizerState};
 use crate::icons::{self, Icon};
 use crate::surfaces;
 use crate::theme::{self, Palette};
@@ -22,8 +33,8 @@ const ROW_HEIGHT: f32 = 22.0;
 const HUNK_HEIGHT: f32 = 24.0;
 const META_HEIGHT: f32 = 18.0;
 const TOOLBAR_HEIGHT: f32 = 36.0;
-const TOOLBAR_WIDE: f32 = 660.0;
-const TOOLBAR_TIGHT: f32 = 360.0;
+const TOOLBAR_WIDE: f32 = 900.0;
+const TOOLBAR_TIGHT: f32 = 600.0;
 const DIFF_FONT: f32 = 12.0;
 const NUM_WIDTH: f32 = 38.0;
 const SIGN_WIDTH: f32 = 22.0;
@@ -31,6 +42,14 @@ const CODE_PAD: f32 = 10.0;
 const PATCH_MAX_HEIGHT: f32 = 360.0;
 const MAX_PATCH_COLUMNS: usize = 4000;
 const INDENT: f32 = 12.0;
+const SELECT_WIDTH: f32 = 22.0;
+const COMMENT_WIDTH: f32 = 20.0;
+const COMMENT_GAP: f32 = 6.0;
+const EDITOR_HEIGHT: f32 = 168.0;
+const SECTION_HEADER_HEIGHT: f32 = 28.0;
+const AUTO_REFRESH_MS: f64 = 2_000.0;
+const ERROR_RETRY_MS: f64 = 5_000.0;
+const NOTEBOOK_TEXT_LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiffMode {
@@ -55,14 +74,7 @@ impl DiffMode {
     }
 }
 
-#[derive(Clone, Debug)]
-enum FileAction {
-    Stage(String),
-    Unstage(String),
-    Discard(String),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Scope {
     Changed,
     Turn,
@@ -85,26 +97,210 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Side {
+    Unstaged,
+    Staged,
+}
+
+impl Side {
+    fn index(self) -> u8 {
+        match self {
+            Side::Unstaged => 0,
+            Side::Staged => 1,
+        }
+    }
+
+    fn reverse(self) -> bool {
+        matches!(self, Side::Staged)
+    }
+}
+
+enum Entry<'a> {
+    Native {
+        side: Side,
+        diff: &'a NativeFileDiff,
+    },
+    Server {
+        diff: &'a FileDiff,
+    },
+}
+
+impl<'a> Entry<'a> {
+    fn path(&self) -> &'a str {
+        match self {
+            Entry::Native { diff, .. } => &diff.file,
+            Entry::Server { diff } => &diff.file,
+        }
+    }
+
+    fn patch(&self) -> &'a str {
+        match self {
+            Entry::Native { diff, .. } => &diff.patch,
+            Entry::Server { diff } => &diff.patch,
+        }
+    }
+
+    fn additions(&self) -> u32 {
+        match self {
+            Entry::Native { diff, .. } => diff.additions,
+            Entry::Server { diff } => diff.additions,
+        }
+    }
+
+    fn deletions(&self) -> u32 {
+        match self {
+            Entry::Native { diff, .. } => diff.deletions,
+            Entry::Server { diff } => diff.deletions,
+        }
+    }
+
+    fn status(&self) -> &str {
+        match self {
+            Entry::Native { diff, .. } => &diff.status,
+            Entry::Server { diff } => diff.status.as_deref().unwrap_or("modified"),
+        }
+    }
+
+    fn old_path(&self) -> Option<&str> {
+        match self {
+            Entry::Native { diff, .. } => diff.old_path.as_deref(),
+            Entry::Server { .. } => None,
+        }
+    }
+
+    fn native_side(&self) -> Option<Side> {
+        match self {
+            Entry::Native { side, .. } => Some(*side),
+            Entry::Server { .. } => None,
+        }
+    }
+
+    fn more(&self) -> bool {
+        match self {
+            Entry::Native { .. } => false,
+            Entry::Server { diff } => diff.more.unwrap_or(false),
+        }
+    }
+
+    fn key(&self, workspace: &str, scope: Scope, session: Option<&str>) -> String {
+        match self {
+            Entry::Native { side, diff } => {
+                format!("n|{workspace}|{}|{}", side.index(), diff.file)
+            }
+            Entry::Server { diff } => format!(
+                "s|{}|{}|{}",
+                session.unwrap_or("session"),
+                scope.index(),
+                diff.file
+            ),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    blobs: Vec<String>,
+    compose: Vec<String>,
+    apply: Option<PendingApply>,
+    files: Option<(GitFileOp, Vec<String>)>,
+    refresh_git: bool,
+    refresh_server: bool,
+}
+
+enum PendingApply {
+    Hunk {
+        file: String,
+        patch: String,
+        reverse: bool,
+    },
+    Lines {
+        file: String,
+        patch: String,
+        reverse: bool,
+    },
+}
+
+impl Pending {
+    fn queue_blob(&mut self, spec: &str) {
+        if !self.blobs.iter().any(|existing| existing == spec) {
+            self.blobs.push(spec.to_string());
+        }
+    }
+
+    fn queue_file(&mut self, path: &str, operation: GitFileOp) {
+        match &mut self.files {
+            Some((existing, paths)) if *existing == operation => {
+                if !paths.iter().any(|existing| existing == path) {
+                    paths.push(path.to_string());
+                }
+            }
+            Some(_) => {}
+            None => self.files = Some((operation, vec![path.to_string()])),
+        }
+    }
+}
+
 pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     let p = app.palette.clone();
     let workspace = app.workspace_directory();
-    let repo = rchamber_git::discover(Path::new(&workspace));
-    let staging = staging_cache(ui, &workspace);
+    app.model.git_sync_workspace(&workspace);
+    let now_ms = rchamber_app::now_ms();
+
+    // Poll the worktree only while the Changes surface is visible. The request
+    // runs off the UI thread and the backend answers with a stamped snapshot.
+    let should_refresh = {
+        let git = &app.model.git;
+        if git.applying || git.loading {
+            false
+        } else if !git.loaded {
+            true
+        } else if git.error.is_some() {
+            now_ms - git.refreshed_at > ERROR_RETRY_MS
+        } else {
+            now_ms - git.refreshed_at > AUTO_REFRESH_MS
+        }
+    };
+    if should_refresh && let Some(request_id) = app.model.git_request_refresh(&workspace) {
+        app.backend.send(Action::GitRefresh {
+            workspace: workspace.clone(),
+            request_id,
+        });
+    }
+
     let session_id = app.model.active_id().map(str::to_string);
     let mode_id = Id::unique(("changes-mode", session_id.clone()));
-    let mode =
-        DiffMode::from_index(ui.memory(|memory| memory.data.get_temp::<u8>(mode_id).unwrap_or(0)));
+    let mut mode = DiffMode::from_index(ui.memory(|m| m.data.get_temp::<u8>(mode_id).unwrap_or(0)));
     let spin_id = Id::unique(("changes-spin", session_id.clone()));
-    let now = ui.input(|input| input.time);
-    let spinning = ui
-        .memory(|memory| memory.data.get_temp::<f64>(spin_id))
-        .is_some_and(|until| now < until);
+    let now_ui = ui.input(|input| input.time);
+    let server_spinning = ui
+        .memory(|m| m.data.get_temp::<f64>(spin_id))
+        .is_some_and(|until| now_ui < until);
     let scope_id = Id::unique(("changes-scope", session_id.clone()));
+    let mut scope = Scope::from_index(ui.memory(|m| {
+        m.data
+            .get_temp::<u8>(scope_id)
+            .unwrap_or(Scope::Changed.index())
+    }));
+
+    let native_ready = app.model.git.root.is_some();
+    let git_loading = app.model.git.loading;
+    let git_loaded = app.model.git.loaded;
+    let git_error = app.model.git.error.clone();
+    let git_truncated = app.model.git.truncated;
+    let applying = app.model.git.applying;
+    let revision = app.model.git.revision;
+    let staged_paths: HashSet<String> = app
+        .model
+        .git
+        .status
+        .as_ref()
+        .map(|status| status.staged().map(|file| file.path.clone()).collect())
+        .unwrap_or_default();
+
     let mut close = false;
     let mut toggle_expanded = false;
-    let expanded = app.ui.expanded;
     let tabs = [surfaces::PanelTab::new("Changes", Icon::Diff).active(true)];
-
     surfaces::panel_header(
         ui,
         &p,
@@ -114,12 +310,11 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
             if surfaces::close_button(ui, &p).clicked() {
                 close = true;
             }
-            if surfaces::expand_button(ui, &p, expanded).clicked() {
+            if surfaces::expand_button(ui, &p, app.ui.expanded).clicked() {
                 toggle_expanded = true;
             }
         },
     );
-
     if close {
         app.ui.show_changes = false;
         app.ui.context_open = false;
@@ -128,267 +323,479 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         app.ui.expanded = !app.ui.expanded;
     }
 
-    let mut actions: Vec<FileAction> = Vec::new();
-    {
-        let active = app.model.active.as_ref();
-        let files: &[FileDiff] = active.map_or(&[], |chat| chat.diff.as_slice());
-        let scope = Scope::from_index(ui.memory(|memory| {
-            memory
-                .data
-                .get_temp::<u8>(scope_id)
-                .unwrap_or(Scope::Changed.index())
-        }));
-        let turn_paths = active.map(last_turn_paths).unwrap_or_default();
-        let turn_files: Vec<&FileDiff> = files
-            .iter()
-            .filter(|file| turn_paths.iter().any(|path| path_matches(path, &file.file)))
-            .collect();
-        let shown: Vec<&FileDiff> = match scope {
-            Scope::Changed => files.iter().collect(),
-            Scope::Turn => turn_files.clone(),
-        };
-        let additions: u32 = shown.iter().map(|file| file.additions).sum();
-        let deletions: u32 = shown.iter().map(|file| file.deletions).sum();
-        let all_staged = !shown.is_empty()
-            && shown
+    let use_native = scope == Scope::Changed && native_ready;
+    let server_needed = !use_native;
+
+    // The turn count is needed by the scope menu even while the native view is
+    // active, so compute it from the active chat before taking its diff.
+    let turn_paths = app
+        .model
+        .active
+        .as_ref()
+        .map(last_turn_paths)
+        .unwrap_or_default();
+    let turn_count = app
+        .model
+        .active
+        .as_ref()
+        .map(|chat| {
+            chat.diff
                 .iter()
-                .all(|file| file_is_staged(&staging.staged, &file.file));
-        let any_staged = shown
+                .filter(|file| turn_paths.iter().any(|path| path_matches(path, &file.file)))
+                .count()
+        })
+        .unwrap_or(0);
+    let server_files = if server_needed {
+        app.model
+            .active
+            .as_mut()
+            .map(|chat| std::mem::take(&mut chat.diff))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let unstaged = std::mem::take(&mut app.model.git.unstaged);
+    let staged = std::mem::take(&mut app.model.git.staged);
+
+    let mut comments = diff_comments::load_store(ui.ctx(), &workspace);
+    let mut draft = diff_comments::load_draft(ui.ctx(), &workspace);
+    let mut pending = Pending::default();
+    let mut next_scope: Option<Scope> = None;
+    let mut next_mode: Option<DiffMode> = None;
+
+    {
+        let mut staged_entries: Vec<Entry> = Vec::new();
+        let mut unstaged_entries: Vec<Entry> = Vec::new();
+        let mut server_entries: Vec<Entry> = Vec::new();
+        if use_native {
+            for diff in &staged {
+                staged_entries.push(Entry::Native {
+                    side: Side::Staged,
+                    diff,
+                });
+            }
+            for diff in &unstaged {
+                unstaged_entries.push(Entry::Native {
+                    side: Side::Unstaged,
+                    diff,
+                });
+            }
+        } else {
+            for file in &server_files {
+                if scope == Scope::Changed
+                    || turn_paths.iter().any(|path| path_matches(path, &file.file))
+                {
+                    server_entries.push(Entry::Server { diff: file });
+                }
+            }
+        }
+        let total_entries = staged_entries.len() + unstaged_entries.len() + server_entries.len();
+        let mut additions = 0u32;
+        let mut deletions = 0u32;
+        for entry in staged_entries
             .iter()
-            .any(|file| file_is_staged(&staging.staged, &file.file));
+            .chain(unstaged_entries.iter())
+            .chain(server_entries.iter())
+        {
+            additions += entry.additions();
+            deletions += entry.deletions();
+        }
+
+        let mut stage_targets: Vec<String> = Vec::new();
+        let mut unstage_targets: Vec<String> = Vec::new();
+        let mut discard_targets: Vec<String> = Vec::new();
+        for entry in &unstaged_entries {
+            stage_targets.push(entry.path().to_string());
+            discard_targets.push(entry.path().to_string());
+        }
+        for entry in &staged_entries {
+            unstage_targets.push(entry.path().to_string());
+            if let Some(old) = entry.old_path() {
+                unstage_targets.push(old.to_string());
+            }
+        }
+        for entry in &server_entries {
+            if native_ready {
+                if path_is_staged(&staged_paths, entry.path()) {
+                    unstage_targets.push(entry.path().to_string());
+                } else {
+                    stage_targets.push(entry.path().to_string());
+                }
+            }
+        }
+        dedup_paths(&mut stage_targets);
+        dedup_paths(&mut unstage_targets);
+        dedup_paths(&mut discard_targets);
 
         let toolbar = workbench_toolbar(
             ui,
             &p,
-            scope,
-            files.len(),
-            turn_files.len(),
-            additions,
-            deletions,
-            mode,
-            all_staged,
-            any_staged,
-            repo.is_some(),
+            &ToolbarInputs {
+                scope,
+                native: use_native,
+                files: total_entries,
+                turn: turn_count,
+                additions,
+                deletions,
+                mode,
+                can_stage: !stage_targets.is_empty(),
+                can_unstage: !unstage_targets.is_empty(),
+                can_discard: !discard_targets.is_empty(),
+                applying,
+                comments: comments.count(),
+            },
         );
         if let Some(next) = toolbar.scope
             && next != scope
         {
-            ui.memory_mut(|memory| memory.data.insert_temp(scope_id, next.index()));
+            next_scope = Some(next);
+            scope = next;
         }
         if let Some(next) = toolbar.mode
             && next != mode
         {
-            ui.memory_mut(|memory| memory.data.insert_temp(mode_id, next.index()));
+            next_mode = Some(next);
+            mode = next;
         }
-        if toolbar.stage {
-            for file in &shown {
-                if !file_is_staged(&staging.staged, &file.file) {
-                    actions.push(FileAction::Stage(file.file.clone()));
-                }
+        if toolbar.stage_all && !applying {
+            for path in &stage_targets {
+                pending.queue_file(path, GitFileOp::Stage);
+            }
+        } else if toolbar.unstage_all && !applying {
+            for path in &unstage_targets {
+                pending.queue_file(path, GitFileOp::Unstage);
+            }
+        } else if toolbar.discard_all && !applying {
+            for path in &discard_targets {
+                pending.queue_file(path, GitFileOp::Discard);
             }
         }
-        if toolbar.unstage {
-            for file in &shown {
-                if file_is_staged(&staging.staged, &file.file) {
-                    actions.push(FileAction::Unstage(file.file.clone()));
-                }
-            }
-        }
-        if toolbar.discard {
-            for file in &shown {
-                actions.push(FileAction::Discard(file.file.clone()));
-            }
+        if toolbar.attach_comments && comments.count() > 0 {
+            pending.compose.push(format_comments(&comments.sorted()));
         }
 
-        let loading = active.is_some_and(|chat| chat.loading) && files.is_empty();
+        let loading = (use_native && !git_loaded && git_loading)
+            || (server_needed
+                && total_entries == 0
+                && app.model.active.as_ref().is_some_and(|chat| chat.loading));
 
-        if shown.is_empty() {
+        if total_entries == 0 {
             ScrollArea::vertical()
-                .id_salt(("changes-empty-scroll", session_id.clone()))
+                .id_salt((
+                    "changes-empty-scroll",
+                    session_id.clone(),
+                    workspace.clone(),
+                ))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if let rchamber_app::Connection::Failed(reason) = &app.model.connection {
-                        ui.add_space(12.0);
+                    if let Some(message) = &git_error
+                        && (native_ready || scope == Scope::Changed)
+                    {
+                        ui.add_space(10.0);
+                        error_banner(ui, &p, message, &mut pending, !applying);
+                    }
+                    if let Some(message) = connection_failure(app) {
+                        ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             ui.add_space(12.0);
                             ui.vertical(|ui| {
                                 ui.set_width((ui.available_width() - 12.0).max(80.0));
-                                if surfaces::error_banner(ui, &p, reason, "Retry")
+                                if surfaces::error_banner(ui, &p, &message, "Retry")
                                     && let Some(id) = &session_id
                                 {
-                                    app.backend.send(rchamber_app::Action::LoadDiff(id.clone()));
+                                    app.backend.send(Action::LoadDiff(id.clone()));
                                 }
                             });
                         });
-                    } else if loading {
+                    }
+                    if git_truncated {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.vertical(|ui| {
+                                ui.set_width((ui.available_width() - 12.0).max(80.0));
+                                ui.label(
+                                    RichText::new(
+                                        "Diff output was truncated because it is very large.",
+                                    )
+                                    .font(theme::font(11.5))
+                                    .color(p.warning_text),
+                                );
+                            });
+                        });
+                    }
+                    if loading {
                         surfaces::loading_state(ui, &p, "Loading changes…");
+                    } else if use_native && git_truncated && total_entries == 0 {
+                        surfaces::empty_state(
+                            ui,
+                            &p,
+                            Icon::Diff,
+                            "Diff is too large to display",
+                            "The output exceeded the diff size limit. Review the file in the Git panel.",
+                        );
+                    } else if use_native && native_ready && git_loaded && git_error.is_none() {
+                        clean_state(ui, &p);
                     } else {
                         empty_state(ui, &p, scope);
                     }
                 });
         } else {
-            let (tree, reload) = diff_tree_mode(ui, &p, &session_id, spinning);
+            let spinning = (use_native && (git_loading || applying)) || server_spinning;
+            let (tree, reload) = diff_tree_mode(ui, &p, &session_id, &workspace, spinning);
             if reload {
-                ui.memory_mut(|memory| {
-                    memory.data.insert_temp(spin_id, now + 0.7);
-                });
-                if let Some(id) = &session_id {
-                    app.backend.send(rchamber_app::Action::LoadDiff(id.clone()));
+                if use_native {
+                    pending.refresh_git = true;
+                } else {
+                    pending.refresh_server = true;
+                    if native_ready {
+                        pending.refresh_git = true;
+                    }
                 }
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(120));
+                if server_spinning || (!use_native && !native_ready) && session_id.is_some() {
+                    ui.memory_mut(|m| m.data.insert_temp(spin_id, now_ui + 0.7));
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(120));
+                }
+                if git_loading || applying {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(80));
+                }
             }
-            let expanded = expanded_dirs(ui, &session_id, &shown);
-            let mode = DiffMode::from_index(
-                ui.memory(|memory| memory.data.get_temp::<u8>(mode_id).unwrap_or(0)),
-            );
+            let all_paths: Vec<&str> = staged_entries
+                .iter()
+                .chain(unstaged_entries.iter())
+                .chain(server_entries.iter())
+                .map(Entry::path)
+                .collect();
+            let expanded = expanded_dirs_for(ui, &session_id, &workspace, &all_paths);
             let mut diff = DiffCtx {
                 session: session_id.as_deref(),
-                scope: &scope,
+                scope,
                 mode,
-                staged: &staging.staged,
-                can_stage: repo.is_some(),
-                actions: &mut actions,
+                workspace: &workspace,
+                revision,
+                applying,
+                native_ready,
+                staged_paths: &staged_paths,
+                blobs: &app.model.git.blobs,
+                pending: &mut pending,
+                comments: &mut comments,
+                draft: &mut draft,
+                now_ms,
             };
-
             ScrollArea::vertical()
-                .id_salt(("changes-scroll", session_id.clone()))
+                .id_salt((
+                    "changes-scroll",
+                    session_id.clone(),
+                    workspace.clone(),
+                    scope.index(),
+                ))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if tree {
-                        tree_rows(ui, &p, &shown, &expanded, &mut diff);
-                    } else {
-                        ui.add_space(2.0);
-                        let single = shown.len() == 1;
-                        for file in &shown {
-                            file_block(ui, &p, file, 0, false, single, &mut diff);
+                    if let Some(message) = &git_error
+                        && (native_ready || scope == Scope::Changed)
+                    {
+                        ui.add_space(8.0);
+                        error_banner(ui, &p, message, diff.pending, !diff.applying);
+                    }
+                    if git_truncated {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(
+                                    "Diff output was truncated because it is very large.",
+                                )
+                                .font(theme::font(11.5))
+                                .color(p.warning_text),
+                            );
+                        });
+                    }
+                    if use_native {
+                        let single = total_entries == 1;
+                        if !staged_entries.is_empty() {
+                            section_header(ui, &p, "Staged changes", staged_entries.len());
+                            render_entries(
+                                ui,
+                                &p,
+                                &staged_entries,
+                                &expanded,
+                                tree,
+                                single,
+                                &mut diff,
+                            );
                         }
+                        if !unstaged_entries.is_empty() {
+                            section_header(ui, &p, "Changes", unstaged_entries.len());
+                            render_entries(
+                                ui,
+                                &p,
+                                &unstaged_entries,
+                                &expanded,
+                                tree,
+                                single,
+                                &mut diff,
+                            );
+                        }
+                    } else if !server_entries.is_empty() {
+                        render_entries(
+                            ui,
+                            &p,
+                            &server_entries,
+                            &expanded,
+                            tree,
+                            server_entries.len() == 1,
+                            &mut diff,
+                        );
                     }
                     ui.add_space(16.0);
                 });
         }
     }
 
-    if !actions.is_empty() {
-        apply_actions(ui, app, repo.as_deref(), &actions);
+    // Restore state taken out for rendering.
+    app.model.git.unstaged = unstaged;
+    app.model.git.staged = staged;
+    if server_needed && let Some(chat) = app.model.active.as_mut() {
+        chat.diff = server_files;
     }
-}
-
-#[derive(Clone, Default)]
-struct Staging {
-    root: Option<PathBuf>,
-    staged: HashSet<String>,
-    loaded_at: f64,
-}
-
-fn staging_cache(ui: &Ui, workspace: &str) -> Staging {
-    let now = ui.input(|input| input.time);
-    let id = Id::unique("changes-git-staging");
-    let root = rchamber_git::discover(Path::new(workspace));
-    let mut cache = ui
-        .ctx()
-        .data(|data| data.get_temp::<Staging>(id))
-        .unwrap_or_default();
-    if cache.root != root || cache.loaded_at == 0.0 || now - cache.loaded_at > 1.5 {
-        let staged = root
-            .as_deref()
-            .and_then(|root| rchamber_git::status(root).ok())
-            .map(|status| {
-                status
-                    .staged()
-                    .map(|file| file.path.clone())
-                    .collect::<HashSet<String>>()
-            })
-            .unwrap_or_default();
-        cache = Staging {
-            root,
-            staged,
-            loaded_at: now,
-        };
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(id, cache.clone()));
+    diff_comments::save_store(ui.ctx(), &workspace, &comments);
+    diff_comments::save_draft(ui.ctx(), &workspace, &draft);
+    if let Some(next) = next_scope {
+        ui.memory_mut(|m| m.data.insert_temp(scope_id, next.index()));
     }
-    cache
-}
+    if let Some(next) = next_mode {
+        ui.memory_mut(|m| m.data.insert_temp(mode_id, next.index()));
+    }
 
-fn file_is_staged(staged: &HashSet<String>, path: &str) -> bool {
-    staged.iter().any(|candidate| path_matches(candidate, path))
-}
-
-fn apply_actions(ui: &Ui, app: &mut RustChamber, repo: Option<&Path>, actions: &[FileAction]) {
-    let Some(repo) = repo else {
-        app.model
-            .toast(ToastKind::Warning, "This workspace is not a Git repository");
-        return;
-    };
-    let mut staged = 0;
-    let mut unstaged = 0;
-    let mut discarded = 0;
-    let mut error: Option<String> = None;
-    for action in actions {
-        let path = match action {
-            FileAction::Stage(path) | FileAction::Unstage(path) | FileAction::Discard(path) => {
-                git_path(repo, path)
+    // Dispatch queued work through the backend actor.
+    if pending.refresh_git
+        && let Some(request_id) = app.model.git_request_refresh(&workspace)
+    {
+        app.backend.send(Action::GitRefresh {
+            workspace: workspace.clone(),
+            request_id,
+        });
+    }
+    if pending.refresh_server
+        && let Some(id) = &session_id
+    {
+        app.backend.send(Action::LoadDiff(id.clone()));
+    }
+    if let Some(apply) = pending.apply {
+        let request_id = app.model.git_request_apply(&workspace);
+        match apply {
+            PendingApply::Hunk {
+                file,
+                patch,
+                reverse,
+            } => {
+                app.backend.send(Action::GitApplyHunk {
+                    workspace: workspace.clone(),
+                    request_id,
+                    file,
+                    patch,
+                    reverse,
+                });
             }
-        };
-        let result = match action {
-            FileAction::Stage(_) => rchamber_git::stage(repo, &path).map(|()| staged += 1),
-            FileAction::Unstage(_) => rchamber_git::unstage(repo, &path).map(|()| unstaged += 1),
-            FileAction::Discard(_) => rchamber_git::discard(repo, &path, false).map(|()| {
-                discarded += 1;
-            }),
-        };
-        if let Err(failure) = result {
-            error = Some(failure.to_string());
+            PendingApply::Lines {
+                file,
+                patch,
+                reverse,
+            } => {
+                app.backend.send(Action::GitApplyLines {
+                    workspace: workspace.clone(),
+                    request_id,
+                    file,
+                    patch,
+                    reverse,
+                });
+            }
+        }
+    } else if let Some((operation, paths)) = pending.files
+        && !paths.is_empty()
+    {
+        let request_id = app.model.git_request_apply(&workspace);
+        app.backend.send(Action::GitFileAction {
+            workspace: workspace.clone(),
+            request_id,
+            paths,
+            operation,
+        });
+    }
+    for spec in pending.blobs {
+        if let Some(request_id) = app.model.git_request_blob(&workspace, &spec) {
+            app.backend.send(Action::GitBlob {
+                workspace: workspace.clone(),
+                request_id,
+                spec,
+            });
         }
     }
-    if let Some(error) = error {
-        app.model.toast(ToastKind::Error, error);
-    } else {
-        let mut parts = Vec::new();
-        if staged > 0 {
-            parts.push(format!("Staged {staged}"));
-        }
-        if unstaged > 0 {
-            parts.push(format!("Unstaged {unstaged}"));
-        }
-        if discarded > 0 {
-            parts.push(format!("Discarded {discarded}"));
-        }
-        if !parts.is_empty() {
-            app.model.toast(ToastKind::Success, parts.join(" · "));
-        }
+    for text in pending.compose {
+        app.model.queue_compose(&text);
     }
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(Id::unique("changes-git-staging"), Staging::default()));
-    ui.ctx().request_repaint();
 }
 
-struct ToolbarResult {
-    scope: Option<Scope>,
-    mode: Option<DiffMode>,
-    stage: bool,
-    unstage: bool,
-    discard: bool,
+fn connection_failure(app: &RustChamber) -> Option<String> {
+    match &app.model.connection {
+        rchamber_app::Connection::Failed(reason) => Some(reason.clone()),
+        _ => None,
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn workbench_toolbar(
-    ui: &mut Ui,
-    p: &Palette,
+fn dedup_paths(paths: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    paths.retain(|path| seen.insert(path.clone()));
+}
+
+fn queue_retry(enabled: bool, clicked: bool, pending: &mut Pending) {
+    if enabled && clicked {
+        pending.refresh_git = true;
+    }
+}
+
+fn error_banner(ui: &mut Ui, p: &Palette, message: &str, pending: &mut Pending, enabled: bool) {
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.vertical(|ui| {
+            ui.set_width((ui.available_width() - 12.0).max(80.0));
+            let clicked = surfaces::error_banner(ui, p, message, "Retry");
+            queue_retry(enabled, clicked, pending);
+        });
+    });
+}
+
+struct ToolbarInputs {
     scope: Scope,
+    native: bool,
     files: usize,
     turn: usize,
     additions: u32,
     deletions: u32,
     mode: DiffMode,
-    all_staged: bool,
-    any_staged: bool,
     can_stage: bool,
-) -> ToolbarResult {
-    let can_stage = can_stage && files > 0;
+    can_unstage: bool,
+    can_discard: bool,
+    applying: bool,
+    comments: usize,
+}
+
+#[derive(Default)]
+struct ToolbarResult {
+    scope: Option<Scope>,
+    mode: Option<DiffMode>,
+    stage_all: bool,
+    unstage_all: bool,
+    discard_all: bool,
+    attach_comments: bool,
+}
+
+fn workbench_toolbar(ui: &mut Ui, p: &Palette, input: &ToolbarInputs) -> ToolbarResult {
     let width = ui.available_width();
     let narrow = width < TOOLBAR_WIDE;
+    let tight = width < TOOLBAR_TIGHT;
     let height = if narrow {
         TOOLBAR_HEIGHT * 2.0
     } else {
@@ -401,198 +808,204 @@ fn workbench_toolbar(
         Stroke::new(theme::HAIRLINE, p.border),
     );
 
-    let mut result = ToolbarResult {
-        scope: None,
-        mode: None,
-        stage: false,
-        unstage: false,
-        discard: false,
-    };
-    if can_stage
+    let mut result = ToolbarResult::default();
+    let can_act = !input.applying;
+    if (input.can_stage || input.can_unstage)
+        && can_act
         && ui.ui_contains_pointer()
-        && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S))
+        && ui.input_mut(|i| {
+            i.consume_key(Modifiers::COMMAND, Key::S) || i.consume_key(Modifiers::CTRL, Key::S)
+        })
     {
-        if all_staged {
-            result.unstage = true;
+        if input.can_stage {
+            result.stage_all = true;
         } else {
-            result.stage = true;
+            result.unstage_all = true;
         }
     }
-    let mut index = mode.index() as usize;
     let arm_id = Id::unique("changes-discard-all");
     let armed = ui
-        .memory(|memory| memory.data.get_temp::<f64>(arm_id))
-        .is_some_and(|stamp| ui.input(|input| input.time - stamp < 3.0));
+        .memory(|m| m.data.get_temp::<f64>(arm_id))
+        .is_some_and(|stamp| ui.input(|i| i.time - stamp < 3.0));
 
+    let mut index = input.mode.index() as usize;
     if narrow {
-        let row = egui::Rect::from_min_size(band.min, Vec2::new(width, TOOLBAR_HEIGHT));
+        let row = Rect::from_min_size(band.min, Vec2::new(width, TOOLBAR_HEIGHT));
         let mut row_ui = ui.new_child(
-            egui::UiBuilder::new()
+            UiBuilder::new()
                 .max_rect(row.shrink2(Vec2::new(8.0, 4.0)))
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        if let Some(next) = scope_selector(&mut row_ui, p, scope, files, turn, true) {
+        if let Some(next) = scope_selector(
+            &mut row_ui,
+            p,
+            input.scope,
+            input.files,
+            input.turn,
+            input.native,
+            true,
+        ) {
             result.scope = Some(next);
         }
         row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            stats_label(ui, p, additions, deletions);
+            stats_label(ui, p, input.additions, input.deletions);
         });
 
-        let row = egui::Rect::from_min_size(
-            egui::Pos2::new(band.left(), band.top() + TOOLBAR_HEIGHT),
+        let row = Rect::from_min_size(
+            Pos2::new(band.left(), band.top() + TOOLBAR_HEIGHT),
             Vec2::new(width, TOOLBAR_HEIGHT),
         );
         let mut row_ui = ui.new_child(
-            egui::UiBuilder::new()
+            UiBuilder::new()
                 .max_rect(row.shrink2(Vec2::new(8.0, 4.0)))
                 .layout(Layout::right_to_left(Align::Center)),
         );
         row_ui.spacing_mut().item_spacing.x = 6.0;
-        stage_controls(
-            &mut row_ui,
-            p,
-            &mut result,
-            all_staged,
-            any_staged,
-            can_stage,
-            armed,
-            arm_id,
-            true,
-            width < TOOLBAR_TIGHT,
-        );
         if widgets::segmented_ex(&mut row_ui, &["Unified", "Split"], &mut index, 26.0, p) {
             result.mode = Some(DiffMode::from_index(index as u8));
         }
+        action_buttons(&mut row_ui, p, input, &mut result, armed, arm_id, tight);
     } else {
         let row = band.shrink2(Vec2::new(8.0, 4.0));
         let mut row_ui = ui.new_child(
-            egui::UiBuilder::new()
+            UiBuilder::new()
                 .max_rect(row)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        if let Some(next) = scope_selector(&mut row_ui, p, scope, files, turn, false) {
+        if let Some(next) = scope_selector(
+            &mut row_ui,
+            p,
+            input.scope,
+            input.files,
+            input.turn,
+            input.native,
+            false,
+        ) {
             result.scope = Some(next);
         }
         row_ui.spacing_mut().item_spacing.x = 8.0;
         row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            stage_controls(
-                ui,
-                p,
-                &mut result,
-                all_staged,
-                any_staged,
-                can_stage,
-                armed,
-                arm_id,
-                false,
-                false,
-            );
-            stats_label(ui, p, additions, deletions);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            action_buttons(ui, p, input, &mut result, armed, arm_id, false);
+            stats_label(ui, p, input.additions, input.deletions);
             if widgets::segmented_ex(ui, &["Unified", "Split"], &mut index, 26.0, p) {
                 result.mode = Some(DiffMode::from_index(index as u8));
             }
         });
     }
-
-    if result.discard {
-        ui.memory_mut(|memory| memory.data.remove_temp::<f64>(arm_id));
+    if result.discard_all {
+        ui.memory_mut(|m| m.data.remove_temp::<f64>(arm_id));
     }
     result
 }
 
-fn stage_controls(
+fn action_buttons(
     ui: &mut Ui,
     p: &Palette,
+    input: &ToolbarInputs,
     result: &mut ToolbarResult,
-    all_staged: bool,
-    any_staged: bool,
-    can_stage: bool,
     armed: bool,
     arm_id: Id,
-    compact: bool,
     tight: bool,
 ) {
-    let primary = if all_staged {
-        widgets::button_ex(
+    let can_act = !input.applying;
+    if input.comments > 0 {
+        let label = if tight {
+            String::new()
+        } else {
+            format!("Comments ({})", input.comments)
+        };
+        let response = widgets::button_ex(
             ui,
-            if tight {
-                ""
-            } else if compact {
-                "Unstage"
+            &label,
+            Some(Icon::MessageSquare),
+            widgets::ButtonVariant::Outline,
+            widgets::ButtonSize::App,
+            can_act,
+            p,
+        );
+        let response = if tight {
+            response.on_hover_text(format!(
+                "Attach all {} review comments to chat",
+                input.comments
+            ))
+        } else {
+            response.on_hover_text("Attach all review comments to chat")
+        };
+        if response.clicked() {
+            result.attach_comments = true;
+        }
+    }
+    if input.can_discard {
+        let label = if armed {
+            "Confirm"
+        } else if tight {
+            ""
+        } else {
+            "Discard all"
+        };
+        let discard = widgets::button_ex(
+            ui,
+            label,
+            Some(Icon::Trash),
+            widgets::ButtonVariant::Outline,
+            widgets::ButtonSize::App,
+            can_act,
+            p,
+        );
+        let discard = if armed {
+            discard.on_hover_text("Click again to discard all unstaged changes")
+        } else {
+            discard.on_hover_text("Discard all unstaged changes")
+        };
+        if discard.clicked() && can_act {
+            if armed {
+                result.discard_all = true;
             } else {
-                "Unstage all"
-            },
+                ui.memory_mut(|m| {
+                    m.data.insert_temp(arm_id, ui.input(|i| i.time));
+                });
+            }
+        }
+    }
+    if input.can_unstage {
+        let label = if tight { "" } else { "Unstage all" };
+        let unstage = widgets::button_ex(
+            ui,
+            label,
             Some(Icon::Check),
             widgets::ButtonVariant::Outline,
             widgets::ButtonSize::App,
-            can_stage && any_staged,
+            can_act,
             p,
-        )
-    } else {
-        widgets::button_ex(
+        );
+        let unstage = if tight {
+            unstage.on_hover_text("Unstage all staged changes")
+        } else {
+            unstage
+        };
+        if unstage.clicked() {
+            result.unstage_all = true;
+        }
+    }
+    if input.can_stage {
+        let label = if tight { "" } else { "Stage all (⌘S)" };
+        let stage = widgets::button_ex(
             ui,
-            if tight {
-                ""
-            } else if compact {
-                "Stage (⌘S)"
-            } else {
-                "Stage all (⌘S)"
-            },
+            label,
             Some(Icon::CheckCheck),
             widgets::ButtonVariant::Primary,
             widgets::ButtonSize::App,
-            can_stage,
+            can_act,
             p,
-        )
-    };
-    let primary = if tight {
-        primary.on_hover_text(if all_staged {
-            "Unstage all files"
+        );
+        let stage = if tight {
+            stage.on_hover_text("Stage all changes (⌘S)")
         } else {
-            "Stage all files (⌘S)"
-        })
-    } else {
-        primary
-    };
-    if primary.clicked() {
-        if all_staged {
-            result.unstage = true;
-        } else {
-            result.stage = true;
-        }
-    }
-    let discard_label = if armed {
-        "Confirm discard"
-    } else if tight {
-        ""
-    } else if compact {
-        "Discard"
-    } else {
-        "Discard all"
-    };
-    let discard = widgets::button_ex(
-        ui,
-        discard_label,
-        Some(Icon::Trash),
-        widgets::ButtonVariant::Outline,
-        widgets::ButtonSize::App,
-        can_stage && any_staged,
-        p,
-    );
-    let discard = if tight && !armed {
-        discard.on_hover_text("Discard all files")
-    } else {
-        discard
-    };
-    if discard.clicked() {
-        if armed {
-            result.discard = true;
-        } else {
-            ui.memory_mut(|memory| {
-                memory
-                    .data
-                    .insert_temp(arm_id, ui.input(|input| input.time))
-            });
+            stage
+        };
+        if stage.clicked() {
+            result.stage_all = true;
         }
     }
 }
@@ -608,12 +1021,12 @@ fn stats_label(ui: &mut Ui, p: &Palette, additions: u32, deletions: u32) {
     let width = added.size().x + 8.0 + removed.size().x;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
     ui.painter().galley(
-        egui::Pos2::new(rect.left(), rect.center().y - added.size().y * 0.5),
+        Pos2::new(rect.left(), rect.center().y - added.size().y * 0.5),
         added,
         p.green,
     );
     ui.painter().galley(
-        egui::Pos2::new(
+        Pos2::new(
             rect.left() + width - removed.size().x,
             rect.center().y - removed.size().y * 0.5,
         ),
@@ -622,38 +1035,34 @@ fn stats_label(ui: &mut Ui, p: &Palette, additions: u32, deletions: u32) {
     );
 }
 
-fn git_path(repo: &Path, path: &str) -> String {
-    Path::new(path)
-        .strip_prefix(repo)
-        .map(|rest| rest.to_string_lossy().to_string())
-        .unwrap_or_else(|_| path.trim_start_matches("./").to_string())
-}
-
 struct DiffCtx<'a> {
     session: Option<&'a str>,
-    scope: &'a Scope,
+    scope: Scope,
     mode: DiffMode,
-    staged: &'a HashSet<String>,
-    can_stage: bool,
-    actions: &'a mut Vec<FileAction>,
+    workspace: &'a str,
+    revision: u64,
+    applying: bool,
+    native_ready: bool,
+    staged_paths: &'a HashSet<String>,
+    blobs: &'a HashMap<String, GitBlob>,
+    pending: &'a mut Pending,
+    comments: &'a mut CommentStore,
+    draft: &'a mut CommentDraft,
+    now_ms: f64,
 }
 
 fn diff_tree_mode(
     ui: &mut Ui,
     p: &Palette,
     session: &Option<String>,
+    workspace: &str,
     spinning: bool,
 ) -> (bool, bool) {
-    let id = Id::unique(("changes-tree-mode", session.clone()));
-    if ui
-        .memory(|memory| memory.data.get_temp::<bool>(id))
-        .is_none()
-    {
-        ui.memory_mut(|memory| memory.data.insert_temp(id, true));
+    let id = Id::unique(("changes-tree-mode", session.clone(), workspace));
+    if ui.memory(|m| m.data.get_temp::<bool>(id)).is_none() {
+        ui.memory_mut(|m| m.data.insert_temp(id, true));
     }
-    let mut tree = ui
-        .memory(|memory| memory.data.get_temp::<bool>(id))
-        .unwrap_or(true);
+    let mut tree = ui.memory(|m| m.data.get_temp::<bool>(id)).unwrap_or(true);
     let mut changed = false;
     let mut reload = false;
     ui.horizontal(|ui| {
@@ -685,7 +1094,7 @@ fn diff_tree_mode(
             }
         });
         if changed {
-            ui.memory_mut(|memory| memory.data.insert_temp(id, tree));
+            ui.memory_mut(|m| m.data.insert_temp(id, tree));
         }
     });
     surfaces::hairline(ui, p);
@@ -704,69 +1113,105 @@ fn view_toggle(ui: &mut Ui, p: &Palette, icon: Icon, active: bool, tip: &str) ->
     icons::paint(
         ui,
         icon,
-        egui::Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
+        Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
         if active { p.fg } else { p.fg_muted },
     );
     response.on_hover_text(tip).clicked()
 }
 
-fn expanded_dirs(ui: &mut Ui, session: &Option<String>, files: &[&FileDiff]) -> HashSet<String> {
-    let id = Id::unique(("changes-expanded", session.clone()));
-    let initialized = Id::unique(("changes-expanded-init", session.clone()));
+fn expanded_dirs_for(
+    ui: &mut Ui,
+    session: &Option<String>,
+    workspace: &str,
+    paths: &[&str],
+) -> HashSet<String> {
+    let id = Id::unique(("changes-expanded", session.clone(), workspace));
+    let initialized = Id::unique(("changes-expanded-init", session.clone(), workspace));
     let mut expanded = ui
-        .memory(|memory| memory.data.get_temp::<HashSet<String>>(id))
+        .memory(|m| m.data.get_temp::<HashSet<String>>(id))
         .unwrap_or_default();
     if !ui
-        .memory(|memory| memory.data.get_temp::<bool>(initialized))
+        .memory(|m| m.data.get_temp::<bool>(initialized))
         .unwrap_or(false)
     {
-        for file in files {
-            if let Some((head, _)) = file.file.split_once('/') {
+        for path in paths {
+            if let Some((head, _)) = path.split_once('/') {
                 expanded.insert(head.to_string());
             }
         }
-        ui.memory_mut(|memory| memory.data.insert_temp(initialized, true));
+        ui.memory_mut(|m| m.data.insert_temp(initialized, true));
     }
-    ui.memory_mut(|memory| memory.data.insert_temp(id, expanded.clone()));
+    ui.memory_mut(|m| m.data.insert_temp(id, expanded.clone()));
     expanded
 }
 
-fn tree_rows(
+fn section_header(ui: &mut Ui, p: &Palette, title: &str, count: usize) {
+    ui.add_space(4.0);
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), SECTION_HEADER_HEIGHT),
+        Sense::hover(),
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 14.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        title.to_uppercase(),
+        theme::font_semibold(10.5),
+        p.fg_muted,
+    );
+    ui.painter().text(
+        Pos2::new(rect.right() - 12.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        count.to_string(),
+        theme::font_mono(11.0),
+        p.fg_faint,
+    );
+}
+
+fn render_entries(
     ui: &mut Ui,
     p: &Palette,
-    files: &[&FileDiff],
+    entries: &[Entry],
     expanded: &HashSet<String>,
+    tree: bool,
+    single: bool,
     diff: &mut DiffCtx,
 ) {
-    let mut nodes: Vec<DirNode> = Vec::new();
-    let mut top_files: Vec<usize> = Vec::new();
-    for (index, file) in files.iter().enumerate() {
-        if file.file.contains('/') {
-            insert_path(&mut nodes, "", &file.file, index);
-        } else {
-            top_files.push(index);
-        }
-    }
-    sort_nodes(&mut nodes);
-    let mut toggles: Vec<(String, bool)> = Vec::new();
-    ui.add_space(2.0);
-    walk(ui, p, &nodes, files, expanded, diff, &mut toggles);
-    for index in top_files {
-        if let Some(file) = files.get(index) {
-            file_block(ui, p, file, 0, true, files.len() == 1, diff);
-        }
-    }
-    if !toggles.is_empty() {
-        let id = Id::unique(("changes-expanded", diff.session.map(str::to_string)));
-        let mut next = expanded.clone();
-        for (path, open) in toggles {
-            if open {
-                next.insert(path);
+    if tree {
+        let mut nodes: Vec<DirNode> = Vec::new();
+        let mut top_files: Vec<usize> = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.path().contains('/') {
+                insert_path(&mut nodes, "", entry.path(), index);
             } else {
-                next.remove(&path);
+                top_files.push(index);
             }
         }
-        ui.memory_mut(|memory| memory.data.insert_temp(id, next));
+        sort_nodes(&mut nodes);
+        let mut toggles: Vec<(String, bool)> = Vec::new();
+        ui.add_space(2.0);
+        walk_entries(ui, p, &nodes, entries, expanded, diff, single, &mut toggles);
+        for index in top_files {
+            if let Some(entry) = entries.get(index) {
+                file_block(ui, p, entry, 0, true, single, diff);
+            }
+        }
+        if !toggles.is_empty() {
+            let id = Id::unique(("changes-expanded", diff.session, diff.workspace));
+            let mut next = expanded.clone();
+            for (path, open) in toggles {
+                if open {
+                    next.insert(path);
+                } else {
+                    next.remove(&path);
+                }
+            }
+            ui.memory_mut(|m| m.data.insert_temp(id, next));
+        }
+    } else {
+        ui.add_space(2.0);
+        for entry in entries {
+            file_block(ui, p, entry, 0, false, single, diff);
+        }
     }
 }
 
@@ -825,13 +1270,14 @@ fn sort_nodes(nodes: &mut [DirNode]) {
     }
 }
 
-fn walk(
+fn walk_entries(
     ui: &mut Ui,
     p: &Palette,
     nodes: &[DirNode],
-    files: &[&FileDiff],
+    entries: &[Entry],
     expanded: &HashSet<String>,
     diff: &mut DiffCtx,
+    single: bool,
     toggles: &mut Vec<(String, bool)>,
 ) {
     for node in nodes {
@@ -842,10 +1288,19 @@ fn walk(
             toggles.push((node.path.clone(), !open));
         }
         if open {
-            walk(ui, p, &node.children, files, expanded, diff, toggles);
+            walk_entries(
+                ui,
+                p,
+                &node.children,
+                entries,
+                expanded,
+                diff,
+                single,
+                toggles,
+            );
             for index in &node.files {
-                if let Some(file) = files.get(*index) {
-                    file_block(ui, p, file, depth + 1, true, files.len() == 1, diff);
+                if let Some(entry) = entries.get(*index) {
+                    file_block(ui, p, entry, depth + 1, true, single, diff);
                 }
             }
         }
@@ -888,7 +1343,7 @@ fn dir_row(
         } else {
             Icon::ChevronRight
         },
-        egui::Rect::from_center_size(egui::Pos2::new(x + 7.0, rect.center().y), Vec2::splat(12.0)),
+        Rect::from_center_size(Pos2::new(x + 7.0, rect.center().y), Vec2::splat(12.0)),
         p.fg_muted,
     );
     let galley = surfaces::truncated_galley(
@@ -899,12 +1354,12 @@ fn dir_row(
         (rect.right() - x - 70.0).max(20.0),
     );
     ui.painter().galley(
-        egui::Pos2::new(x + 20.0, rect.center().y - galley.size().y * 0.5),
+        Pos2::new(x + 20.0, rect.center().y - galley.size().y * 0.5),
         galley,
         p.fg,
     );
     ui.painter().text(
-        egui::Pos2::new(rect.right() - 8.0, rect.center().y),
+        Pos2::new(rect.right() - 8.0, rect.center().y),
         Align2::RIGHT_CENTER,
         count.to_string(),
         theme::font(12.0),
@@ -913,7 +1368,7 @@ fn dir_row(
     response
 }
 
-fn indent_guides(ui: &Ui, rect: egui::Rect, depth: usize, p: &Palette) {
+fn indent_guides(ui: &Ui, rect: Rect, depth: usize, p: &Palette) {
     for level in 0..depth {
         let x = rect.left() + 8.0 + level as f32 * INDENT + 7.0;
         ui.painter().vline(
@@ -930,11 +1385,19 @@ fn scope_selector(
     scope: Scope,
     files: usize,
     turn: usize,
+    native: bool,
     compact: bool,
 ) -> Option<Scope> {
+    let changed_label = if native {
+        "Working tree"
+    } else {
+        "All session changes"
+    };
     let text = match (scope, compact) {
+        (Scope::Changed, false) if native => format!("Working tree · {files}"),
         (Scope::Changed, false) => format!("All session changes ({files} files)"),
         (Scope::Turn, false) => format!("Last turn ({turn} files)"),
+        (Scope::Changed, true) if native => format!("Worktree · {files}"),
         (Scope::Changed, true) => format!("All changes · {files}"),
         (Scope::Turn, true) => format!("Last turn · {turn}"),
     };
@@ -951,22 +1414,22 @@ fn scope_selector(
         );
     }
     ui.painter().galley(
-        egui::Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5),
+        Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5),
         galley,
         p.fg,
     );
     icons::paint(
         ui,
         Icon::ChevronDown,
-        egui::Rect::from_center_size(
-            egui::Pos2::new(rect.right() - 13.0, rect.center().y),
+        Rect::from_center_size(
+            Pos2::new(rect.right() - 13.0, rect.center().y),
             Vec2::splat(13.0),
         ),
         p.fg_muted,
     );
-    let menu_id = Id::unique("changes-scope-menu");
+    let menu_id = Id::unique(("changes-scope-menu", compact));
     let mut open = ui
-        .memory(|memory| memory.data.get_temp::<bool>(menu_id))
+        .memory(|m| m.data.get_temp::<bool>(menu_id))
         .unwrap_or(false);
     let mut chosen = None;
     let mut close_menu = false;
@@ -977,18 +1440,17 @@ fn scope_selector(
         .frame(theme::popover_frame(p))
         .gap(4.0)
         .show(|ui| {
-            ui.set_width(190.0);
+            ui.set_width(210.0);
             for (candidate, label, count) in [
-                (Scope::Changed, "All session changes", files),
+                (Scope::Changed, changed_label, files),
                 (Scope::Turn, "Last turn", turn),
             ] {
                 let row = widgets::menu_item(ui, label, None, None, p);
-                let count_text = count.to_string();
                 let count_galley =
                     ui.painter()
-                        .layout_no_wrap(count_text, theme::font(12.5), p.fg_muted);
+                        .layout_no_wrap(count.to_string(), theme::font(12.5), p.fg_muted);
                 ui.painter().galley(
-                    egui::Pos2::new(
+                    Pos2::new(
                         row.rect.right() - 8.0 - count_galley.size().x,
                         row.rect.center().y - count_galley.size().y * 0.5,
                     ),
@@ -999,8 +1461,8 @@ fn scope_selector(
                     icons::paint(
                         ui,
                         Icon::Check,
-                        egui::Rect::from_center_size(
-                            egui::Pos2::new(row.rect.right() - 26.0, row.rect.center().y),
+                        Rect::from_center_size(
+                            Pos2::new(row.rect.right() - 26.0, row.rect.center().y),
                             Vec2::splat(12.0),
                         ),
                         p.primary,
@@ -1012,10 +1474,7 @@ fn scope_selector(
                 }
             }
         });
-    ui.memory_mut(|memory| memory.data.insert_temp(menu_id, open && !close_menu));
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
-    }
+    ui.memory_mut(|m| m.data.insert_temp(menu_id, open && !close_menu));
     chosen
 }
 
@@ -1033,37 +1492,60 @@ fn empty_state(ui: &mut Ui, p: &Palette, scope: Scope) {
     surfaces::empty_state(ui, p, Icon::Diff, title, hint);
 }
 
+fn clean_state(ui: &mut Ui, p: &Palette) {
+    surfaces::empty_state(
+        ui,
+        p,
+        Icon::CheckCheck,
+        "Working tree clean",
+        "Staged and unstaged edits will appear here.",
+    );
+}
+
+// --- file blocks -----------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
 fn file_block(
     ui: &mut Ui,
     p: &Palette,
-    file: &FileDiff,
+    entry: &Entry,
     depth: usize,
     tree: bool,
     single: bool,
     diff: &mut DiffCtx,
 ) {
-    let open_id = open_id(&diff.session.map(str::to_string), diff.scope, &file.file);
-    let key = format!(
-        "{}:{}:{}",
-        diff.session.unwrap_or("session"),
-        diff.scope.index(),
-        file.file
-    );
-    let staged = file_is_staged(diff.staged, &file.file);
+    let path = entry.path();
+    let key = entry.key(diff.workspace, diff.scope, diff.session);
+    let open_id = Id::unique(("diff-open", diff.workspace, key.clone()));
     let mut open = ui
-        .memory(|memory| memory.data.get_temp::<bool>(open_id))
+        .memory(|m| m.data.get_temp::<bool>(open_id))
         .unwrap_or(single);
     let name = if tree {
-        file_name(&file.file)
+        file_name(path)
     } else {
-        file.file.clone()
+        path.to_string()
     };
-
+    let staged = match entry {
+        Entry::Native { side, .. } => *side == Side::Staged,
+        Entry::Server { .. } => path_is_staged(diff.staged_paths, path),
+    };
+    let can_toggle = match entry {
+        Entry::Native { .. } => true,
+        Entry::Server { .. } => diff.native_ready,
+    };
+    let can_discard = matches!(
+        entry,
+        Entry::Native {
+            side: Side::Unstaged,
+            ..
+        }
+    );
+    let can_act = !diff.applying;
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), FILE_HEADER_HEIGHT),
         Sense::click(),
     );
-    let mut copy_clicked = false;
+    let mut header_clicked_control = false;
     if ui.is_rect_visible(rect) {
         indent_guides(ui, rect, depth, p);
         let x = rect.left() + 8.0 + depth as f32 * INDENT;
@@ -1084,68 +1566,78 @@ fn file_block(
             } else {
                 Icon::ChevronRight
             },
-            egui::Rect::from_center_size(
-                egui::Pos2::new(x + 9.0, rect.center().y),
-                Vec2::splat(13.0),
-            ),
+            Rect::from_center_size(Pos2::new(x + 9.0, rect.center().y), Vec2::splat(13.0)),
             p.fg_muted,
         );
-        let status = file.status.clone().unwrap_or_else(|| "modified".into());
-        let (letter, color) = status_mark(&status, p);
+        let status = entry.status();
+        let (letter, color) = status_mark(status, p);
         surfaces::status_letter(
             ui,
-            egui::Rect::from_center_size(
-                egui::Pos2::new(x + 29.0, rect.center().y),
-                Vec2::new(16.0, 16.0),
-            ),
+            Rect::from_center_size(Pos2::new(x + 29.0, rect.center().y), Vec2::new(16.0, 16.0)),
             p,
             letter,
             color,
         );
-        let (icon, tint) = file_visual(&file.file, p);
+        let (icon, tint) = file_visual(path, p);
         icons::paint(
             ui,
             icon,
-            egui::Rect::from_center_size(
-                egui::Pos2::new(x + 46.0, rect.center().y),
-                Vec2::splat(14.0),
-            ),
+            Rect::from_center_size(Pos2::new(x + 46.0, rect.center().y), Vec2::splat(14.0)),
             tint,
         );
 
-        let actions_width = if diff.can_stage { 68.0 } else { 24.0 };
-        let stats_width = 84.0;
+        let mut action_x = rect.right() - 14.0;
+        let copy_rect =
+            Rect::from_center_size(Pos2::new(action_x, rect.center().y), Vec2::splat(20.0));
+        let mut discard_rect = None;
+        if can_discard {
+            action_x -= 22.0;
+            discard_rect = Some(Rect::from_center_size(
+                Pos2::new(action_x, rect.center().y),
+                Vec2::splat(20.0),
+            ));
+        }
+        let mut stage_rect = None;
+        if can_toggle {
+            action_x -= 22.0;
+            stage_rect = Some(Rect::from_center_size(
+                Pos2::new(action_x, rect.center().y),
+                Vec2::splat(20.0),
+            ));
+        }
+        let stats_right = action_x - 10.0 - 8.0;
+
         let text_left = x + 58.0;
-        let text_right = rect.right() - stats_width - actions_width - 8.0;
-        let (path_color, name_color) = match file.file.rsplit_once('/') {
+        let text_right = stats_right - 84.0 - 6.0;
+        let (path_color, name_color) = match path.rsplit_once('/') {
             Some(_) if tree => (p.fg_muted, p.fg),
             _ => (p.fg, p.fg),
         };
         let dir_label = if tree {
             String::new()
         } else {
-            file.file
-                .rsplit_once('/')
+            path.rsplit_once('/')
                 .map(|(dir, _)| format!("{dir}/"))
                 .unwrap_or_default()
         };
+        let available_text = (text_right - text_left).max(24.0);
         let dir_galley = surfaces::truncated_galley(
             ui,
             dir_label,
             theme::font(13.0),
             path_color,
-            ((text_right - text_left) * 0.52).max(20.0),
+            (available_text * 0.52).max(8.0),
         );
         ui.painter().galley(
-            egui::Pos2::new(text_left, rect.center().y - dir_galley.size().y * 0.5),
+            Pos2::new(text_left, rect.center().y - dir_galley.size().y * 0.5),
             dir_galley.clone(),
             path_color,
         );
-        let name_width = (text_right - text_left - dir_galley.size().x).max(24.0);
+        let name_width = (available_text - dir_galley.size().x).max(24.0);
         let name_galley =
             surfaces::truncated_galley(ui, name.clone(), theme::font(13.0), name_color, name_width);
         ui.painter().galley(
-            egui::Pos2::new(
+            Pos2::new(
                 text_left + dir_galley.size().x,
                 rect.center().y - name_galley.size().y * 0.5,
             ),
@@ -1153,49 +1645,53 @@ fn file_block(
             name_color,
         );
 
-        let stats_right = rect.right() - actions_width - 8.0;
-        let added = format!("+{}", file.additions);
-        let removed = format!("−{}", file.deletions);
-        ui.painter().text(
-            egui::Pos2::new(stats_right, rect.center().y),
-            Align2::RIGHT_CENTER,
-            &removed,
-            theme::font_mono(11.5),
+        let added = format!("+{}", entry.additions());
+        let removed = format!("−{}", entry.deletions());
+        let removed_galley =
+            ui.painter()
+                .layout_no_wrap(removed.clone(), theme::font_mono(11.5), p.red);
+        let added_galley =
+            ui.painter()
+                .layout_no_wrap(added.clone(), theme::font_mono(11.5), p.green);
+        ui.painter().galley(
+            Pos2::new(
+                stats_right - removed_galley.size().x,
+                rect.center().y - removed_galley.size().y * 0.5,
+            ),
+            removed_galley.clone(),
             p.red,
         );
-        let removed_width = ui
-            .painter()
-            .layout_no_wrap(removed, theme::font_mono(11.5), p.red)
-            .size()
-            .x;
-        ui.painter().text(
-            egui::Pos2::new(stats_right - 2.0 - removed_width, rect.center().y),
-            Align2::RIGHT_CENTER,
-            &added,
-            theme::font_mono(11.5),
+        ui.painter().galley(
+            Pos2::new(
+                stats_right - removed_galley.size().x - 4.0 - added_galley.size().x,
+                rect.center().y - added_galley.size().y * 0.5,
+            ),
+            added_galley,
             p.green,
         );
-        let copy_rect = egui::Rect::from_center_size(
-            egui::Pos2::new(rect.right() - 14.0, rect.center().y),
-            Vec2::splat(20.0),
-        );
-        if diff.can_stage {
-            let stage_rect = egui::Rect::from_center_size(
-                egui::Pos2::new(rect.right() - 36.0, rect.center().y),
-                Vec2::splat(20.0),
-            );
+
+        if let Some(stage_rect) = stage_rect {
             let stage = ui.interact(
                 stage_rect,
                 Id::unique(("diff-stage", key.clone())),
                 Sense::click(),
             );
-            if stage.hovered() {
+            if stage.hovered() && can_act {
                 ui.painter().rect_filled(
                     stage_rect,
                     CornerRadius::same(theme::radius::XS),
                     p.hover,
                 );
             }
+            let tint = if !can_act {
+                p.disabled
+            } else if staged {
+                p.success_text
+            } else if stage.hovered() {
+                p.fg
+            } else {
+                p.fg_muted
+            };
             icons::paint(
                 ui,
                 if staged {
@@ -1203,34 +1699,42 @@ fn file_block(
                 } else {
                     Icon::Check
                 },
-                egui::Rect::from_center_size(stage_rect.center(), Vec2::splat(12.0)),
-                if staged { p.success_text } else { p.fg_muted },
+                Rect::from_center_size(stage_rect.center(), Vec2::splat(12.0)),
+                tint,
             );
-            let tip = if staged { "Unstage file" } else { "Stage file" };
+            let tip = if !can_act {
+                "Applying a Git change…"
+            } else if staged {
+                "Unstage file"
+            } else {
+                "Stage file"
+            };
             let stage = stage.on_hover_text(tip);
-            if stage.clicked() {
-                copy_clicked = true;
-                diff.actions.push(if staged {
-                    FileAction::Unstage(file.file.clone())
-                } else {
-                    FileAction::Stage(file.file.clone())
-                });
+            if stage.clicked() || stage.is_pointer_button_down_on() {
+                header_clicked_control = true;
             }
-
-            let discard_rect = egui::Rect::from_center_size(
-                egui::Pos2::new(rect.right() - 58.0, rect.center().y),
-                Vec2::splat(20.0),
-            );
+            if stage.clicked() && can_act {
+                if staged {
+                    if let Some(old) = entry.old_path() {
+                        diff.pending.queue_file(old, GitFileOp::Unstage);
+                    }
+                    diff.pending.queue_file(path, GitFileOp::Unstage);
+                } else {
+                    diff.pending.queue_file(path, GitFileOp::Stage);
+                }
+            }
+        }
+        if let Some(discard_rect) = discard_rect {
             let arm_id = Id::unique(("diff-discard", key.clone()));
             let armed = ui
-                .memory(|memory| memory.data.get_temp::<f64>(arm_id))
-                .is_some_and(|stamp| ui.input(|input| input.time - stamp < 3.0));
+                .memory(|m| m.data.get_temp::<f64>(arm_id))
+                .is_some_and(|stamp| ui.input(|i| i.time - stamp < 3.0));
             let discard = ui.interact(
                 discard_rect,
                 Id::unique(("diff-discard-hit", key.clone())),
                 Sense::click(),
             );
-            if discard.hovered() {
+            if discard.hovered() && can_act {
                 ui.painter().rect_filled(
                     discard_rect,
                     CornerRadius::same(theme::radius::XS),
@@ -1240,25 +1744,33 @@ fn file_block(
             icons::paint(
                 ui,
                 Icon::Trash,
-                egui::Rect::from_center_size(discard_rect.center(), Vec2::splat(12.0)),
-                if armed { p.red } else { p.fg_muted },
+                Rect::from_center_size(discard_rect.center(), Vec2::splat(12.0)),
+                if !can_act {
+                    p.disabled
+                } else if armed {
+                    p.red
+                } else {
+                    p.fg_muted
+                },
             );
-            let tip = if armed {
+            let tip = if !can_act {
+                "Applying a Git change…"
+            } else if armed {
                 "Click again to discard"
             } else {
                 "Discard file"
             };
             let discard = discard.on_hover_text(tip);
-            if discard.clicked() {
-                copy_clicked = true;
+            if discard.clicked() || discard.is_pointer_button_down_on() {
+                header_clicked_control = true;
+            }
+            if discard.clicked() && can_act {
                 if armed {
-                    ui.memory_mut(|memory| memory.data.remove_temp::<f64>(arm_id));
-                    diff.actions.push(FileAction::Discard(file.file.clone()));
+                    ui.memory_mut(|m| m.data.remove_temp::<f64>(arm_id));
+                    diff.pending.queue_file(path, GitFileOp::Discard);
                 } else {
-                    ui.memory_mut(|memory| {
-                        memory
-                            .data
-                            .insert_temp(arm_id, ui.input(|input| input.time))
+                    ui.memory_mut(|m| {
+                        m.data.insert_temp(arm_id, ui.input(|i| i.time));
                     });
                 }
             }
@@ -1275,71 +1787,161 @@ fn file_block(
         icons::paint(
             ui,
             Icon::Copy,
-            egui::Rect::from_center_size(copy_rect.center(), Vec2::splat(12.0)),
+            Rect::from_center_size(copy_rect.center(), Vec2::splat(12.0)),
             if copy.hovered() { p.fg } else { p.fg_muted },
         );
         let copy = copy.on_hover_text("Copy path");
+        if copy.clicked() || copy.is_pointer_button_down_on() {
+            header_clicked_control = true;
+        }
         if copy.clicked() {
-            copy_clicked = true;
-            ui.ctx().copy_text(file.file.clone());
+            ui.ctx().copy_text(path.to_string());
         }
     }
-    let response = response.on_hover_text(file.file.clone());
-    if response.clicked() && !copy_clicked {
+    let tooltip = match entry.old_path() {
+        Some(old) => format!("{old} → {path}"),
+        None => path.to_string(),
+    };
+    let response = response.on_hover_text(tooltip);
+    if response.clicked() && !header_clicked_control {
         open = !open;
-        ui.memory_mut(|memory| memory.data.insert_temp(open_id, open));
+        ui.memory_mut(|m| m.data.insert_temp(open_id, open));
     }
     if !open {
         return;
     }
-    if file.additions + file.deletions > GATE_LINES as u32 {
-        let gate_id = Id::unique(("diff-gate", key.clone()));
-        let force = ui
-            .memory(|memory| memory.data.get_temp::<bool>(gate_id))
-            .unwrap_or(false);
-        if !force {
-            ui.add_space(4.0);
-            if gate(ui, p, file.additions + file.deletions) {
-                ui.memory_mut(|memory| memory.data.insert_temp(gate_id, true));
+
+    let additions = entry.additions();
+    let deletions = entry.deletions();
+    if let Entry::Native { side, diff: native } = entry
+        && (native.binary || diff_media::patch_is_binary(&native.patch))
+    {
+        if diff_media::is_image_path(path) {
+            image_diff_view(ui, p, diff, path, native, *side, depth);
+        } else {
+            binary_diff_view(ui, p, diff, path, native, *side, depth);
+        }
+        ui.add_space(2.0);
+        return;
+    }
+
+    let mut show_raw_patch = true;
+    if let Entry::Native { side, diff: native } = entry
+        && diff_media::is_notebook_path(path)
+    {
+        show_raw_patch = notebook_section(ui, p, diff, native, *side, &key, depth);
+    }
+
+    if show_raw_patch {
+        if additions + deletions > GATE_LINES as u32 {
+            let gate_id = Id::unique(("diff-gate", key.clone()));
+            let force = ui
+                .memory(|m| m.data.get_temp::<bool>(gate_id))
+                .unwrap_or(false);
+            if !force {
+                ui.add_space(4.0);
+                if gate(ui, p, additions + deletions) {
+                    ui.memory_mut(|m| m.data.insert_temp(gate_id, true));
+                }
+                return;
             }
-            return;
+        }
+        let parsed = parsed_patch_cached(ui.ctx(), &key, entry.patch());
+        let native_side = entry.native_side();
+        let allow_select =
+            native_side.is_some() && parsed.as_ref().is_some_and(|file| file.line_stageable());
+        let empty_native_patch = matches!(entry, Entry::Native { .. })
+            && parsed.as_ref().is_some_and(|file| file.hunks.is_empty())
+            && additions + deletions == 0;
+        if empty_native_patch {
+            let note = match entry.status() {
+                "added" => "Empty new file. Stage it from the file header.",
+                "deleted" => "Empty deleted file. Stage or unstage it from the file header.",
+                "renamed" => "Renamed file. Stage or unstage it from the file header.",
+                "copied" => "Copied file. Stage or unstage it from the file header.",
+                "mode" => "File mode change. Stage or unstage it from the file header.",
+                _ => "No textual changes to display.",
+            };
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0 + depth as f32 * INDENT);
+                ui.label(
+                    RichText::new(note)
+                        .font(theme::font(12.0))
+                        .color(p.fg_muted),
+                );
+            });
+        } else {
+            let limit_id = Id::unique(("diff-limit", key.clone()));
+            let mut limit = ui
+                .memory(|m| m.data.get_temp::<usize>(limit_id))
+                .unwrap_or(PAGE_LINES);
+            let total = patch_total(ui.ctx(), &key, entry.patch());
+            patch_view(
+                ui,
+                p,
+                diff,
+                &key,
+                path,
+                entry.patch(),
+                parsed.as_deref(),
+                native_side,
+                limit,
+                allow_select,
+            );
+            if allow_select && let Some(side) = native_side {
+                selection_bar(ui, p, diff, path, side, parsed.as_deref(), depth);
+            }
+            if total > limit {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0 + depth as f32 * INDENT);
+                    let remaining = total - limit;
+                    if widgets::ghost_button(ui, &format!("Show {remaining} more lines"), None, p)
+                        .clicked()
+                    {
+                        limit += PAGE_LINES;
+                        ui.memory_mut(|m| m.data.insert_temp(limit_id, limit));
+                    }
+                });
+            } else if entry.more() {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0 + depth as f32 * INDENT);
+                    ui.label(
+                        RichText::new("Diff truncated by the server.")
+                            .font(theme::font(12.0))
+                            .color(p.fg_muted),
+                    );
+                });
+            }
         }
     }
-    let limit_id = Id::unique(("diff-limit", key.clone()));
-    let mut limit = ui
-        .memory(|memory| memory.data.get_temp::<usize>(limit_id))
-        .unwrap_or(PAGE_LINES);
-    let total = patch_total(ui.ctx(), &key, &file.patch);
-    patch_view(
-        ui,
-        p,
-        &key,
-        &file.file,
-        &file.patch,
-        limit,
-        staged,
-        diff.mode,
-    );
-    if total > limit {
+
+    let comment_count = diff.comments.count_for_file(path);
+    if comment_count > 0 {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.add_space(12.0 + depth as f32 * INDENT);
-            let remaining = total - limit;
-            if widgets::ghost_button(ui, &format!("Show {remaining} more lines"), None, p).clicked()
+            let label = if comment_count == 1 {
+                "Attach comment to chat".to_string()
+            } else {
+                format!("Attach {comment_count} comments to chat")
+            };
+            if widgets::button_ex(
+                ui,
+                &label,
+                Some(Icon::MessageSquare),
+                widgets::ButtonVariant::Ghost,
+                widgets::ButtonSize::Xs,
+                true,
+                p,
+            )
+            .clicked()
             {
-                limit += PAGE_LINES;
-                ui.memory_mut(|memory| memory.data.insert_temp(limit_id, limit));
+                let comments = diff.comments.for_file(path);
+                diff.pending.compose.push(format_comments(&comments));
             }
-        });
-    } else if file.more.unwrap_or(false) {
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.add_space(12.0 + depth as f32 * INDENT);
-            ui.label(
-                RichText::new("Diff truncated by the server.")
-                    .font(theme::font(12.0))
-                    .color(p.fg_muted),
-            );
         });
     }
     ui.add_space(2.0);
@@ -1379,6 +1981,1069 @@ fn gate(ui: &mut Ui, p: &Palette, lines: u32) -> bool {
     render
 }
 
+// --- media views -----------------------------------------------------------
+
+fn blob_specs(side: Side, diff: &NativeFileDiff) -> (Option<String>, Option<String>) {
+    let old_path = diff.old_path.as_deref().unwrap_or(&diff.file);
+    match side {
+        Side::Unstaged => (
+            (!diff.new_file).then(|| format!(":{old_path}")),
+            (!diff.deleted_file).then(|| format!("WORKTREE:{}", diff.file)),
+        ),
+        Side::Staged => (
+            (!diff.new_file).then(|| format!("HEAD:{old_path}")),
+            (!diff.deleted_file).then(|| format!(":{}", diff.file)),
+        ),
+    }
+}
+
+fn ensure_blob(diff: &mut DiffCtx, spec: &str) {
+    if !diff.blobs.contains_key(spec) {
+        diff.pending.queue_blob(spec);
+    }
+}
+
+fn blob_size_label(diff: &DiffCtx, spec: Option<&str>) -> String {
+    let Some(spec) = spec else {
+        return "none".into();
+    };
+    match diff.blobs.get(spec) {
+        Some(GitBlob::Ready(bytes)) => diff_media::human_size(bytes.len()),
+        Some(GitBlob::Failed(_)) => "unavailable".into(),
+        _ => "loading…".into(),
+    }
+}
+
+fn blob_bytes<'a>(diff: &'a DiffCtx, spec: Option<&str>) -> Option<&'a [u8]> {
+    match diff.blobs.get(spec?)? {
+        GitBlob::Ready(bytes) => Some(bytes.as_slice()),
+        _ => None,
+    }
+}
+
+fn blob_failure<'a>(diff: &'a DiffCtx, spec: Option<&str>) -> Option<&'a str> {
+    match diff.blobs.get(spec?)? {
+        GitBlob::Failed(message) => Some(message.as_str()),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn image_panel(
+    ui: &mut Ui,
+    p: &Palette,
+    diff: &DiffCtx,
+    title: &str,
+    spec: Option<&str>,
+    max_width: f32,
+    max_height: f32,
+    placeholder: &str,
+) {
+    ui.label(
+        RichText::new(format!("{title} · {}", blob_size_label(diff, spec)))
+            .font(theme::font_semibold(11.5))
+            .color(p.fg_muted),
+    );
+    ui.add_space(4.0);
+    let Some(spec) = spec else {
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(max_width.min(260.0), 92.0), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme::radius::MD), p.card);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(theme::radius::MD),
+            Stroke::new(theme::HAIRLINE, p.border),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            placeholder,
+            theme::font(12.5),
+            p.fg_muted,
+        );
+        return;
+    };
+    match diff.blobs.get(spec) {
+        Some(GitBlob::Ready(bytes)) => {
+            match diff_media::image_texture(ui.ctx(), diff.revision, spec, bytes) {
+                Ok(texture) => {
+                    let size = diff_media::preview_size(&texture, max_width, max_height);
+                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                    ui.painter().rect_filled(
+                        rect.expand(1.0),
+                        CornerRadius::same(theme::radius::MD),
+                        p.border,
+                    );
+                    ui.painter().image(
+                        texture.id(),
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    ui.add_space(2.0);
+                    let dimensions = texture.size();
+                    ui.label(
+                        RichText::new(format!("{}×{} px", dimensions[0], dimensions[1]))
+                            .font(theme::font_mono(10.5))
+                            .color(p.fg_faint),
+                    );
+                }
+                Err(message) => {
+                    ui.label(
+                        RichText::new(format!("Preview unavailable: {message}"))
+                            .font(theme::font(12.0))
+                            .color(p.warning_text),
+                    );
+                }
+            }
+        }
+        Some(GitBlob::Failed(message)) => {
+            ui.label(
+                RichText::new(format!("Preview unavailable: {message}"))
+                    .font(theme::font(12.0))
+                    .color(p.warning_text),
+            );
+        }
+        _ => {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                widgets::paint_spinner(ui, rect.center(), 12.0, p.primary);
+                ui.label(
+                    RichText::new("Loading preview…")
+                        .font(theme::font(12.0))
+                        .color(p.fg_muted),
+                );
+            });
+        }
+    }
+}
+
+fn image_diff_view(
+    ui: &mut Ui,
+    p: &Palette,
+    diff: &mut DiffCtx,
+    path: &str,
+    native: &NativeFileDiff,
+    side: Side,
+    depth: usize,
+) {
+    let (before, after) = blob_specs(side, native);
+    for spec in [&before, &after].into_iter().flatten() {
+        ensure_blob(diff, spec);
+    }
+    ui.add_space(4.0);
+    let before_placeholder = if native.new_file {
+        "New file · nothing before"
+    } else {
+        "No preview"
+    };
+    let after_placeholder = if native.deleted_file {
+        "Deleted file · nothing after"
+    } else {
+        "No preview"
+    };
+    let before_ref = before.as_deref();
+    let after_ref = after.as_deref();
+    let diff_ref: &DiffCtx = diff;
+    ui.horizontal(|ui| {
+        ui.add_space(12.0 + depth as f32 * INDENT);
+        ui.vertical(|ui| {
+            let available = ui.available_width() - 12.0;
+            ui.label(
+                RichText::new(format!(
+                    "Image · {} · {} · {} before → {} after",
+                    file_name(path),
+                    native.status,
+                    blob_size_label(diff_ref, before_ref),
+                    blob_size_label(diff_ref, after_ref)
+                ))
+                .font(theme::font(11.5))
+                .color(p.fg_muted),
+            );
+            ui.add_space(6.0);
+            if available >= 500.0 {
+                let column = ((available - 12.0) * 0.5).max(150.0);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(column);
+                        image_panel(
+                            ui,
+                            p,
+                            diff_ref,
+                            "Before",
+                            before_ref,
+                            column,
+                            260.0,
+                            before_placeholder,
+                        );
+                    });
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(column);
+                        image_panel(
+                            ui,
+                            p,
+                            diff_ref,
+                            "After",
+                            after_ref,
+                            column,
+                            260.0,
+                            after_placeholder,
+                        );
+                    });
+                });
+            } else {
+                ui.vertical(|ui| {
+                    ui.set_width(available.max(120.0));
+                    image_panel(
+                        ui,
+                        p,
+                        diff_ref,
+                        "Before",
+                        before_ref,
+                        available.max(120.0),
+                        220.0,
+                        before_placeholder,
+                    );
+                    ui.add_space(10.0);
+                    image_panel(
+                        ui,
+                        p,
+                        diff_ref,
+                        "After",
+                        after_ref,
+                        available.max(120.0),
+                        220.0,
+                        after_placeholder,
+                    );
+                });
+            }
+        });
+    });
+    ui.add_space(6.0);
+}
+
+fn binary_diff_view(
+    ui: &mut Ui,
+    p: &Palette,
+    diff: &mut DiffCtx,
+    path: &str,
+    native: &NativeFileDiff,
+    side: Side,
+    depth: usize,
+) {
+    let (before, after) = blob_specs(side, native);
+    for spec in [&before, &after].into_iter().flatten() {
+        ensure_blob(diff, spec);
+    }
+    let before_ref = before.as_deref();
+    let after_ref = after.as_deref();
+    let diff_ref: &DiffCtx = diff;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.add_space(12.0 + depth as f32 * INDENT);
+        ui.vertical(|ui| {
+            ui.set_width((ui.available_width() - 4.0).max(180.0));
+            egui::Frame::new()
+                .fill(p.card)
+                .corner_radius(CornerRadius::same(theme::radius::MD))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width((ui.available_width() - 24.0).max(180.0));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Binary file")
+                                .font(theme::font_semibold(13.0))
+                                .color(p.fg),
+                        );
+                        let (letter, color) = status_mark(&native.status, p);
+                        ui.label(
+                            RichText::new(format!("{letter} · {}", native.status))
+                                .font(theme::font_medium(11.5))
+                                .color(color),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} before → {} after",
+                            file_name(path),
+                            blob_size_label(diff_ref, before_ref),
+                            blob_size_label(diff_ref, after_ref)
+                        ))
+                        .font(theme::font_mono(11.5))
+                        .color(p.fg_muted),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Line-by-line staging is unavailable for binary files. Stage or unstage the whole file from the file header.",
+                        )
+                        .font(theme::font(12.0))
+                        .color(p.fg_muted),
+                    );
+                    let failures = [
+                        before_ref.and_then(|spec| blob_failure(diff_ref, Some(spec))),
+                        after_ref.and_then(|spec| blob_failure(diff_ref, Some(spec))),
+                    ];
+                    for failure in failures.into_iter().flatten() {
+                        ui.label(
+                            RichText::new(format!("Preview unavailable: {failure}"))
+                                .font(theme::font(12.0))
+                                .color(p.warning_text),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    if let Some(bytes) = blob_bytes(diff_ref, after_ref)
+                        .or_else(|| blob_bytes(diff_ref, before_ref))
+                    {
+                        ui.label(
+                            RichText::new("Hex preview · first 128 bytes")
+                                .font(theme::font_semibold(10.5))
+                                .color(p.fg_faint),
+                        );
+                        ui.add_space(4.0);
+                        egui::Frame::new()
+                            .fill(p.code_bg)
+                            .corner_radius(CornerRadius::same(theme::radius::SM))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 16.0).max(120.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(diff_media::format_hex_preview(bytes))
+                                            .font(theme::font_mono(11.0))
+                                            .color(p.body),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    } else if failures.into_iter().all(|failure| failure.is_none()) {
+                        ui.label(
+                            RichText::new("Loading binary preview…")
+                                .font(theme::font(12.0))
+                                .color(p.fg_muted),
+                        );
+                    }
+                });
+        });
+    });
+    ui.add_space(6.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn notebook_section(
+    ui: &mut Ui,
+    p: &Palette,
+    diff: &mut DiffCtx,
+    native: &NativeFileDiff,
+    side: Side,
+    key: &str,
+    depth: usize,
+) -> bool {
+    let (before, after) = blob_specs(side, native);
+    for spec in [&before, &after].into_iter().flatten() {
+        ensure_blob(diff, spec);
+    }
+    let raw_id = Id::unique(("diff-notebook-raw", key, diff.workspace));
+    let mut show_raw = ui
+        .memory(|m| m.data.get_temp::<bool>(raw_id))
+        .unwrap_or(false);
+    let before_ref = before.as_deref();
+    let after_ref = after.as_deref();
+    let diff_ref: &DiffCtx = diff;
+
+    let mut parsed: Option<Result<Vec<NotebookDiffRow>, String>> = None;
+    let mut failure: Option<String> = None;
+    let mut loading = false;
+    let old_state = read_blob_text(diff_ref, before_ref);
+    let new_state = read_blob_text(diff_ref, after_ref);
+    match (old_state, new_state) {
+        (BlobText::Failed(message), _) | (_, BlobText::Failed(message)) => {
+            failure = Some(message.to_string());
+        }
+        (BlobText::Ready(old), BlobText::Ready(new)) => {
+            parsed = Some(diff_media::notebook_diff(old, new));
+        }
+        _ => loading = true,
+    }
+
+    if let Some(result) = parsed {
+        match result {
+            Ok(rows) => {
+                diff_media::notebook_diff_view(ui, p, &rows);
+                ui.horizontal(|ui| {
+                    indent_depth(ui, depth);
+                    let label = if show_raw {
+                        "Hide raw JSON diff"
+                    } else {
+                        "Show raw JSON diff"
+                    };
+                    if widgets::button_ex(
+                        ui,
+                        label,
+                        Some(Icon::Diff),
+                        widgets::ButtonVariant::Ghost,
+                        widgets::ButtonSize::Xs,
+                        true,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        show_raw = !show_raw;
+                        ui.memory_mut(|m| m.data.insert_temp(raw_id, show_raw));
+                    }
+                });
+                ui.add_space(4.0);
+                return show_raw;
+            }
+            Err(message) => {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    indent_depth(ui, depth);
+                    ui.label(
+                        RichText::new(format!(
+                            "Notebook preview unavailable ({message}). Showing the raw diff instead."
+                        ))
+                        .font(theme::font(12.0))
+                        .color(p.warning_text),
+                    );
+                });
+                ui.add_space(2.0);
+                return true;
+            }
+        }
+    }
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        indent_depth(ui, depth);
+        if let Some(message) = failure {
+            ui.label(
+                RichText::new(format!(
+                    "Notebook preview unavailable ({message}). Showing the raw diff instead."
+                ))
+                .font(theme::font(12.0))
+                .color(p.warning_text),
+            );
+        } else if loading {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+            widgets::paint_spinner(ui, rect.center(), 12.0, p.primary);
+            ui.label(
+                RichText::new("Loading notebook cells…")
+                    .font(theme::font(12.0))
+                    .color(p.fg_muted),
+            );
+        }
+    });
+    ui.add_space(2.0);
+    true
+}
+
+fn indent_depth(ui: &mut Ui, depth: usize) {
+    ui.add_space(12.0 + depth as f32 * INDENT);
+}
+
+enum BlobText<'a> {
+    Ready(Option<&'a str>),
+    Loading,
+    Failed(&'a str),
+}
+
+fn read_blob_text<'a>(diff: &'a DiffCtx, spec: Option<&str>) -> BlobText<'a> {
+    let Some(spec) = spec else {
+        return BlobText::Ready(None);
+    };
+    match diff.blobs.get(spec) {
+        Some(GitBlob::Ready(bytes)) => {
+            if bytes.len() > NOTEBOOK_TEXT_LIMIT {
+                return BlobText::Failed("the notebook is too large to preview");
+            }
+            match std::str::from_utf8(bytes) {
+                Ok(text) => BlobText::Ready(Some(text)),
+                Err(_) => BlobText::Failed("the file is not UTF-8 text"),
+            }
+        }
+        Some(GitBlob::Failed(message)) => BlobText::Failed(message.as_str()),
+        _ => BlobText::Loading,
+    }
+}
+
+// --- line selection & comments ---------------------------------------------
+
+#[derive(Clone, Default)]
+struct LineSelection {
+    revision: u64,
+    selected: BTreeSet<(usize, usize)>,
+    anchor: Option<(usize, usize)>,
+}
+
+fn selection_id(workspace: &str, side: Side, path: &str) -> Id {
+    Id::unique(("diff-line-selection", workspace, side.index(), path))
+}
+
+fn load_selection(
+    ctx: &egui::Context,
+    workspace: &str,
+    side: Side,
+    path: &str,
+    revision: u64,
+) -> LineSelection {
+    let id = selection_id(workspace, side, path);
+    let mut selection = ctx
+        .data(|data| data.get_temp::<LineSelection>(id))
+        .unwrap_or_default();
+    if selection.revision != revision {
+        selection = LineSelection {
+            revision,
+            ..LineSelection::default()
+        };
+    }
+    selection
+}
+
+fn save_selection(
+    ctx: &egui::Context,
+    workspace: &str,
+    side: Side,
+    path: &str,
+    selection: &LineSelection,
+) {
+    let id = selection_id(workspace, side, path);
+    ctx.data_mut(|data| data.insert_temp(id, selection.clone()));
+}
+
+fn clear_selection(ctx: &egui::Context, workspace: &str, side: Side, path: &str, revision: u64) {
+    save_selection(
+        ctx,
+        workspace,
+        side,
+        path,
+        &LineSelection {
+            revision,
+            ..LineSelection::default()
+        },
+    );
+}
+
+fn selection_bar(
+    ui: &mut Ui,
+    p: &Palette,
+    diff: &mut DiffCtx,
+    path: &str,
+    side: Side,
+    parsed: Option<&FilePatch>,
+    depth: usize,
+) {
+    let Some(file) = parsed else {
+        return;
+    };
+    let selection = load_selection(ui.ctx(), diff.workspace, side, path, diff.revision);
+    let valid = selection
+        .selected
+        .iter()
+        .filter(|(hunk, line)| {
+            file.hunks
+                .get(*hunk)
+                .and_then(|hunk| hunk.lines.get(*line))
+                .is_some_and(|line| {
+                    matches!(line.kind, HunkLineKind::Added | HunkLineKind::Removed)
+                })
+        })
+        .count();
+    if valid == 0 {
+        return;
+    }
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(12.0 + depth as f32 * INDENT);
+        ui.label(
+            RichText::new(format!(
+                "{valid} {} selected",
+                if valid == 1 { "line" } else { "lines" }
+            ))
+            .font(theme::font(12.0))
+            .color(p.fg_muted),
+        );
+        ui.add_space(4.0);
+        let reverse = side == Side::Staged;
+        let label = if reverse {
+            "Unstage selected lines"
+        } else {
+            "Stage selected lines"
+        };
+        if widgets::button_ex(
+            ui,
+            label,
+            Some(if reverse {
+                Icon::CheckCheck
+            } else {
+                Icon::Check
+            }),
+            widgets::ButtonVariant::Primary,
+            widgets::ButtonSize::Xs,
+            !diff.applying,
+            p,
+        )
+        .clicked()
+            && !diff.applying
+            && let Some(patch) = select_lines_patch(file, &selection.selected, reverse)
+        {
+            diff.pending.apply = Some(PendingApply::Lines {
+                file: path.to_string(),
+                patch,
+                reverse,
+            });
+            clear_selection(ui.ctx(), diff.workspace, side, path, diff.revision);
+        }
+        if widgets::button_ex(
+            ui,
+            "Clear",
+            None,
+            widgets::ButtonVariant::Ghost,
+            widgets::ButtonSize::Xs,
+            !diff.applying,
+            p,
+        )
+        .clicked()
+        {
+            clear_selection(ui.ctx(), diff.workspace, side, path, diff.revision);
+        }
+    });
+}
+
+#[derive(Default)]
+struct GutterHit {
+    toggle: bool,
+    shift: bool,
+    comment: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cell_gutters(
+    ui: &mut Ui,
+    p: &Palette,
+    row_rect: Rect,
+    origin: f32,
+    allow_select: bool,
+    cell: &Cell,
+    key: &str,
+    select_enabled: bool,
+    selected: bool,
+    has_comments: bool,
+    half: u8,
+) -> GutterHit {
+    let mut hit = GutterHit::default();
+    if allow_select && matches!(cell.kind, LineKind::Added | LineKind::Removed) {
+        let select_rect = Rect::from_center_size(
+            Pos2::new(origin + SELECT_WIDTH * 0.5, row_rect.center().y),
+            Vec2::splat(18.0),
+        );
+        let response = ui.interact(
+            select_rect,
+            Id::unique(("diff-select", key, cell.hunk, cell.line, half)),
+            Sense::click(),
+        );
+        let hovered = response.hovered() && select_enabled;
+        if hovered {
+            ui.painter().rect_filled(
+                select_rect.shrink(1.0),
+                CornerRadius::same(theme::radius::XS),
+                p.hover,
+            );
+        }
+        let box_rect = Rect::from_center_size(select_rect.center(), Vec2::splat(12.0));
+        if selected {
+            ui.painter().rect_filled(
+                box_rect,
+                CornerRadius::same(3),
+                if select_enabled {
+                    p.primary
+                } else {
+                    p.disabled
+                },
+            );
+            icons::paint(
+                ui,
+                Icon::Check,
+                Rect::from_center_size(box_rect.center(), Vec2::splat(10.0)),
+                p.on_primary,
+            );
+        } else {
+            ui.painter().rect_stroke(
+                box_rect,
+                CornerRadius::same(3),
+                Stroke::new(
+                    theme::HAIRLINE,
+                    if hovered { p.fg_muted } else { p.border_hover },
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let response = response.on_hover_text(if cell.kind == LineKind::Added {
+            "Select added line"
+        } else {
+            "Select removed line"
+        });
+        if response.clicked() && select_enabled {
+            hit.toggle = true;
+            hit.shift = ui.input(|i| i.modifiers.shift);
+        }
+    }
+    let comment_x = origin + if allow_select { SELECT_WIDTH } else { 0.0 } + COMMENT_WIDTH * 0.5;
+    let comment_rect =
+        Rect::from_center_size(Pos2::new(comment_x, row_rect.center().y), Vec2::splat(18.0));
+    let comment = ui.interact(
+        comment_rect,
+        Id::unique(("diff-comment-add", key, cell.hunk, cell.line, half)),
+        Sense::click(),
+    );
+    if comment.hovered() {
+        ui.painter().rect_filled(
+            comment_rect.shrink(1.0),
+            CornerRadius::same(theme::radius::XS),
+            p.hover,
+        );
+    }
+    let tint = if has_comments {
+        p.primary_text
+    } else if comment.hovered() {
+        p.fg
+    } else {
+        p.fg_faint
+    };
+    icons::paint(
+        ui,
+        Icon::Plus,
+        Rect::from_center_size(comment_rect.center(), Vec2::splat(11.0)),
+        tint,
+    );
+    let comment = comment.on_hover_text("Add a review comment");
+    if comment.clicked() {
+        hit.comment = true;
+    }
+    hit
+}
+
+fn comment_anchor(cell: &Cell) -> Option<(CommentSide, u32)> {
+    match cell.kind {
+        LineKind::Removed => cell.old.map(|line| (CommentSide::Old, line)),
+        LineKind::Added => cell.new.map(|line| (CommentSide::New, line)),
+        LineKind::Context => cell
+            .new
+            .map(|line| (CommentSide::New, line))
+            .or_else(|| cell.old.map(|line| (CommentSide::Old, line))),
+    }
+}
+
+fn handle_cell_hit(
+    selection: &mut LineSelection,
+    selection_changed: &mut bool,
+    diff: &mut DiffCtx,
+    path: &str,
+    cell: &Cell,
+    hit: GutterHit,
+    select_enabled: bool,
+) {
+    if hit.toggle && select_enabled && matches!(cell.kind, LineKind::Added | LineKind::Removed) {
+        let key = (cell.hunk, cell.line);
+        if hit.shift
+            && let Some(anchor) = selection.anchor
+            && anchor.0 == cell.hunk
+        {
+            let (low, high) = if anchor.1 <= cell.line {
+                (anchor.1, cell.line)
+            } else {
+                (cell.line, anchor.1)
+            };
+            for line in low..=high {
+                selection.selected.insert((cell.hunk, line));
+            }
+        } else if !selection.selected.remove(&key) {
+            selection.selected.insert(key);
+        }
+        selection.anchor = Some(key);
+        *selection_changed = true;
+    }
+    if hit.comment
+        && let Some((side, line)) = comment_anchor(cell)
+    {
+        diff.draft.open_new(path, side, line, &cell.text);
+    }
+}
+
+fn comment_card_height(ui: &Ui, p: &Palette, comment: &DiffComment, width: f32) -> f32 {
+    let inner = (width - 20.0).max(80.0);
+    let body = ui
+        .painter()
+        .layout(comment.text.clone(), theme::font(12.5), p.body, inner)
+        .size()
+        .y;
+    96.0 + body
+}
+
+enum CommentAction {
+    None,
+    Attach,
+    Edit,
+    Delete,
+}
+
+fn comment_card(
+    ui: &mut Ui,
+    p: &Palette,
+    comment: &DiffComment,
+    width: f32,
+    stale: bool,
+) -> CommentAction {
+    let mut action = CommentAction::None;
+    egui::Frame::new()
+        .fill(p.card)
+        .corner_radius(CornerRadius::same(theme::radius::MD))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width((width - 20.0).max(80.0));
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{}:{} · {}",
+                        comment.file,
+                        comment.line,
+                        comment.side.label()
+                    ))
+                    .font(theme::font_mono(11.0))
+                    .color(p.fg_muted),
+                );
+                if stale {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("line changed")
+                                .font(theme::font(11.0))
+                                .color(p.coral),
+                        );
+                    });
+                }
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("> {}", comment.snippet.replace('\n', " ")))
+                        .font(theme::font_mono(11.0))
+                        .color(p.fg_faint),
+                )
+                .truncate(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&comment.text)
+                        .font(theme::font(12.5))
+                        .color(p.body),
+                )
+                .wrap(),
+            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if widgets::button_ex(
+                    ui,
+                    "Attach",
+                    None,
+                    widgets::ButtonVariant::Ghost,
+                    widgets::ButtonSize::Xs,
+                    true,
+                    p,
+                )
+                .clicked()
+                {
+                    action = CommentAction::Attach;
+                }
+                if widgets::button_ex(
+                    ui,
+                    "Edit",
+                    None,
+                    widgets::ButtonVariant::Ghost,
+                    widgets::ButtonSize::Xs,
+                    true,
+                    p,
+                )
+                .clicked()
+                {
+                    action = CommentAction::Edit;
+                }
+                if widgets::button_ex(
+                    ui,
+                    "Delete",
+                    Some(Icon::Trash),
+                    widgets::ButtonVariant::Ghost,
+                    widgets::ButtonSize::Xs,
+                    true,
+                    p,
+                )
+                .clicked()
+                {
+                    action = CommentAction::Delete;
+                }
+            });
+        });
+    action
+}
+
+fn comment_editor(ui: &mut Ui, p: &Palette, diff: &mut DiffCtx, path: &str, width: f32) {
+    if !diff.draft.open {
+        return;
+    }
+    let editor_id = Id::unique(("diff-comment-editor", diff.workspace));
+    let save_key = ui.input_mut(|i| {
+        i.consume_key(Modifiers::COMMAND, Key::Enter) || i.consume_key(Modifiers::CTRL, Key::Enter)
+    });
+    let cancel_key = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+    let mut save = save_key;
+    let mut cancel = cancel_key;
+    let editing_id = diff.draft.editing_id;
+    let side = diff.draft.side;
+    let line = diff.draft.line;
+    egui::Frame::new()
+        .fill(p.card)
+        .corner_radius(CornerRadius::same(theme::radius::MD))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width((width - 20.0).max(80.0));
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+            ui.label(
+                RichText::new(format!("Comment on {path}:{line} ({})", side.label()))
+                    .font(theme::font(11.5))
+                    .color(p.fg_muted),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("> {}", diff.draft.snippet.replace('\n', " ")))
+                        .font(theme::font_mono(11.0))
+                        .color(p.fg_faint),
+                )
+                .truncate(),
+            );
+            let response = ui.add(
+                egui::TextEdit::multiline(&mut diff.draft.text)
+                    .id(editor_id)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(3)
+                    .hint_text("Leave a review comment…"),
+            );
+            if diff.draft.focus {
+                response.request_focus();
+                diff.draft.focus = false;
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let label = if editing_id.is_some() {
+                    "Save comment"
+                } else {
+                    "Add comment"
+                };
+                if widgets::button_ex(
+                    ui,
+                    label,
+                    Some(Icon::Check),
+                    widgets::ButtonVariant::Primary,
+                    widgets::ButtonSize::Xs,
+                    !diff.draft.text.trim().is_empty(),
+                    p,
+                )
+                .clicked()
+                {
+                    save = true;
+                }
+                if widgets::button_ex(
+                    ui,
+                    "Cancel",
+                    None,
+                    widgets::ButtonVariant::Ghost,
+                    widgets::ButtonSize::Xs,
+                    true,
+                    p,
+                )
+                .clicked()
+                {
+                    cancel = true;
+                }
+            });
+        });
+    if cancel && !save {
+        diff.draft.close();
+        return;
+    }
+    if save && !diff.draft.text.trim().is_empty() {
+        match editing_id {
+            Some(id) => diff.comments.update(id, &diff.draft.text),
+            None => {
+                let text = diff.draft.text.clone();
+                diff.comments
+                    .add(path, side, line, &diff.draft.snippet, &text, diff.now_ms);
+            }
+        }
+        diff.draft.close();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_comment_block(
+    ui: &mut Ui,
+    p: &Palette,
+    rect: Rect,
+    width: f32,
+    diff: &mut DiffCtx,
+    path: &str,
+    comments: &[DiffComment],
+    indices: &[usize],
+    editor: bool,
+    current: &HashMap<u64, String>,
+    stale_all: bool,
+) {
+    if indices.is_empty() && !editor {
+        return;
+    }
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.set_width(width);
+    child.spacing_mut().item_spacing = Vec2::new(0.0, COMMENT_GAP);
+    let mut attach: Vec<String> = Vec::new();
+    let mut edit: Option<DiffComment> = None;
+    let mut delete: Vec<u64> = Vec::new();
+    for &index in indices {
+        let Some(comment) = comments.get(index) else {
+            continue;
+        };
+        let stale =
+            stale_all || !snippet_matches(comment, current.get(&comment.id).map(String::as_str));
+        match comment_card(&mut child, p, comment, width, stale) {
+            CommentAction::None => {}
+            CommentAction::Attach => attach.push(format_comment(comment)),
+            CommentAction::Edit => edit = Some(comment.clone()),
+            CommentAction::Delete => delete.push(comment.id),
+        }
+    }
+    if editor {
+        comment_editor(&mut child, p, diff, path, width);
+    }
+    for text in attach {
+        diff.pending.compose.push(text);
+    }
+    for id in delete {
+        diff.comments.remove(id);
+        if diff.draft.editing_id == Some(id) {
+            diff.draft.close();
+        }
+    }
+    if let Some(comment) = edit {
+        diff.draft.open_existing(&comment);
+    }
+}
+
+// --- patch rendering -------------------------------------------------------
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LineKind {
     Context,
@@ -1386,7 +3051,32 @@ enum LineKind {
     Removed,
 }
 
-type Span = (usize, usize);
+impl Cell {
+    fn anchors(&self) -> Vec<(CommentSide, u32)> {
+        let mut anchors = Vec::new();
+        match self.kind {
+            LineKind::Removed => {
+                if let Some(line) = self.old {
+                    anchors.push((CommentSide::Old, line));
+                }
+            }
+            LineKind::Added => {
+                if let Some(line) = self.new {
+                    anchors.push((CommentSide::New, line));
+                }
+            }
+            LineKind::Context => {
+                if let Some(line) = self.old {
+                    anchors.push((CommentSide::Old, line));
+                }
+                if let Some(line) = self.new {
+                    anchors.push((CommentSide::New, line));
+                }
+            }
+        }
+        anchors
+    }
+}
 
 #[derive(Clone)]
 struct Cell {
@@ -1395,13 +3085,17 @@ struct Cell {
     sign: char,
     text: String,
     kind: LineKind,
-    emph: Option<Span>,
+    emph: Option<(usize, usize)>,
+    spans: Vec<SyntaxSpan>,
+    hunk: usize,
+    line: usize,
 }
 
 #[derive(Clone)]
 enum RowKind {
     Meta(String),
     Hunk {
+        index: usize,
         text: String,
         raw: String,
     },
@@ -1419,34 +3113,12 @@ struct PatchRow {
     height: f32,
 }
 
-struct HunkBlock {
-    header: String,
-    lines: Vec<String>,
+struct PatchLayout {
+    rows: Vec<PatchRow>,
+    columns: usize,
 }
 
-fn parse_blocks(patch: &str, limit: usize) -> Vec<HunkBlock> {
-    let mut blocks: Vec<HunkBlock> = Vec::new();
-    let mut current: Option<HunkBlock> = None;
-    for raw in patch.split('\n').take(limit) {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if line.starts_with("@@") {
-            if let Some(block) = current.take() {
-                blocks.push(block);
-            }
-            current = Some(HunkBlock {
-                header: line.to_string(),
-                lines: Vec::new(),
-            });
-        } else if let Some(block) = current.as_mut() {
-            block.lines.push(line.to_string());
-        }
-    }
-    if let Some(block) = current {
-        blocks.push(block);
-    }
-    blocks
-}
-
+#[cfg(test)]
 fn hunk_starts(header: &str) -> (u32, u32) {
     let mut parts = header.split_whitespace();
     parts.next();
@@ -1464,10 +3136,24 @@ fn hunk_starts(header: &str) -> (u32, u32) {
 }
 
 fn expand_tabs(text: &str) -> String {
-    text.replace('\t', "    ")
+    let mut out = String::with_capacity(text.len());
+    let mut column = 0usize;
+    for ch in text.chars() {
+        if ch == '\t' {
+            let spaces = 4 - column % 4;
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            column += spaces;
+        } else {
+            out.push(ch);
+            column += 1;
+        }
+    }
+    out
 }
 
-fn trim_span(chars: &[char], start: usize, end: usize) -> Option<Span> {
+fn trim_span(chars: &[char], start: usize, end: usize) -> Option<(usize, usize)> {
     let mut start = start;
     let mut end = end;
     while start < end && chars[start].is_whitespace() {
@@ -1478,6 +3164,8 @@ fn trim_span(chars: &[char], start: usize, end: usize) -> Option<Span> {
     }
     (start < end).then_some((start, end))
 }
+
+type Span = (usize, usize);
 
 fn intraline(removed: &str, added: &str) -> (Option<Span>, Option<Span>) {
     let removed: Vec<char> = removed.chars().collect();
@@ -1539,105 +3227,167 @@ fn flush_pairs(
     additions.clear();
 }
 
+fn parse_rows_patch(patch: &str) -> Option<FilePatch> {
+    if patch.lines().any(|line| line.starts_with("diff --git ")) {
+        parse_file_patch(patch)
+    } else {
+        let wrapped = format!("diff --git a/file b/file\n--- a/file\n+++ b/file\n{patch}");
+        parse_file_patch(&wrapped)
+    }
+}
+
+#[cfg(test)]
 fn build_rows(patch: &str, limit: usize, mode: DiffMode) -> Vec<PatchRow> {
+    build_rows_for("", patch, limit, mode)
+}
+
+fn build_rows_for(path: &str, patch: &str, limit: usize, mode: DiffMode) -> Vec<PatchRow> {
+    let Some(file) = parse_rows_patch(patch) else {
+        return Vec::new();
+    };
+    let language = diff_syntax::language_for_path(path);
     let mut rows: Vec<(RowKind, f32)> = Vec::new();
-    for block in parse_blocks(patch, limit) {
-        let (mut old, mut new) = hunk_starts(&block.header);
-        let raw = if block.lines.is_empty() {
-            block.header.clone()
-        } else {
-            format!("{}\n{}", block.header, block.lines.join("\n"))
-        };
+    let mut used = 0usize;
+    'hunks: for (hunk_index, hunk) in file.hunks.iter().enumerate() {
+        if used >= limit {
+            break;
+        }
+        let mut old_spans: Vec<Vec<SyntaxSpan>> = vec![Vec::new(); hunk.lines.len()];
+        let mut new_spans: Vec<Vec<SyntaxSpan>> = vec![Vec::new(); hunk.lines.len()];
+        let mut old_state = TokenizerState::default();
+        let mut new_state = TokenizerState::default();
+        for (line_index, line) in hunk.lines.iter().enumerate() {
+            let display = expand_tabs(line.text.strip_suffix('\r').unwrap_or(&line.text));
+            match line.kind {
+                HunkLineKind::Context => {
+                    old_spans[line_index] =
+                        diff_syntax::tokenize_line(&display, language, &mut old_state);
+                    new_spans[line_index] =
+                        diff_syntax::tokenize_line(&display, language, &mut new_state);
+                }
+                HunkLineKind::Removed => {
+                    old_spans[line_index] =
+                        diff_syntax::tokenize_line(&display, language, &mut old_state);
+                }
+                HunkLineKind::Added => {
+                    new_spans[line_index] =
+                        diff_syntax::tokenize_line(&display, language, &mut new_state);
+                }
+                _ => {}
+            }
+        }
+        let raw = hunk.raw.strip_suffix('\n').unwrap_or(&hunk.raw).to_string();
         rows.push((
             RowKind::Hunk {
-                text: block.header.clone(),
+                index: hunk_index,
+                text: hunk.header.clone(),
                 raw,
             },
             HUNK_HEIGHT,
         ));
+        used += 1;
+        let (mut old_line, mut new_line) = (hunk.old_start, hunk.new_start);
         let mut removals: Vec<Cell> = Vec::new();
         let mut additions: Vec<Cell> = Vec::new();
-        for line in &block.lines {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            if line.is_empty() {
-                continue;
+        for (line_index, line) in hunk.lines.iter().enumerate() {
+            if used >= limit {
+                break;
             }
-            let sign = line.chars().next().unwrap_or(' ');
-            let text = expand_tabs(line.get(1..).unwrap_or(""));
-            match sign {
-                '+' => {
+            let display = expand_tabs(line.text.strip_suffix('\r').unwrap_or(&line.text));
+            match line.kind {
+                HunkLineKind::Context => {
+                    flush_pairs(&mut rows, &mut removals, &mut additions, mode);
+                    let old_cell = Cell {
+                        old: Some(old_line),
+                        new: Some(new_line),
+                        sign: ' ',
+                        text: display.clone(),
+                        kind: LineKind::Context,
+                        emph: None,
+                        spans: old_spans[line_index].clone(),
+                        hunk: hunk_index,
+                        line: line_index,
+                    };
+                    let new_cell = Cell {
+                        spans: new_spans[line_index].clone(),
+                        ..old_cell.clone()
+                    };
+                    match mode {
+                        DiffMode::Split => {
+                            let left = Cell {
+                                new: None,
+                                spans: old_spans[line_index].clone(),
+                                ..old_cell
+                            };
+                            let right = Cell {
+                                old: None,
+                                ..new_cell
+                            };
+                            rows.push((
+                                RowKind::Split {
+                                    left: Some(left),
+                                    right: Some(right),
+                                },
+                                ROW_HEIGHT,
+                            ));
+                        }
+                        DiffMode::Unified => {
+                            rows.push((RowKind::Line(new_cell), ROW_HEIGHT));
+                        }
+                    }
+                    used += 1;
+                    old_line += 1;
+                    new_line += 1;
+                }
+                HunkLineKind::Added => {
                     additions.push(Cell {
                         old: None,
-                        new: Some(new),
+                        new: Some(new_line),
                         sign: '+',
-                        text,
+                        text: display,
                         kind: LineKind::Added,
                         emph: None,
+                        spans: new_spans[line_index].clone(),
+                        hunk: hunk_index,
+                        line: line_index,
                     });
-                    new += 1;
+                    new_line += 1;
+                    used += 1;
                 }
-                '-' => {
+                HunkLineKind::Removed => {
                     removals.push(Cell {
-                        old: Some(old),
+                        old: Some(old_line),
                         new: None,
                         sign: '-',
-                        text,
+                        text: display,
                         kind: LineKind::Removed,
                         emph: None,
+                        spans: old_spans[line_index].clone(),
+                        hunk: hunk_index,
+                        line: line_index,
                     });
-                    old += 1;
+                    old_line += 1;
+                    used += 1;
                 }
-                ' ' => {
+                HunkLineKind::NoNewline | HunkLineKind::Other => {
                     flush_pairs(&mut rows, &mut removals, &mut additions, mode);
-                    if mode == DiffMode::Split {
-                        rows.push((
-                            RowKind::Split {
-                                left: Some(Cell {
-                                    old: Some(old),
-                                    new: None,
-                                    sign: ' ',
-                                    text: text.clone(),
-                                    kind: LineKind::Context,
-                                    emph: None,
-                                }),
-                                right: Some(Cell {
-                                    old: None,
-                                    new: Some(new),
-                                    sign: ' ',
-                                    text,
-                                    kind: LineKind::Context,
-                                    emph: None,
-                                }),
-                            },
-                            ROW_HEIGHT,
-                        ));
-                    } else {
-                        rows.push((
-                            RowKind::Line(Cell {
-                                old: Some(old),
-                                new: Some(new),
-                                sign: ' ',
-                                text,
-                                kind: LineKind::Context,
-                                emph: None,
-                            }),
-                            ROW_HEIGHT,
-                        ));
-                    }
-                    old += 1;
-                    new += 1;
-                }
-                '\\' => {
-                    flush_pairs(&mut rows, &mut removals, &mut additions, mode);
-                    rows.push((RowKind::Meta(line.to_string()), META_HEIGHT));
-                }
-                _ => {
-                    flush_pairs(&mut rows, &mut removals, &mut additions, mode);
-                    rows.push((RowKind::Meta(line.to_string()), META_HEIGHT));
+                    rows.push((
+                        RowKind::Meta(
+                            line.text
+                                .strip_suffix('\r')
+                                .unwrap_or(&line.text)
+                                .to_string(),
+                        ),
+                        META_HEIGHT,
+                    ));
+                    used += 1;
                 }
             }
         }
         flush_pairs(&mut rows, &mut removals, &mut additions, mode);
+        if used >= limit {
+            break 'hunks;
+        }
     }
     let mut top = 0.0;
     rows.into_iter()
@@ -1649,17 +3399,83 @@ fn build_rows(patch: &str, limit: usize, mode: DiffMode) -> Vec<PatchRow> {
         .collect()
 }
 
-fn patch_rows(ui: &Ui, key: &str, patch: &str, limit: usize, mode: DiffMode) -> Arc<Vec<PatchRow>> {
-    let id = Id::unique(("patch-rows", key, patch.len(), limit, mode.index()));
-    if let Some(rows) = ui
-        .ctx()
-        .data(|data| data.get_temp::<Arc<Vec<PatchRow>>>(id))
-    {
-        return rows;
+fn patch_hash(patch: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    patch.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn build_layout(path: &str, patch: &str, limit: usize, mode: DiffMode) -> PatchLayout {
+    let rows = build_rows_for(path, patch, limit, mode);
+    let mut columns = 1usize;
+    let mut consider = |cell: &Cell| {
+        columns = columns.max(cell.text.chars().count().min(MAX_PATCH_COLUMNS));
+    };
+    for row in &rows {
+        match &row.kind {
+            RowKind::Line(cell) => consider(cell),
+            RowKind::Split { left, right } => {
+                if let Some(cell) = left {
+                    consider(cell);
+                }
+                if let Some(cell) = right {
+                    consider(cell);
+                }
+            }
+            _ => {}
+        }
     }
-    let rows = Arc::new(build_rows(patch, limit, mode));
-    ui.ctx().data_mut(|data| data.insert_temp(id, rows.clone()));
-    rows
+    PatchLayout { rows, columns }
+}
+
+#[derive(Default, Clone)]
+struct PatchCache {
+    hash: u64,
+    entries: HashMap<(usize, u8), Arc<PatchLayout>>,
+}
+
+fn patch_layout(
+    ctx: &egui::Context,
+    key: &str,
+    path: &str,
+    patch: &str,
+    limit: usize,
+    mode: DiffMode,
+) -> Arc<PatchLayout> {
+    let hash = patch_hash(patch);
+    let id = Id::unique(("patch-cache", key));
+    let slot = (limit, mode.index());
+    let mut cache = ctx
+        .data(|data| data.get_temp::<PatchCache>(id))
+        .unwrap_or_default();
+    if cache.hash != hash {
+        // Keep only the current patch per file so repeated edits do not grow
+        // caches without bound.
+        cache = PatchCache {
+            hash,
+            entries: HashMap::new(),
+        };
+    }
+    if let Some(layout) = cache.entries.get(&slot) {
+        return layout.clone();
+    }
+    let layout = Arc::new(build_layout(path, patch, limit, mode));
+    cache.entries.insert(slot, layout.clone());
+    ctx.data_mut(|data| data.insert_temp(id, cache));
+    layout
+}
+
+fn parsed_patch_cached(ctx: &egui::Context, key: &str, patch: &str) -> Option<Arc<FilePatch>> {
+    let hash = patch_hash(patch);
+    let id = Id::unique(("native-file-patch", key));
+    if let Some((stored_hash, parsed)) = ctx.data(|data| data.get_temp::<(u64, Arc<FilePatch>)>(id))
+        && stored_hash == hash
+    {
+        return Some(parsed);
+    }
+    let parsed = Arc::new(parse_file_patch(patch)?);
+    ctx.data_mut(|data| data.insert_temp(id, (hash, parsed.clone())));
+    Some(parsed)
 }
 
 fn line_color(kind: LineKind, p: &Palette) -> Color32 {
@@ -1692,21 +3508,21 @@ fn paint_cell(
     p: &Palette,
     origin: f32,
     width: f32,
-    row: egui::Rect,
+    row: Rect,
     cell: &Cell,
     font: &egui::FontId,
     num_font: &egui::FontId,
     char_width: f32,
     columns: usize,
+    allow_select: bool,
 ) {
-    let clip = egui::Rect::from_min_size(
-        egui::Pos2::new(origin, row.top()),
-        Vec2::new(width, row.height()),
-    );
+    let clip = Rect::from_min_size(Pos2::new(origin, row.top()), Vec2::new(width, row.height()));
     if let Some(background) = line_background(cell.kind, p) {
         painter.rect_filled(clip, CornerRadius::ZERO, background);
     }
     let center_y = row.center().y;
+    let gutter = COMMENT_WIDTH + if allow_select { SELECT_WIDTH } else { 0.0 };
+    let numbers_x = origin + gutter;
     let numbers = if columns >= 2 {
         [cell.old, cell.new]
     } else {
@@ -1715,7 +3531,7 @@ fn paint_cell(
     for (index, number) in numbers.iter().enumerate() {
         if let Some(number) = number {
             painter.text(
-                egui::Pos2::new(origin + NUM_WIDTH * (index + 1) as f32 - 8.0, center_y),
+                Pos2::new(numbers_x + NUM_WIDTH * (index + 1) as f32 - 8.0, center_y),
                 Align2::RIGHT_CENTER,
                 number.to_string(),
                 num_font.clone(),
@@ -1723,101 +3539,275 @@ fn paint_cell(
             );
         }
     }
-    let sign_x = origin + NUM_WIDTH * columns as f32;
+    let sign_x = numbers_x + NUM_WIDTH * columns as f32;
     painter.text(
-        egui::Pos2::new(sign_x + SIGN_WIDTH * 0.5, center_y),
+        Pos2::new(sign_x + SIGN_WIDTH * 0.5, center_y),
         Align2::CENTER_CENTER,
         cell.sign.to_string(),
         font.clone(),
         line_color(cell.kind, p),
     );
     let code_x = sign_x + SIGN_WIDTH + CODE_PAD;
+    let count = cell.text.chars().count();
     if let Some((start, end)) = cell.emph
         && end > start
     {
-        let highlight = egui::Rect::from_min_max(
-            egui::Pos2::new(code_x + start as f32 * char_width, row.top() + 3.0),
-            egui::Pos2::new(code_x + end as f32 * char_width, row.bottom() - 3.0),
-        );
-        painter.rect_filled(highlight, CornerRadius::same(2), emph_color(cell.kind, p));
+        let start = start.min(count);
+        let end = end.min(count);
+        if end > start {
+            let highlight = Rect::from_min_max(
+                Pos2::new(code_x + start as f32 * char_width, row.top() + 3.0),
+                Pos2::new(code_x + end as f32 * char_width, row.bottom() - 3.0),
+            );
+            painter.rect_filled(highlight, CornerRadius::same(2), emph_color(cell.kind, p));
+        }
     }
-    painter.with_clip_rect(clip).text(
-        egui::Pos2::new(code_x, center_y),
-        Align2::LEFT_CENTER,
-        &cell.text,
-        font.clone(),
-        line_color(cell.kind, p),
+    if cell.text.is_empty() {
+        return;
+    }
+    let base_color = line_color(cell.kind, p);
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let fallback = [SyntaxSpan {
+        start: 0,
+        end: cell.text.len(),
+        kind: SyntaxKind::Plain,
+    }];
+    let spans = if cell.spans.is_empty() {
+        &fallback[..]
+    } else {
+        cell.spans.as_slice()
+    };
+    for span in spans {
+        let start = span.start.min(cell.text.len());
+        let end = span.end.min(cell.text.len());
+        if end <= start {
+            continue;
+        }
+        let Some(text) = cell.text.get(start..end) else {
+            continue;
+        };
+        let color = if span.kind == SyntaxKind::Plain {
+            base_color
+        } else {
+            diff_syntax::syntax_color(span.kind, p)
+        };
+        job.append(
+            text,
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color,
+                ..Default::default()
+            },
+        );
+    }
+    let galley = painter.layout_job(job);
+    painter.with_clip_rect(clip).galley(
+        Pos2::new(code_x, center_y - galley.size().y * 0.5),
+        galley,
+        base_color,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn patch_view(
     ui: &mut Ui,
     p: &Palette,
+    diff: &mut DiffCtx,
     key: &str,
     path: &str,
     patch: &str,
+    parsed: Option<&FilePatch>,
+    side: Option<Side>,
     limit: usize,
-    staged: bool,
-    mode: DiffMode,
+    allow_select: bool,
 ) {
     let font = theme::font_mono(DIFF_FONT);
     let num_font = theme::font_mono(11.0);
-    let char_width = ui
+    let char_width = (ui
         .painter()
         .layout_no_wrap("0000000000".to_string(), font.clone(), p.fg)
         .size()
         .x
-        / 10.0;
-    let rows = patch_rows(ui, key, patch, limit, mode);
-    let columns = patch_columns(ui.ctx(), key, patch);
-    let content_height = rows
+        / 10.0)
+        .max(1.0);
+    let layout = patch_layout(ui.ctx(), key, path, patch, limit, diff.mode);
+    let rows = &layout.rows;
+    let columns = layout.columns.max(1);
+    let gutter = COMMENT_WIDTH + if allow_select { SELECT_WIDTH } else { 0.0 };
+    let needed = match diff.mode {
+        DiffMode::Unified => {
+            gutter + NUM_WIDTH * 2.0 + SIGN_WIDTH + CODE_PAD * 2.0 + columns as f32 * char_width
+        }
+        DiffMode::Split => {
+            (gutter + NUM_WIDTH + SIGN_WIDTH + CODE_PAD * 2.0 + columns as f32 * char_width) * 2.0
+                + 1.0
+        }
+    };
+    let base_height = rows
         .last()
         .map(|row| row.top + row.height)
         .unwrap_or(ROW_HEIGHT)
         + 4.0;
-    let needed = match mode {
-        DiffMode::Unified => {
-            NUM_WIDTH * 2.0 + SIGN_WIDTH + CODE_PAD * 2.0 + columns as f32 * char_width
-        }
-        DiffMode::Split => {
-            (NUM_WIDTH + SIGN_WIDTH + CODE_PAD + columns as f32 * char_width) * 2.0 + 1.0
-        }
-    };
-
+    if rows.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("No preview is available for this patch.")
+                    .font(theme::font(12.0))
+                    .color(p.fg_muted),
+            );
+        });
+        return;
+    }
+    let file_comments = diff.comments.for_file(path);
+    let mut selection = side
+        .filter(|_| allow_select)
+        .map(|side| load_selection(ui.ctx(), diff.workspace, side, path, diff.revision))
+        .unwrap_or_default();
+    let mut selection_changed = false;
     ScrollArea::both()
-        .id_salt(("patch", key, mode.index()))
+        .id_salt((
+            "patch",
+            key,
+            diff.mode.index(),
+            if allow_select { 1u8 } else { 0u8 },
+        ))
         .max_height(PATCH_MAX_HEIGHT)
         .auto_shrink([false, false])
         .show_viewport(ui, |ui, viewport| {
             let width = needed.max(ui.available_width());
+            let comment_width = (viewport.width() - 56.0).clamp(220.0, 560.0);
+
+            let mut row_comments: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+            let mut row_snippets: HashMap<u64, String> = HashMap::new();
+            let mut row_editor: Vec<bool> = vec![false; rows.len()];
+            let mut matched: HashSet<usize> = HashSet::new();
+            for (row_index, row) in rows.iter().enumerate() {
+                let mut anchors: Vec<(CommentSide, u32)> = Vec::new();
+                match &row.kind {
+                    RowKind::Line(cell) => anchors.extend(cell.anchors()),
+                    RowKind::Split { left, right } => {
+                        if let Some(cell) = left {
+                            anchors.extend(cell.anchors());
+                        }
+                        if let Some(cell) = right {
+                            anchors.extend(cell.anchors());
+                        }
+                    }
+                    _ => {}
+                }
+                if anchors.is_empty() {
+                    continue;
+                }
+                for (comment_index, comment) in file_comments.iter().enumerate() {
+                    if anchors
+                        .iter()
+                        .any(|(s, l)| *s == comment.side && *l == comment.line)
+                    {
+                        if !row_comments[row_index].contains(&comment_index) {
+                            row_comments[row_index].push(comment_index);
+                        }
+                        matched.insert(comment_index);
+                        let snippet = match &row.kind {
+                            RowKind::Line(cell) => Some(cell.text.clone()),
+                            RowKind::Split { left, right } => {
+                                let check = |cell: &Option<Cell>| -> Option<String> {
+                                    cell.as_ref()
+                                        .filter(|cell| {
+                                            cell.anchors().iter().any(|(s, l)| {
+                                                *s == comment.side && *l == comment.line
+                                            })
+                                        })
+                                        .map(|cell| cell.text.clone())
+                                };
+                                check(left).or_else(|| check(right))
+                            }
+                            _ => None,
+                        };
+                        if let Some(snippet) = snippet {
+                            row_snippets.insert(comment.id, snippet);
+                        }
+                    }
+                }
+                if diff.draft.open
+                    && diff.draft.file == path
+                    && anchors
+                        .iter()
+                        .any(|(s, l)| *s == diff.draft.side && *l == diff.draft.line)
+                {
+                    row_editor[row_index] = true;
+                }
+            }
+            let bottom_comments: Vec<usize> = (0..file_comments.len())
+                .filter(|index| !matched.contains(index))
+                .collect();
+            let bottom_editor = diff.draft.open
+                && diff.draft.file == path
+                && !row_editor.iter().any(|value| *value);
+
+            let mut slot_heights: Vec<f32> = vec![0.0; rows.len()];
+            for (row_index, height) in slot_heights.iter_mut().enumerate() {
+                let mut value = 0.0;
+                if !row_comments[row_index].is_empty() || row_editor[row_index] {
+                    for &comment_index in &row_comments[row_index] {
+                        value += comment_card_height(
+                            ui,
+                            p,
+                            &file_comments[comment_index],
+                            comment_width,
+                        ) + COMMENT_GAP;
+                    }
+                    if row_editor[row_index] {
+                        value += EDITOR_HEIGHT + COMMENT_GAP;
+                    }
+                }
+                *height = value;
+            }
+            let mut bottom_height = 0.0;
+            if !bottom_comments.is_empty() || bottom_editor {
+                bottom_height = 24.0;
+                for &comment_index in &bottom_comments {
+                    bottom_height +=
+                        comment_card_height(ui, p, &file_comments[comment_index], comment_width)
+                            + COMMENT_GAP;
+                }
+                if bottom_editor {
+                    bottom_height += EDITOR_HEIGHT + COMMENT_GAP;
+                }
+            }
+            let total_extra: f32 = slot_heights.iter().sum();
+            let content_height = base_height + total_extra + bottom_height;
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(width, content_height), Sense::hover());
             let painter = ui.painter().clone();
             painter.rect_filled(rect, CornerRadius::ZERO, p.code_bg);
-            let mut attach: Option<String> = None;
-            for (index, row) in rows.iter().enumerate() {
-                let top = rect.top() + row.top;
+
+            let mut offset = 0.0f32;
+            for (row_index, row) in rows.iter().enumerate() {
+                let top = rect.top() + row.top + offset;
+                let slot_extra = slot_heights[row_index];
                 if top + row.height < viewport.min.y {
+                    offset += slot_extra;
                     continue;
                 }
                 if top > viewport.max.y {
                     break;
                 }
-                let row_rect = egui::Rect::from_min_size(
-                    egui::Pos2::new(rect.left(), top),
-                    Vec2::new(width, row.height),
-                );
+                let row_rect =
+                    Rect::from_min_size(Pos2::new(rect.left(), top), Vec2::new(width, row.height));
                 match &row.kind {
                     RowKind::Meta(text) => {
                         painter.text(
-                            egui::Pos2::new(rect.left() + 8.0, row_rect.center().y),
+                            Pos2::new(rect.left() + gutter + 8.0, row_rect.center().y),
                             Align2::LEFT_CENTER,
                             text,
                             theme::font_mono(11.0),
                             p.fg_faint,
                         );
                     }
-                    RowKind::Hunk { text, raw } => {
+                    RowKind::Hunk { index, text, raw } => {
                         painter.rect_filled(row_rect, CornerRadius::ZERO, p.card);
                         painter.hline(
                             row_rect.x_range(),
@@ -1829,66 +3819,131 @@ fn patch_view(
                             row_rect.bottom() - theme::HAIRLINE * 0.5,
                             Stroke::new(theme::HAIRLINE, p.border),
                         );
-                        let action_width = if staged { 96.0 } else { 156.0 };
-                        let text_width = (width - action_width - 20.0).max(40.0);
+                        let show_stage = allow_select
+                            && side.is_some()
+                            && parsed.is_some_and(|file| file.line_stageable());
+                        let reverse = side.is_some_and(Side::reverse);
+                        let attach_label = "Attach hunk";
+                        let attach_galley = painter.layout_no_wrap(
+                            attach_label.to_string(),
+                            theme::font(11.5),
+                            p.primary_text,
+                        );
+                        let stage_label = if reverse {
+                            "Unstage hunk"
+                        } else {
+                            "Stage hunk"
+                        };
+                        let stage_galley = painter.layout_no_wrap(
+                            stage_label.to_string(),
+                            theme::font(11.5),
+                            p.primary_text,
+                        );
+                        let attach_right = rect.right() - 12.0;
+                        let attach_left = attach_right - attach_galley.size().x;
+                        let stage_left = attach_left - 16.0 - stage_galley.size().x;
+                        let action_left = if show_stage { stage_left } else { attach_left };
+                        let text_right = action_left - 12.0;
                         painter
-                            .with_clip_rect(egui::Rect::from_min_size(
+                            .with_clip_rect(Rect::from_min_max(
                                 row_rect.min,
-                                Vec2::new(text_width, row_rect.height()),
+                                Pos2::new(text_right.max(row_rect.left() + 10.0), row_rect.max.y),
                             ))
                             .text(
-                                egui::Pos2::new(rect.left() + 10.0, row_rect.center().y),
+                                Pos2::new(rect.left() + gutter + 8.0, row_rect.center().y),
                                 Align2::LEFT_CENTER,
                                 text,
                                 theme::font_mono(11.5),
                                 p.fg_muted,
                             );
-                        if staged {
-                            painter.text(
-                                egui::Pos2::new(rect.right() - 12.0, row_rect.center().y),
-                                Align2::RIGHT_CENTER,
-                                "✓ Staged hunk",
-                                theme::font(11.5),
-                                p.success_text,
-                            );
+                        // Attach button
+                        let attach_rect = Rect::from_min_max(
+                            Pos2::new(attach_left, row_rect.top()),
+                            Pos2::new(attach_right, row_rect.bottom()),
+                        );
+                        let attach = ui.interact(
+                            attach_rect,
+                            Id::unique(("attach", key, index)),
+                            Sense::click(),
+                        );
+                        let attach_color = if attach.hovered() {
+                            p.fg
                         } else {
-                            let label = "+ Attach hunk to chat";
-                            let galley = painter.layout_no_wrap(
-                                label.to_string(),
-                                theme::font(11.5),
-                                p.primary_text,
+                            p.primary_text
+                        };
+                        painter.galley(
+                            Pos2::new(
+                                attach_rect.left(),
+                                row_rect.center().y - attach_galley.size().y * 0.5,
+                            ),
+                            attach_galley,
+                            attach_color,
+                        );
+                        let attach = attach.on_hover_text("Attach this hunk to the chat draft");
+                        if attach.clicked() {
+                            let body = escape_attach_body(raw);
+                            diff.pending
+                                .compose
+                                .push(format!("{path}\n```diff\n{body}\n```"));
+                        }
+                        if show_stage {
+                            let stage_rect = Rect::from_min_max(
+                                Pos2::new(stage_left, row_rect.top()),
+                                Pos2::new(stage_left + stage_galley.size().x, row_rect.bottom()),
                             );
-                            let action_rect = egui::Rect::from_min_max(
-                                egui::Pos2::new(
-                                    rect.right() - 12.0 - galley.size().x,
-                                    row_rect.top(),
-                                ),
-                                egui::Pos2::new(rect.right() - 12.0, row_rect.bottom()),
-                            );
-                            let response = ui.interact(
-                                action_rect,
-                                Id::unique(("attach", key, index)),
+                            let stage_enabled = !diff.applying;
+                            let stage = ui.interact(
+                                stage_rect,
+                                Id::unique(("stage-hunk", key, index)),
                                 Sense::click(),
                             );
-                            let color = if response.hovered() {
+                            if stage.hovered() && stage_enabled {
+                                painter.rect_filled(
+                                    stage_rect,
+                                    CornerRadius::same(theme::radius::XS),
+                                    p.hover,
+                                );
+                            }
+                            let stage_color = if !stage_enabled {
+                                p.disabled
+                            } else if stage.hovered() {
                                 p.fg
                             } else {
                                 p.primary_text
                             };
                             painter.galley(
-                                egui::Pos2::new(
-                                    action_rect.left(),
-                                    row_rect.center().y - galley.size().y * 0.5,
+                                Pos2::new(
+                                    stage_rect.left(),
+                                    row_rect.center().y - stage_galley.size().y * 0.5,
                                 ),
-                                galley,
-                                color,
+                                stage_galley,
+                                stage_color,
                             );
-                            if response.clicked() {
-                                attach = Some(format!("{}\n```diff\n{}\n```", path, raw));
+                            let tip = if !stage_enabled {
+                                "Applying a Git change…"
+                            } else if reverse {
+                                "Unstage this hunk"
+                            } else {
+                                "Stage this hunk"
+                            };
+                            let stage = stage.on_hover_text(tip);
+                            if stage.clicked()
+                                && stage_enabled
+                                && let (Some(file), Some(disabled_side)) = (parsed, side)
+                                && let Some(synthesized) =
+                                    select_hunk_patch(file, *index, disabled_side.reverse())
+                            {
+                                diff.pending.apply = Some(PendingApply::Hunk {
+                                    file: path.to_string(),
+                                    patch: synthesized,
+                                    reverse: disabled_side.reverse(),
+                                });
                             }
                         }
                     }
                     RowKind::Line(cell) => {
+                        let selected =
+                            allow_select && selection.selected.contains(&(cell.hunk, cell.line));
                         paint_cell(
                             &painter,
                             p,
@@ -1900,16 +3955,36 @@ fn patch_view(
                             &num_font,
                             char_width,
                             2,
+                            allow_select,
+                        );
+                        let hit = cell_gutters(
+                            ui,
+                            p,
+                            row_rect,
+                            rect.left(),
+                            allow_select,
+                            cell,
+                            key,
+                            allow_select && !diff.applying,
+                            selected,
+                            !row_comments[row_index].is_empty(),
+                            0,
+                        );
+                        handle_cell_hit(
+                            &mut selection,
+                            &mut selection_changed,
+                            diff,
+                            path,
+                            cell,
+                            hit,
+                            allow_select && !diff.applying,
                         );
                     }
                     RowKind::Split { left, right } => {
                         let half = ((width - 1.0) * 0.5).max(80.0);
-                        painter.vline(
-                            rect.left() + half,
-                            row_rect.y_range(),
-                            Stroke::new(theme::HAIRLINE, p.border),
-                        );
                         if let Some(cell) = left {
+                            let selected = allow_select
+                                && selection.selected.contains(&(cell.hunk, cell.line));
                             paint_cell(
                                 &painter,
                                 p,
@@ -1921,13 +3996,39 @@ fn patch_view(
                                 &num_font,
                                 char_width,
                                 1,
+                                allow_select,
+                            );
+                            let hit = cell_gutters(
+                                ui,
+                                p,
+                                row_rect,
+                                rect.left(),
+                                allow_select,
+                                cell,
+                                key,
+                                allow_select && !diff.applying,
+                                selected,
+                                !row_comments[row_index].is_empty(),
+                                0,
+                            );
+                            handle_cell_hit(
+                                &mut selection,
+                                &mut selection_changed,
+                                diff,
+                                path,
+                                cell,
+                                hit,
+                                allow_select && !diff.applying,
                             );
                         }
                         if let Some(cell) = right {
+                            let right_origin = rect.left() + half + 1.0;
+                            let selected = allow_select
+                                && selection.selected.contains(&(cell.hunk, cell.line));
                             paint_cell(
                                 &painter,
                                 p,
-                                rect.left() + half + 1.0,
+                                right_origin,
                                 half,
                                 row_rect,
                                 cell,
@@ -1935,51 +4036,145 @@ fn patch_view(
                                 &num_font,
                                 char_width,
                                 1,
+                                allow_select,
+                            );
+                            let hit = cell_gutters(
+                                ui,
+                                p,
+                                row_rect,
+                                right_origin,
+                                allow_select,
+                                cell,
+                                key,
+                                allow_select && !diff.applying,
+                                selected,
+                                !row_comments[row_index].is_empty(),
+                                1,
+                            );
+                            handle_cell_hit(
+                                &mut selection,
+                                &mut selection_changed,
+                                diff,
+                                path,
+                                cell,
+                                hit,
+                                allow_select && !diff.applying,
                             );
                         }
+                        painter.vline(
+                            rect.left() + half,
+                            row_rect.y_range(),
+                            Stroke::new(theme::HAIRLINE, p.border),
+                        );
+                    }
+                }
+                if slot_extra > 0.0 && row_rect.bottom() >= viewport.min.y && top <= viewport.max.y
+                {
+                    let slot_rect = Rect::from_min_size(
+                        Pos2::new(rect.left() + 24.0, top + row.height),
+                        Vec2::new(comment_width + 8.0, slot_extra),
+                    );
+                    render_comment_block(
+                        ui,
+                        p,
+                        slot_rect,
+                        comment_width,
+                        diff,
+                        path,
+                        &file_comments,
+                        &row_comments[row_index],
+                        row_editor[row_index],
+                        &row_snippets,
+                        false,
+                    );
+                }
+                offset += slot_extra;
+            }
+            if bottom_height > 0.0 {
+                let bottom_top = rect.top() + base_height + total_extra;
+                if bottom_top <= viewport.max.y {
+                    let bottom_rect = Rect::from_min_size(
+                        Pos2::new(rect.left() + 24.0, bottom_top),
+                        Vec2::new(comment_width + 8.0, bottom_height),
+                    );
+                    let mut child = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(bottom_rect)
+                            .layout(Layout::top_down(Align::Min)),
+                    );
+                    child.set_width(comment_width);
+                    child.spacing_mut().item_spacing = Vec2::new(0.0, COMMENT_GAP);
+                    if !bottom_comments.is_empty() {
+                        child.label(
+                            RichText::new("Outdated comments on this file")
+                                .font(theme::font_medium(11.5))
+                                .color(p.fg_muted),
+                        );
+                    }
+                    let mut attach: Vec<String> = Vec::new();
+                    let mut edit: Option<DiffComment> = None;
+                    let mut delete: Vec<u64> = Vec::new();
+                    for &comment_index in &bottom_comments {
+                        let Some(comment) = file_comments.get(comment_index) else {
+                            continue;
+                        };
+                        let action = comment_card(&mut child, p, comment, comment_width, true);
+                        match action {
+                            CommentAction::None => {}
+                            CommentAction::Attach => attach.push(format_comment(comment)),
+                            CommentAction::Edit => edit = Some(comment.clone()),
+                            CommentAction::Delete => delete.push(comment.id),
+                        }
+                    }
+                    if bottom_editor {
+                        comment_editor(&mut child, p, diff, path, comment_width);
+                    }
+                    for text in attach {
+                        diff.pending.compose.push(text);
+                    }
+                    for id in delete {
+                        diff.comments.remove(id);
+                        if diff.draft.editing_id == Some(id) {
+                            diff.draft.close();
+                        }
+                    }
+                    if let Some(comment) = edit {
+                        diff.draft.open_existing(&comment);
                     }
                 }
             }
-            if let Some(text) = attach {
-                ui.ctx().data_mut(|data| {
-                    data.insert_temp(Id::unique("rchamber-compose"), text);
-                });
-            }
         });
+    if selection_changed && let Some(side) = side {
+        save_selection(ui.ctx(), diff.workspace, side, path, &selection);
+    }
+}
+
+fn escape_attach_body(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut run = 0usize;
+    for ch in raw.chars() {
+        if ch == '`' {
+            run += 1;
+            out.push(ch);
+            if run % 2 == 0 {
+                out.push('\u{200b}');
+            }
+        } else {
+            run = 0;
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn patch_total(ctx: &egui::Context, key: &str, patch: &str) -> usize {
-    let id = Id::unique(("patch-total", key, patch.len()));
-    if let Some(total) = ctx.memory(|memory| memory.data.get_temp::<usize>(id)) {
+    let id = Id::unique(("patch-total", key, patch_hash(patch)));
+    if let Some(total) = ctx.memory(|m| m.data.get_temp::<usize>(id)) {
         return total;
     }
     let total = patch.split('\n').count();
-    ctx.memory_mut(|memory| memory.data.insert_temp(id, total));
+    ctx.memory_mut(|m| m.data.insert_temp(id, total));
     total
-}
-
-fn patch_columns(ctx: &egui::Context, key: &str, patch: &str) -> usize {
-    let id = Id::unique(("patch-columns", key, patch.len()));
-    if let Some(columns) = ctx.memory(|memory| memory.data.get_temp::<usize>(id)) {
-        return columns;
-    }
-    let mut columns = 1;
-    for line in patch.lines() {
-        let mut width = 0;
-        for character in line.chars() {
-            if width >= MAX_PATCH_COLUMNS {
-                break;
-            }
-            if character == '\t' {
-                width += 4 - width % 4;
-            } else {
-                width += 1;
-            }
-        }
-        columns = columns.max(width);
-    }
-    ctx.memory_mut(|memory| memory.data.insert_temp(id, columns));
-    columns
 }
 
 fn status_mark(status: &str, p: &Palette) -> (&'static str, Color32) {
@@ -1989,6 +4184,7 @@ fn status_mark(status: &str, p: &Palette) -> (&'static str, Color32) {
         "renamed" => ("R", p.blue),
         "copied" => ("C", p.blue),
         "conflicted" | "conflict" => ("!", p.coral),
+        "mode" => ("M", p.coral),
         "modified" | "changed" => ("M", p.diff_modified),
         _ => ("M", p.diff_modified),
     }
@@ -2004,15 +4200,6 @@ fn file_visual(path: &str, p: &Palette) -> (Icon, Color32) {
         _ => Icon::File,
     };
     (icon, p.fg_muted)
-}
-
-fn open_id(session: &Option<String>, scope: &Scope, path: &str) -> Id {
-    Id::unique((
-        "diff-open",
-        session.as_deref().unwrap_or("session"),
-        scope.index(),
-        path,
-    ))
 }
 
 fn file_name(path: &str) -> String {
@@ -2050,6 +4237,13 @@ fn last_turn_paths(chat: &rchamber_app::Chat) -> Vec<String> {
     paths
 }
 
+fn path_is_staged(staged: &HashSet<String>, path: &str) -> bool {
+    staged.contains(path)
+        || staged
+            .iter()
+            .any(|candidate| path_matches(candidate, path) || path_matches(path, candidate))
+}
+
 fn path_matches(candidate: &str, file: &str) -> bool {
     !candidate.is_empty()
         && (candidate == file
@@ -2064,6 +4258,10 @@ mod tests {
 
     fn patch() -> &'static str {
         "@@ -1,1 +1,1 @@ impl Palette {\n-    let a = 1;\n+    let a = 2;\n     tail();\n"
+    }
+
+    fn full_patch() -> &'static str {
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    let a = 1;\n+    let a = 2;\n }\n"
     }
 
     #[test]
@@ -2121,6 +4319,8 @@ mod tests {
             RowKind::Split { left, right } => {
                 assert_eq!(left.as_ref().unwrap().old, Some(2));
                 assert_eq!(right.as_ref().unwrap().new, Some(2));
+                assert_eq!(left.as_ref().unwrap().new, None);
+                assert_eq!(right.as_ref().unwrap().old, None);
             }
             _ => panic!("expected a split context row"),
         }
@@ -2138,15 +4338,133 @@ mod tests {
     }
 
     #[test]
+    fn rows_carry_syntax_spans_cached_with_the_layout() {
+        let rows = build_rows_for("src/lib.rs", full_patch(), 100, DiffMode::Unified);
+        assert_eq!(rows.len(), 5);
+        match &rows[1].kind {
+            RowKind::Line(cell) => {
+                assert!(cell.spans.iter().any(|span| {
+                    span.kind == SyntaxKind::Keyword && &cell.text[span.start..span.end] == "fn"
+                }));
+                assert_eq!(cell.hunk, 0);
+                assert_eq!(cell.line, 0);
+            }
+            _ => panic!("expected context line"),
+        }
+        match &rows[2].kind {
+            RowKind::Line(cell) => {
+                assert!(cell.spans.iter().any(|span| {
+                    span.kind == SyntaxKind::Number && &cell.text[span.start..span.end] == "1"
+                }));
+                assert_eq!(cell.line, 1);
+            }
+            _ => panic!("expected removed line"),
+        }
+        let ctx = egui::Context::default();
+        let first = patch_layout(
+            &ctx,
+            "key",
+            "src/lib.rs",
+            full_patch(),
+            100,
+            DiffMode::Unified,
+        );
+        let second = patch_layout(
+            &ctx,
+            "key",
+            "src/lib.rs",
+            full_patch(),
+            100,
+            DiffMode::Unified,
+        );
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn row_numbers_advance_per_side_and_meta_lines_keep_markers() {
+        let patch = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n keep\n-old\n\\ No newline at end of file\n+new\n";
+        let rows = build_rows_for("f.txt", patch, 100, DiffMode::Unified);
+        let kinds: Vec<&str> = rows
+            .iter()
+            .map(|row| match &row.kind {
+                RowKind::Hunk { .. } => "hunk",
+                RowKind::Meta(_) => "meta",
+                RowKind::Line(cell) => match cell.kind {
+                    LineKind::Context => "ctx",
+                    LineKind::Added => "add",
+                    LineKind::Removed => "del",
+                },
+                RowKind::Split { .. } => "split",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["hunk", "ctx", "del", "meta", "add"]);
+        match &rows[3].kind {
+            RowKind::Meta(text) => assert!(text.contains("No newline at end of file")),
+            _ => panic!("expected meta row"),
+        }
+    }
+
+    #[test]
+    fn comment_anchors_follow_cell_side() {
+        let patch = full_patch();
+        let rows = build_rows_for("src/lib.rs", patch, 100, DiffMode::Unified);
+        let anchors: Vec<Vec<(CommentSide, u32)>> = rows
+            .iter()
+            .filter_map(|row| match &row.kind {
+                RowKind::Line(cell) => Some(cell.anchors()),
+                _ => None,
+            })
+            .collect();
+        // Context row 1 has old 1/new 1; removed old 2; added new 2; context old 3/new 3.
+        assert!(anchors[0].contains(&(CommentSide::Old, 1)));
+        assert!(anchors[0].contains(&(CommentSide::New, 1)));
+        assert!(anchors[1].contains(&(CommentSide::Old, 2)));
+        assert!(anchors[2].contains(&(CommentSide::New, 2)));
+        let split = build_rows_for("src/lib.rs", patch, 100, DiffMode::Split);
+        match &split[1].kind {
+            RowKind::Split { left, right } => {
+                assert_eq!(
+                    comment_anchor(left.as_ref().unwrap()),
+                    Some((CommentSide::Old, 1))
+                );
+                assert_eq!(
+                    comment_anchor(right.as_ref().unwrap()),
+                    Some((CommentSide::New, 1))
+                );
+            }
+            _ => panic!("expected split context row"),
+        }
+    }
+
+    #[test]
+    fn attach_body_cannot_close_the_diff_fence() {
+        for raw in ["+```", "+````", "+`````", "+``````rust", "+x ``` y ``` z"] {
+            let escaped = escape_attach_body(raw);
+            assert!(!escaped.contains("```"), "escaped: {escaped:?}");
+            assert_eq!(escaped.replace('\u{200b}', ""), raw);
+        }
+        assert_eq!(escape_attach_body("+`let x = 1;`"), "+`let x = 1;`");
+        assert_eq!(escape_attach_body("+``pair``"), "+``\u{200b}pair``\u{200b}");
+    }
+
+    #[test]
+    fn retry_is_ignored_while_an_apply_is_in_flight() {
+        let mut pending = Pending::default();
+        queue_retry(false, true, &mut pending);
+        assert!(!pending.refresh_git);
+        queue_retry(true, false, &mut pending);
+        assert!(!pending.refresh_git);
+        queue_retry(true, true, &mut pending);
+        assert!(pending.refresh_git);
+    }
+
+    #[test]
     fn diff_workbench_renders_at_panel_and_wide_widths() {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
         let p = Palette::dark();
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                Vec2::new(900.0, 700.0),
-            )),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
@@ -2158,7 +4476,7 @@ mod tests {
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(width);
-                            patch_view(ui, &p, &key, "src/lib.rs", patch(), 100, false, mode);
+                            render_patch_for_test(ui, &p, &key, "src/lib.rs", patch(), 100, mode);
                         },
                     );
                 }
@@ -2167,13 +4485,45 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    fn render_patch_for_test(
+        ui: &mut Ui,
+        p: &Palette,
+        key: &str,
+        path: &str,
+        patch: &str,
+        limit: usize,
+        mode: DiffMode,
+    ) {
+        let mut comments = CommentStore::default();
+        let mut draft = CommentDraft::default();
+        let mut pending = Pending::default();
+        let staged = HashSet::new();
+        let blobs = HashMap::new();
+        let mut diff = DiffCtx {
+            session: Some("test"),
+            scope: Scope::Changed,
+            mode,
+            workspace: "/repo",
+            revision: 1,
+            applying: false,
+            native_ready: false,
+            staged_paths: &staged,
+            blobs: &blobs,
+            pending: &mut pending,
+            comments: &mut comments,
+            draft: &mut draft,
+            now_ms: 0.0,
+        };
+        patch_view(ui, p, &mut diff, key, path, patch, None, None, limit, false);
+    }
+
     #[test]
     fn empty_changes_keep_the_surface_visible_in_right_and_bottom_zones() {
         for (width, height) in [(420.0, 760.0), (480.0, 210.0), (480.0, 160.0)] {
             let ctx = egui::Context::default();
             crate::theme::install_fonts(&ctx);
             let p = Palette::dark();
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, height));
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
             let input = egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
@@ -2194,15 +4544,20 @@ mod tests {
                     let _ = workbench_toolbar(
                         ui,
                         &p,
-                        Scope::Changed,
-                        0,
-                        0,
-                        0,
-                        0,
-                        DiffMode::Unified,
-                        false,
-                        false,
-                        true,
+                        &ToolbarInputs {
+                            scope: Scope::Changed,
+                            native: false,
+                            files: 0,
+                            turn: 0,
+                            additions: 0,
+                            deletions: 0,
+                            mode: DiffMode::Unified,
+                            can_stage: false,
+                            can_unstage: false,
+                            can_discard: false,
+                            applying: false,
+                            comments: 0,
+                        },
                     );
                     ScrollArea::vertical()
                         .id_salt("changes-empty-test-scroll")
@@ -2270,6 +4625,231 @@ mod tests {
                     hint_bottom <= panel.bottom() + 0.5,
                     "hint clipped in {width}x{height}: bottom {hint_bottom} > {}",
                     panel.bottom()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn comment_editor_and_card_render_in_a_panel_width() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let p = Palette::dark();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 600.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let mut comments = CommentStore::default();
+            comments.add(
+                "src/lib.rs",
+                CommentSide::New,
+                2,
+                "let a = 2;",
+                "Rename this variable so the intent is clearer.",
+                0.0,
+            );
+            let file_comments = comments.for_file("src/lib.rs");
+            let mut draft = CommentDraft::default();
+            draft.open_new("src/lib.rs", CommentSide::Old, 2, "let a = 1;");
+            let mut pending = Pending::default();
+            let staged = HashSet::new();
+            let blobs = HashMap::new();
+            let mut diff = DiffCtx {
+                session: Some("test"),
+                scope: Scope::Changed,
+                mode: DiffMode::Unified,
+                workspace: "/repo",
+                revision: 1,
+                applying: false,
+                native_ready: false,
+                staged_paths: &staged,
+                blobs: &blobs,
+                pending: &mut pending,
+                comments: &mut comments,
+                draft: &mut draft,
+                now_ms: 0.0,
+            };
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 500.0));
+            render_comment_block(
+                ui,
+                &p,
+                rect,
+                300.0,
+                &mut diff,
+                "src/lib.rs",
+                &file_comments,
+                &[0],
+                true,
+                &HashMap::new(),
+                false,
+            );
+        });
+        output.textures_delta.clear();
+    }
+
+    fn native_entry(
+        path: &str,
+        patch: &str,
+        binary: bool,
+        additions: u32,
+        deletions: u32,
+    ) -> NativeFileDiff {
+        NativeFileDiff {
+            file: path.into(),
+            old_path: None,
+            patch: patch.into(),
+            additions,
+            deletions,
+            status: "modified".into(),
+            binary,
+            new_file: false,
+            deleted_file: false,
+            renamed: false,
+            copied: false,
+            mode_change: false,
+            submodule: false,
+            line_stageable: !binary,
+        }
+    }
+
+    fn test_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("encode png");
+        bytes
+    }
+
+    #[test]
+    fn file_blocks_render_native_text_image_binary_and_notebook_diffs() {
+        use rchamber_app::GitBlob;
+
+        let p = Palette::dark();
+        let text = native_entry("src/lib.rs", full_patch(), false, 1, 1);
+        let image = native_entry(
+            "logo.png",
+            "diff --git a/logo.png b/logo.png\nindex 1111111..2222222 100644\nBinary files a/logo.png and b/logo.png differ\n",
+            true,
+            0,
+            0,
+        );
+        let binary = native_entry(
+            "data.bin",
+            "diff --git a/data.bin b/data.bin\nindex 1111111..2222222 100644\nBinary files a/data.bin and b/data.bin differ\n",
+            true,
+            0,
+            0,
+        );
+        let notebook = native_entry(
+            "analysis.ipynb",
+            "diff --git a/analysis.ipynb b/analysis.ipynb\n--- a/analysis.ipynb\n+++ b/analysis.ipynb\n@@ -1 +1 @@\n-old\n+new\n",
+            false,
+            1,
+            1,
+        );
+        let mut blobs = HashMap::new();
+        blobs.insert(
+            ":logo.png".to_string(),
+            GitBlob::Ready(test_png(2, 2, [255, 0, 0, 255])),
+        );
+        blobs.insert(
+            "WORKTREE:logo.png".to_string(),
+            GitBlob::Ready(test_png(4, 2, [0, 255, 0, 255])),
+        );
+        blobs.insert(
+            ":data.bin".to_string(),
+            GitBlob::Ready(vec![0, 1, 2, 3, 0xff]),
+        );
+        blobs.insert(
+            "WORKTREE:data.bin".to_string(),
+            GitBlob::Ready(vec![0, 9, 8, 7, 6, 5]),
+        );
+        let old_notebook = r#"{"cells":[{"cell_type":"markdown","source":"Intro"},{"cell_type":"code","source":"x = 1","outputs":[]}]}"#;
+        let new_notebook = r#"{"cells":[{"cell_type":"markdown","source":"Intro"},{"cell_type":"code","source":"x = 2","outputs":[{"text":"2"}]}]}"#;
+        blobs.insert(
+            ":analysis.ipynb".to_string(),
+            GitBlob::Ready(old_notebook.as_bytes().to_vec()),
+        );
+        blobs.insert(
+            "WORKTREE:analysis.ipynb".to_string(),
+            GitBlob::Ready(new_notebook.as_bytes().to_vec()),
+        );
+
+        for width in [360.0f32, 720.0] {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1400.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(width);
+                let mut comments = CommentStore::default();
+                comments.add(
+                    "src/lib.rs",
+                    CommentSide::Old,
+                    2,
+                    "    let a = 1;",
+                    "This line is replaced below.",
+                    0.0,
+                );
+                let mut draft = CommentDraft::default();
+                let mut pending = Pending::default();
+                let staged = HashSet::new();
+                let entries = [
+                    ("src/lib.rs", &text),
+                    ("logo.png", &image),
+                    ("data.bin", &binary),
+                    ("analysis.ipynb", &notebook),
+                ];
+                for (_, diff) in entries {
+                    let entry = Entry::Native {
+                        side: Side::Unstaged,
+                        diff,
+                    };
+                    let mut diff_ctx = DiffCtx {
+                        session: Some("test"),
+                        scope: Scope::Changed,
+                        mode: DiffMode::Unified,
+                        workspace: "/repo",
+                        revision: 1,
+                        applying: false,
+                        native_ready: true,
+                        staged_paths: &staged,
+                        blobs: &blobs,
+                        pending: &mut pending,
+                        comments: &mut comments,
+                        draft: &mut draft,
+                        now_ms: 0.0,
+                    };
+                    file_block(ui, &p, &entry, 0, false, true, &mut diff_ctx);
+                }
+            });
+            output.textures_delta.clear();
+            let mut shapes = Vec::new();
+            for clipped in &output.shapes {
+                flatten(&clipped.shape, &mut shapes);
+            }
+            let texts: Vec<String> = shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect();
+            for expected in [
+                "Stage hunk",
+                "Image · logo.png",
+                "Binary file",
+                "Hex preview · first 128 bytes",
+                "Notebook · 1 changed cell",
+                "Modified",
+            ] {
+                assert!(
+                    texts.iter().any(|text| text.contains(expected)),
+                    "missing {expected:?} at width {width}; texts: {texts:?}"
                 );
             }
         }

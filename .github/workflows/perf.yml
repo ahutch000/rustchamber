@@ -1,0 +1,125 @@
+name: Performance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  headless:
+    name: headless budgets (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
+            libxkbcommon-x11-dev libdbus-1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libgl1-mesa-dev libfontconfig1-dev libwayland-dev
+      - name: Run headless performance budgets
+        run: >-
+          cargo run --release -p rchamber-ui --example perf_probe --
+          --json perf-headless.json
+          --budget docs/perf/baseline-linux.json
+      - name: Upload headless report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-headless-linux
+          path: perf-headless.json
+          if-no-files-found: warn
+
+  app-probe:
+    name: app probe (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15-intel, windows-2025]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
+            libxkbcommon-x11-dev libdbus-1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libgl1-mesa-dev libfontconfig1-dev libwayland-dev \
+            xvfb libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers
+      - name: Build app
+        run: cargo build --release -p rchamber
+      - name: Build perf gate
+        run: cargo build --release -p rchamber-ui --example perf_gate
+      - name: Run app probes (Linux, xvfb + Mesa software GL/Vulkan)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for scenario in idle transcript-500 transcript-2000; do
+            echo "::group::app probe ${scenario}"
+            RCHAMBER_PERF_REPORT="perf-app-${scenario}.json" \
+            RCHAMBER_PERF_SCENARIO="${scenario}" \
+            RCHAMBER_PERF_FRAMES=60 \
+            RCHAMBER_THEME=dark \
+            LIBGL_ALWAYS_SOFTWARE=1 \
+            xvfb-run -a timeout 240 cargo run --release -p rchamber --quiet
+            echo "::endgroup::"
+          done
+      - name: Run app probes (macOS/Windows)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for scenario in idle transcript-500 transcript-2000; do
+            echo "::group::app probe ${scenario}"
+            RCHAMBER_PERF_REPORT="perf-app-${scenario}.json" \
+            RCHAMBER_PERF_SCENARIO="${scenario}" \
+            RCHAMBER_PERF_FRAMES=60 \
+            RCHAMBER_THEME=dark \
+            cargo run --release -p rchamber --quiet
+            echo "::endgroup::"
+          done
+      - name: Gate memory ceilings and write summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          reports=()
+          for scenario in idle transcript-500 transcript-2000; do
+            if [ -f "perf-app-${scenario}.json" ]; then
+              reports+=(--report "perf-app-${scenario}.json")
+            fi
+          done
+          if [ "${#reports[@]}" -eq 0 ]; then
+            echo "no app probe reports were produced" >&2
+            exit 1
+          fi
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cargo run --release -p rchamber-ui --example perf_gate --quiet -- \
+              --budget docs/perf/baseline-linux.json "${reports[@]}" \
+              --summary "$GITHUB_STEP_SUMMARY"
+          else
+            cargo run --release -p rchamber-ui --example perf_gate --quiet -- \
+              --budget docs/perf/baseline-linux.json "${reports[@]}"
+          fi
+      - name: Upload app probe reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-app-${{ matrix.os }}
+          path: perf-app-*.json
+          if-no-files-found: warn

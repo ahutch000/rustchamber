@@ -40,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
-            libxkbcommon-x11-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxkbcommon-x11-dev libdbus-1-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libgl1-mesa-dev libfontconfig1-dev libwayland-dev
       - run: cargo check --workspace --all-targets
       - name: Check Linux packaging scripts

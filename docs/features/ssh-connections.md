@@ -32,13 +32,25 @@ Fields: `id`, `name`, `kind` (`endpoint` or `ssh`), `endpoint`, `ssh`, `password
 
 The SSH string is the source of truth. It is parsed and validated on every use.
 
-Endpoint passwords stay plain text, same as the legacy settings file. SSH entries store no secrets.
+SSH entries store no secrets. Endpoint passwords are kept inline only while the OS keychain
+is unavailable; otherwise they migrate after a verified write/read-back to the keychain and
+are referenced from the versioned `connection-secrets.json` sidecar. A corrupt sidecar is
+moved aside (`connection-secrets.corrupt-*`) and a future-version or unreadable sidecar is
+read-only so it is never overwritten; the problem is reported to the user.
 
 Writes are atomic: unique temp file, `sync_all`, rename, `0600`, process wide lock.
 
 A corrupt or invalid UTF 8 file moves aside. A future version is backed up and loads as read only.
 
-The legacy settings endpoint and password seed the first entry once. They are cleared only after the new file writes successfully.
+The legacy settings endpoint and password seed the first entry once. A leftover legacy
+password is attached to the active (or sole) saved endpoint connection without a password,
+or reported and dropped as stale instead of being written to a keychain account nothing
+reads. Legacy fields are cleared only after the new files write successfully.
+
+Editing a connection's endpoint or kind deletes the old keychain entry before saving, so a
+stored password is never reused against a new host; leaving the password blank keeps it
+only when the target is unchanged. Removing a connection or dropping a stale/SSH reference
+deletes the actual account named by its reference.
 
 ## SSH input
 

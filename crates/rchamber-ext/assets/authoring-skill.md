@@ -121,6 +121,7 @@ Declare only what the code actually uses. The user approves the whole list once.
 | `exec` | `host.exec` — runs commands with your user's access. Ask for it only when there is no other way |
 | `instructions` | The `contributes.instructions` text reaches agents |
 | `events` | `on_event` for `turn.finished` and `permission.asked` |
+| `viewer` | `host.selection`, `host.attach_context` — read the latest viewer selection and attach context to chat |
 
 Declare `storage` when the code calls `host.storage_*`; the host denies those calls
 without it. Never ask for `exec` for something the host API can do.
@@ -176,6 +177,9 @@ host.stat("path")               -- {kind, size}
 host.sessions()                 -- [{id, title, directory}]
 host.start_session({project = "/path", title = "..."})
 host.open_session("ses_...")
+host.selection()                -- latest viewer selection table, or nil (needs viewer)
+host.attach_context({ text = "...", name = "notes.csv", description = "..." })
+host.attach_context("text")     -- shorthand; attaches to the composer without sending
 host.generate({prompt = "...", system = "..."})
 host.exec({command = "git", args = {"status"}, cwd = "/path"})
 ```
@@ -183,6 +187,18 @@ host.exec({command = "git", args = {"status"}, cwd = "/path"})
 `host.compose` puts text in the composer. `host.prompt` sends a message in the
 current session (or the one named by `session`). `host.answer` answers the agent
 from a block that declares `"answers": true`.
+
+`host.selection()` returns the cells or passage the user last selected in a
+Files viewer, or `nil`. Table snapshots have `kind = "table"`, `source`
+(`sqlite`, `parquet`, `spreadsheet`), `path`, `columns`, `rows`, `rowStart`,
+`rowEnd`, `columnRange`, `previewRows`, `previewCap`, `range` and `text`;
+passage snapshots have `kind = "passages"`, `source` (`docx`, `pptx`,
+`notebook`), `path`, `range`, `blocks` (`{label, text}`) and `text`. `text` is
+already formatted with a provenance line (fenced CSV for tables, Markdown for
+passages) and capped at 48 KiB. `host.attach_context` adds plain text to the
+composer as an attachment (never sends it), with optional `name` and
+`description` shown on the attachment chip; text is capped at 48 KiB. Both
+calls need the `viewer` capability and fail with a permission error without it.
 
 Values are ordinary Lua tables. A table with keys `1..n` becomes an array; other
 keys become an object. `nil` is JSON null.
@@ -363,6 +379,26 @@ function command(name, args)
   })
 end
 ```
+
+### Attach the current viewer selection
+
+```lua
+function command(name, args)
+  local selected = host.selection()
+  if not selected then
+    host.toast({ kind = "info", message = "Select cells or a passage in a Files viewer first." })
+    return
+  end
+  host.attach_context({
+    text = selected.text,
+    name = "selection.txt",
+    description = selected.kind .. " · " .. selected.path,
+  })
+end
+```
+
+(Requires `"capabilities": ["viewer"]`. The attachment lands in the composer;
+the user still decides when to send it.)
 
 ### A block with a button
 

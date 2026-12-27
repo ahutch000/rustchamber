@@ -553,6 +553,23 @@ fn card(ui: &mut Ui, app: &mut RustChamber, p: &Palette, extension: &InstalledEx
                     );
                 }
             }
+            let grants = &extension.policy;
+            if !grants.global_grants.is_empty() || !grants.project_grants.is_empty() {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Approved grants")
+                        .font(theme::font_medium(theme::TEXT_META))
+                        .color(p.fg_muted),
+                );
+                for capability in &grants.global_grants {
+                    grant_row(ui, app, p, &id, capability, None);
+                }
+                for (project, capabilities) in &grants.project_grants {
+                    for capability in capabilities {
+                        grant_row(ui, app, p, &id, capability, Some(project));
+                    }
+                }
+            }
             ui.add_space(14.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -646,6 +663,54 @@ fn card(ui: &mut Ui, app: &mut RustChamber, p: &Palette, extension: &InstalledEx
                 );
             }
         });
+}
+
+/// Human-readable project scope for a grant row. Grants are keyed by the full
+/// project id; show the canonical directory when that project is known locally.
+fn project_scope_label(scope: &str, canonical: Option<&str>) -> String {
+    canonical.unwrap_or(scope).to_string()
+}
+
+fn grant_row(
+    ui: &mut Ui,
+    app: &mut RustChamber,
+    p: &Palette,
+    extension_id: &str,
+    capability: &str,
+    project: Option<&str>,
+) {
+    let label = rchamber_ext::capability_label(capability);
+    let scope = match project {
+        Some(project) => project_scope_label(
+            project,
+            app.model
+                .project_by_id(project)
+                .map(|entry| entry.canonical.as_str()),
+        ),
+        None => "Every project".to_string(),
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        ui.label(
+            RichText::new(format!("• {label} · {scope}"))
+                .font(theme::font(theme::TEXT_META))
+                .color(p.fg_muted),
+        );
+        let revoke = widgets::subtle_icon_button(ui, Icon::Close, 11.0, p).on_hover_text(format!(
+            "Revoke \"{label}\" for {}",
+            match project {
+                Some(_) => "this project",
+                None => "every project",
+            }
+        ));
+        if revoke.clicked() {
+            app.backend.send(Action::RevokeExtensionGrant {
+                extension_id: extension_id.to_string(),
+                capability: capability.to_string(),
+                project: project.map(str::to_string),
+            });
+        }
+    });
 }
 
 fn health(ui: &mut Ui, app: &mut RustChamber, p: &Palette, id: &str) {
@@ -765,7 +830,7 @@ fn approval_dialog(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(
-                    "The extension asks for the following. Allow the whole list or remove the extension.",
+                    "The extension asks for the following. Approving allows the whole list for every project; per-project prompts appear if a capability is later revoked globally or limited to one project.",
                 )
                 .font(theme::font(theme::TEXT_UI_LABEL))
                 .color(p.fg_muted),
@@ -915,5 +980,17 @@ mod tests {
         assert!(store_matches(&entry, "command panel"));
         assert!(!store_matches(&entry, "deploys missing"));
         assert!(!store_matches(&entry, "spreadsheet"));
+    }
+
+    #[test]
+    fn grant_scope_label_prefers_the_known_project_directory() {
+        assert_eq!(
+            project_scope_label("dir:local:/work/demo", Some("/work/demo")),
+            "/work/demo"
+        );
+        assert_eq!(
+            project_scope_label("dir:remote:/srv/app", None),
+            "dir:remote:/srv/app"
+        );
     }
 }

@@ -470,10 +470,16 @@ pub fn spinner_lit(ctx: &Context) -> usize {
 }
 
 pub fn busy_phase(ctx: &Context) -> usize {
+    if reduced_motion(ctx) {
+        return 0;
+    }
     second(ctx).rem_euclid(BUSY_PHASES.len() as i64) as usize
 }
 
 pub fn busy_dots(ctx: &Context) -> [bool; 3] {
+    if reduced_motion(ctx) {
+        return [true, true, true];
+    }
     BUSY_PHASES[busy_phase(ctx)]
 }
 
@@ -563,11 +569,13 @@ pub fn paint_spinner(ui: &Ui, center: egui::Pos2, size: f32, color: egui::Color3
             egui::Stroke::NONE,
         ));
     }
-    let phase = (ui.ctx().input(|input| input.time) as f32) % SPIN_PERIOD;
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_secs_f32(
-            (SPIN_PERIOD - phase).max(0.001),
-        ));
+    if !reduced_motion(ui.ctx()) {
+        let phase = (ui.ctx().input(|input| input.time) as f32) % SPIN_PERIOD;
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f32(
+                (SPIN_PERIOD - phase).max(0.001),
+            ));
+    }
 }
 
 pub fn paint_pulse_dot(ui: &Ui, center: egui::Pos2, radius: f32, color: egui::Color32, _id: Id) {
@@ -600,8 +608,10 @@ pub fn paint_busy_dots(
         x += galley.size().x;
         width += galley.size().x;
     }
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(1000));
+    if !reduced_motion(ui.ctx()) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(1000));
+    }
     width
 }
 
@@ -797,5 +807,38 @@ mod tests {
 
         assert_eq!(run(3.2, false).0, None);
         assert_eq!(run(3.25, false), (None, Duration::MAX));
+    }
+
+    #[test]
+    fn reduced_motion_snaps_and_stops_activity_loops() {
+        use std::time::Duration;
+
+        let ctx = warmup_ctx();
+        ctx.data_mut(|data| {
+            data.insert_temp(Id::unique("settings.reduce_motion"), true);
+        });
+        let mut value = 0.0;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                value = Motion::new("reduced-snap")
+                    .with_duration(SLOW)
+                    .value(ui.ctx(), 0.75);
+                assert_eq!(busy_dots(ui.ctx()), [true, true, true]);
+                assert_eq!(spin_angle(ui.ctx(), 1.0), 0.0);
+                assert!(!waiting_dim(ui.ctx()));
+                ui.allocate_space(egui::vec2(40.0, 20.0));
+                paint_spinner(ui, ui.min_rect().center(), 16.0, egui::Color32::WHITE);
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(value, 0.75);
+        assert_eq!(
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
     }
 }

@@ -19,8 +19,14 @@ x11rb.workspace = true
 rchamber-api = { path = "../rchamber-api" }
 rchamber-app = { path = "../rchamber-app" }
 rchamber-ext = { path = "../rchamber-ext" }
+rchamber-trust = { path = "../rchamber-trust" }
 rchamber-ui = { path = "../rchamber-ui" }
 anyhow.workspace = true
 eframe.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
