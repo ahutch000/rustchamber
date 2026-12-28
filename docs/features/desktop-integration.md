@@ -9,6 +9,8 @@ RustChamber behaves like a native desktop app on Windows, macOS, and Linux.
 - A tray icon on Windows and macOS shows server connection, active session work, and pending permission requests from any session. Its menu opens RustChamber, starts a new session, and quits.
 - Closing the window can hide it to the tray instead of exiting.
 - A global summon shortcut (Windows and macOS) or `rchamber --summon` (Linux) shows and focuses the running window.
+- An opt-in second global shortcut (or `rchamber --quake` on Linux) drops the window from the top of the current display and hides it again, restoring its previous geometry.
+- A compact Quick Chat viewport (tray entry, palette, shortcut, or `rchamber --quick-chat`) shares the active session with the main window. Details and platform limits are in [`voice-and-quick-chat.md`](voice-and-quick-chat.md).
 - Desktop notifications report finished background turns, permission requests from any session, and lost server connections. Permission alerts offer Allow once, Deny, and Open, and keep working while the window is minimized or hidden in the tray.
 - `rchamber` accepts session and extension links, opens sessions by id, forwards work to the running instance, and can start extra windows as separate processes.
 - Settings → Desktop Integration owns every toggle, shortcut, test button, and CLI hint.
@@ -45,7 +47,7 @@ Options:
 - `--workspace <folder>`: start with this project folder. Read by `RustChamber::new` when `RCHAMBER_WORKSPACE` is unset.
 - `--summon`: show and focus the running window.
 - `--new-instance`: start another window without contacting or joining the single-instance bridge.
-- Positional `rchamber://...`: validated with `rchamber_ext::parse_session_link` or `parse_install_link`.
+- Positional `rchamber://...`: validated with `rchamber_ext::parse_session_link`, `parse_install_link`, or `parse_connect_link` (see [`platform-appetite.md`](platform-appetite.md) for the `rchamber://connect` format).
 - `-V`, `--version`, `-h`, `--help`, `ext check <folder>` keep their previous behavior.
 
 Invalid options, session ids, or links print a readable error and exit with code 2. The extension worker flag is still checked before parsing.
@@ -56,14 +58,14 @@ Invalid options, session ids, or links print a readable error and exit with code
 
 The first GUI process binds `127.0.0.1:0` on a background thread and writes `instance.json` into the config directory with `{pid, port, token}` atomically and `0600` on Unix.
 
-Later invocations read the file and send newline-terminated JSON frames: `{ "token": "...", "kind": "link" | "summon" | "focus", "value": "..." }`.
+Later invocations read the file and send newline-terminated JSON frames: `{ "token": "...", "kind": "link" | "summon" | "focus" | "quick-chat" | "quake", "value": "..." }`.
 
 Frame rules:
 
 - Cap request frames at 8 KiB, responses at 1 KiB, link values at 2 KiB, and tokens at 128 characters.
 - Tokens are 32 random bytes hex-encoded (OS RNG, with a hashed process-entropy fallback).
 - Every request must carry a valid hex token; the server compares it in constant time and answers `{"ok":false,"error":"unauthorized"}` on mismatch.
-- Unknown JSON fields, wrong `kind`, value on `summon`/`focus`, missing value on `link`, and links that fail `parse_install_link`/`parse_session_link` are rejected before anything is queued.
+- Unknown JSON fields, wrong `kind`, value on `summon`/`focus`, missing value on `link`, and links that fail `parse_install_link`/`parse_session_link`/`parse_connect_link` are rejected before anything is queued. Connect links can carry a token, so validation errors never echo the raw link.
 - Reads have an 800 ms socket timeout and a 2 s overall deadline so a local client cannot pin the listener thread.
 
 `link` enqueues through `os_integration::enqueue_link` and requests a wake. `summon` requests a summon with attention. `focus` requests a wake. A plain launch forwards `focus`; `--open-session` and links forward as `link`; `--summon` forwards `summon`; combinations send links first and then `summon`.

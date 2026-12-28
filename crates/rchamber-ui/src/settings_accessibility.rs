@@ -95,7 +95,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             paragraph(
                 ui,
                 &p,
-                "Named controls include push buttons, icon-only buttons, tabs, toggles, radio segments, sliders, combo boxes, text fields, menu items, settings navigation rows, rail items, and onboarding tiles.",
+                "Named controls include push buttons, icon-only buttons, tabs, toggles, radio segments, sliders, combo boxes, text fields, menu items, settings navigation rows, rail items, and onboarding tiles. The first-run sheet and product tour are modal dialogs: each exposes its dialog role and title, keeps focus inside the sheet while open, and restores focus to the control that opened it when it closes.",
             );
         });
 
@@ -109,6 +109,8 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
                 ("Toggle terminal", command("J")),
                 ("Focus and activate", "Tab / Shift+Tab moves focus; Enter or Space activates the focused control.".into()),
                 ("Menus and settings navigation", "Up/Down and Home/End move between items; Enter activates; Escape closes overlays.".into()),
+                ("First-run sheet", "Tab / Shift+Tab stays inside; Left/Right moves between the Welcome tiles; Enter or Space activates a tile or button; Esc skips on Welcome, goes back on Local or Remote, and finishes on Ready.".into()),
+                ("Product tour", "Left/Right changes slides; the dots are named buttons with the current slide marked; Enter on Continue advances or adds a project on the last slide; Esc skips the tour.".into()),
                 ("Composer", "Type / for commands, @ for files, $ for skills, and # for snippets.".into()),
             ] {
                 detail_row(ui, &p, label, &detail);
@@ -127,6 +129,8 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
                 "The git commit graph and diff canvases are painted visuals; surrounding controls, summaries, and file lists carry the accessible labels.",
                 "Extension panels and agent UI blocks expose basic roles for buttons, labels, and inputs; custom extension visuals may miss labels or contrast targets.",
                 "Streaming chat and background status updates are not announced as live regions; move focus to the message or status list to review them.",
+                "First-run checklist rows, probe result banners, and the Ready status are named Status or Alert nodes whose text updates with backend state. egui 0.37 has no live-region announcement, so a screen reader announces the new text when focus moves to the row; a manual Narrator or VoiceOver pass is required for full confirmation.",
+                "Painted product-tour previews are labelled images as a whole; their individual mock rows are decorative rather than separate accessible controls.",
                 "Custom brand accents, syntax themes, and terminal ANSI colors can fall below target contrast even with high contrast enabled.",
                 "Some older custom-painted controls outside settings and onboarding have not been audited yet and may be announced by role only.",
             ] {

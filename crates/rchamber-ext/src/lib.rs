@@ -12,7 +12,11 @@ pub mod widget;
 pub mod worker;
 
 pub use check::{CheckReport, check_package};
-pub use link::{InstallLink, parse_install_link, parse_session_link};
+pub use link::{
+    CONNECT_SCHEME, ConnectLink, InstallLink, MAX_CONNECT_LABEL_CHARS, MAX_CONNECT_LINK_BYTES,
+    MAX_CONNECT_TOKEN_BYTES, MAX_CONNECT_URL_BYTES, parse_connect_link, parse_install_link,
+    parse_session_link,
+};
 pub use manifest::{
     API_VERSION, ActionContribution, BlockContribution, CommandContribution, Contributes,
     FileEditorContribution, Integration, Manifest, ManifestError, Mentions, PanelContribution,

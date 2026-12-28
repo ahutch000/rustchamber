@@ -179,7 +179,13 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     if area.width() < 40.0 || area.height() < 40.0 {
         return;
     }
-    if matches!(app.model.connection, Connection::Failed(_)) {
+    let failed = matches!(app.model.connection, Connection::Failed(_));
+    let recovery = crate::first_run::recovery_kind(&app.model, &app.settings);
+    if recovery.is_some() && (failed || app.model.boot.pending) {
+        crate::first_run::recovery_card(ui, app, &p, area);
+        return;
+    }
+    if failed {
         connection_state(ui, app, &p, area);
         return;
     }
@@ -1258,21 +1264,34 @@ fn onboarding(ui: &mut Ui, app: &mut RustChamber, p: &Palette, area: Rect) {
     };
     let tile_width = ((grid_width - TILE_GAP * (columns - 1.0)) / columns).max(160.0);
     let rows = (3.0 / columns).ceil();
+    let show_chip = crate::first_run::show_get_started_chip(&app.settings, true);
+    let chip_band = if show_chip { 32.0 + 16.0 } else { 0.0 };
     let mut logo = LOGO;
     let mut top_gap = 14.0;
     let mut body_gap = 28.0;
     let mut tile_height = TILE_HEIGHT;
     let mut tiles_height = rows * tile_height + (rows - 1.0) * TILE_GAP;
-    let mut total = logo + top_gap + title_height + 6.0 + body_height + body_gap + tiles_height;
+    let mut total =
+        chip_band + logo + top_gap + title_height + 6.0 + body_height + body_gap + tiles_height;
     if total + 48.0 > area.height() {
         logo = 40.0;
         top_gap = 10.0;
         body_gap = 16.0;
         tile_height = 90.0;
         tiles_height = rows * tile_height + (rows - 1.0) * TILE_GAP;
-        total = logo + top_gap + title_height + 6.0 + body_height + body_gap + tiles_height;
+        total =
+            chip_band + logo + top_gap + title_height + 6.0 + body_height + body_gap + tiles_height;
     }
     let mut y = area.top() + ((area.height() - total) * 0.5).max(16.0);
+
+    if show_chip {
+        let chip_rect =
+            Rect::from_center_size(Pos2::new(center_x, y + 16.0), Vec2::new(132.0, 32.0));
+        if crate::first_run::get_started_chip(ui, p, chip_rect) {
+            crate::first_run::open_at(app, crate::first_run::OnboardingStage::Welcome, true);
+        }
+        y += chip_band;
+    }
 
     let logo_rect = Rect::from_center_size(Pos2::new(center_x, y + logo * 0.5), Vec2::splat(logo));
     logo::paint(ui.painter(), logo_rect, p.fade(p.fg, 0.45));

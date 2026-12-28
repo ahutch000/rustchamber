@@ -924,3 +924,201 @@ fn junction_directory_escaping_the_repository_is_rejected() {
     assert!(cached_diff(root, None).unwrap().files.is_empty());
     let _ = std::fs::remove_dir(&link);
 }
+
+#[test]
+fn branch_diff_matches_git_diff_of_the_three_dot_range() {
+    let dir = repo();
+    let root = dir.path();
+    write(root, "src/main.txt", "alpha\nbeta\ngamma\n");
+    write(root, "keep.txt", "keep\n");
+    commit_all(root, "init");
+    let base_branch = git(root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let base_branch = base_branch.trim().to_string();
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write(root, "src/main.txt", "alpha\nBETA\ngamma\ndelta\n");
+    write(root, "src/new.txt", "brand new\n");
+    std::fs::remove_file(root.join("keep.txt")).unwrap();
+    commit_all(root, "feature work");
+    // A second commit on the base branch that must not be compared; the
+    // three-dot range starts at the merge-base, not at the base tip.
+    git(root, &["checkout", "-q", &base_branch]);
+    write(root, "other.txt", "base only\n");
+    commit_all(root, "base moves on");
+    git(root, &["checkout", "-q", "feature"]);
+
+    let ours = crate::branch_diff(root, &base_branch).unwrap();
+    assert!(!ours.truncated);
+    let raw = git(
+        root,
+        &["diff", "--no-color", &format!("{base_branch}...HEAD")],
+    );
+    let expected = crate::patch::parse_patch(&raw);
+    let expected_files: Vec<String> = expected
+        .files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    let ours_files: Vec<String> = ours.files.iter().map(|file| file.file.clone()).collect();
+    assert_eq!(ours_files, expected_files);
+    assert!(ours_files.iter().any(|path| path == "src/main.txt"));
+    assert!(ours_files.iter().any(|path| path == "src/new.txt"));
+    assert!(ours_files.iter().any(|path| path == "keep.txt"));
+    assert!(!ours_files.iter().any(|path| path == "other.txt"));
+    for file in &expected.files {
+        let native = ours
+            .files
+            .iter()
+            .find(|entry| entry.file == file.path)
+            .unwrap();
+        assert_eq!(native.additions, file.additions, "{}", file.path);
+        assert_eq!(native.deletions, file.deletions, "{}", file.path);
+        let reconstructed = {
+            let mut patch = file.preamble.clone();
+            for hunk in &file.hunks {
+                patch.push_str(&hunk.raw);
+            }
+            patch
+        };
+        assert_eq!(native.patch, reconstructed, "{}", file.path);
+    }
+    // Two-dot diff would include the base-only commit; three-dot must not.
+    let two_dot = git(
+        root,
+        &["diff", "--no-color", &format!("{base_branch}..HEAD")],
+    );
+    assert_ne!(raw.trim(), two_dot.trim());
+}
+
+#[test]
+fn branch_base_info_prefers_the_upstream_and_lists_local_branches() {
+    let dir = repo();
+    let root = dir.path();
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "--bare", "-q"]);
+    write(root, "a.txt", "one\n");
+    commit_all(root, "init");
+    let main_branch = git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .trim()
+        .to_string();
+    git(root, &["checkout", "-q", "-b", "topic"]);
+    write(root, "b.txt", "two\n");
+    commit_all(root, "topic");
+    git(root, &["checkout", "-q", &main_branch]);
+
+    let before = crate::branch_base_info(root).unwrap();
+    assert_eq!(before.upstream, None);
+    assert_eq!(before.merge_base, None);
+    assert!(before.branches.contains(&main_branch));
+    assert!(before.branches.contains(&"topic".to_string()));
+
+    let remote_url = remote.path().to_string_lossy().to_string();
+    git(root, &["remote", "add", "origin", &remote_url]);
+    git(root, &["push", "-q", "-u", "origin", &main_branch]);
+    git(root, &["checkout", "-q", "topic"]);
+    git(root, &["push", "-q", "-u", "origin", "topic"]);
+    let before_topic = crate::branch_base_info(root).unwrap();
+    assert!(
+        before_topic
+            .upstream
+            .as_deref()
+            .is_some_and(|name| name.ends_with("topic")),
+        "upstream follows the checked out branch: {before_topic:?}"
+    );
+    write(root, "b.txt", "three\n");
+    commit_all(root, "topic 2");
+    let after = crate::branch_base_info(root).unwrap();
+    let upstream = after.upstream.expect("upstream detected");
+    assert!(upstream.ends_with("topic"), "{upstream}");
+    let merge_base = after.merge_base.expect("merge-base computed");
+    let expected = git(root, &["merge-base", "HEAD", &upstream]);
+    assert_eq!(merge_base, expected.trim());
+    let diff = crate::branch_diff(root, &merge_base).unwrap();
+    assert_eq!(diff.files.len(), 1);
+    assert_eq!(diff.files[0].file, "b.txt");
+    assert_eq!(diff.files[0].additions, 1);
+    assert_eq!(diff.files[0].deletions, 1);
+
+    assert!(crate::branch_diff(root, "--cached").is_err());
+    assert!(crate::branch_diff(root, "   ").is_err());
+    assert!(crate::branch_diff(root, "missing-base").is_err());
+}
+
+#[test]
+fn submodule_pointer_reports_from_to_sha_and_local_subjects() {
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    git(&sub, &["config", "user.email", "test@example.com"]);
+    git(&sub, &["config", "user.name", "Test"]);
+    git(&sub, &["config", "core.autocrlf", "false"]);
+    write(&sub, "lib.txt", "one\n");
+    commit_all(&sub, "sub first");
+    let first = git(&sub, &["rev-parse", "HEAD"]).trim().to_string();
+    write(&sub, "lib.txt", "two\n");
+    commit_all(&sub, "sub second");
+    let second = git(&sub, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let super_dir = root.path().join("super");
+    std::fs::create_dir_all(&super_dir).unwrap();
+    git(&super_dir, &["init", "-q"]);
+    git(&super_dir, &["config", "user.email", "test@example.com"]);
+    git(&super_dir, &["config", "user.name", "Test"]);
+    git(&super_dir, &["config", "core.autocrlf", "false"]);
+    write(&super_dir, "readme.md", "root\n");
+    commit_all(&super_dir, "root initial");
+    let sub_arg = sub.to_string_lossy().to_string();
+    git(
+        &super_dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &sub_arg,
+            "libs/sub",
+        ],
+    );
+    commit_all(&super_dir, "add submodule");
+    // `submodule add` checks out the sub repository's HEAD (the second
+    // commit); move the submodule back to the first commit so the superproject
+    // records a pointer change.
+    let submodule_dir = super_dir.join("libs").join("sub");
+    git(&submodule_dir, &["checkout", "-q", &first]);
+
+    let diff = worktree_diff(&super_dir, None).unwrap();
+    let entry = diff
+        .files
+        .iter()
+        .find(|file| file.file == "libs/sub")
+        .expect("submodule entry present");
+    assert!(entry.submodule);
+    let pointer = entry.submodule_pointer.as_ref().expect("pointer summary");
+    assert_eq!(pointer.old_sha.as_deref(), Some(second.as_str()));
+    assert_eq!(pointer.new_sha.as_deref(), Some(first.as_str()));
+    assert_eq!(pointer.old_subject.as_deref(), Some("sub second"));
+    assert_eq!(pointer.new_subject.as_deref(), Some("sub first"));
+    assert_eq!(pointer.short_old().unwrap(), second[..7]);
+    assert_eq!(pointer.short_new().unwrap(), first[..7]);
+
+    git(&super_dir, &["add", "libs/sub"]);
+    let staged = cached_diff(&super_dir, None).unwrap();
+    let staged_entry = staged
+        .files
+        .iter()
+        .find(|file| file.file == "libs/sub")
+        .expect("staged submodule entry");
+    let staged_pointer = staged_entry.submodule_pointer.as_ref().unwrap();
+    assert_eq!(staged_pointer.old_subject.as_deref(), Some("sub second"));
+    assert_eq!(staged_pointer.new_subject.as_deref(), Some("sub first"));
+
+    let parsed = crate::parse_submodule_pointer(
+        "-Subproject commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n+Subproject commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dirty\n",
+    )
+    .unwrap();
+    assert!(parsed.dirty);
+    assert_eq!(parsed.short_old().as_deref(), Some("aaaaaaa"));
+    assert_eq!(parsed.short_new().as_deref(), Some("bbbbbbb"));
+    assert!(crate::parse_submodule_pointer("+regular line\n").is_none());
+}

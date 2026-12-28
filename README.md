@@ -217,6 +217,35 @@ This needs NSIS (`makensis` on `PATH`, or `MAKENSIS=/path/to/makensis`). The out
 
 ## What it does
 
+- **First run** — a fresh install opens a skippable onboarding sheet: Welcome, a local setup
+  step with live OpenCode 2.x detection, or connect/test a saved or remote server, then
+  Ready. A binary picker validates the local `opencode` path, saved connections that fail
+  get a Recovery card with a real Retry, and **Get started** reopens the sheet after a skip.
+  The six-slide product tour ends in Add project and replays from **Settings → About** or the
+  command palette. See [`docs/features/first-run.md`](docs/features/first-run.md).
+- **Search and triage** — local full-text search across messages from the palette with role
+  scopes, content search in files, unread flags, pinned lists, an Overview page, and a
+  pending-permission dock across sessions.
+- **Git workflow** — operation journal with safe retry reconciliation, Sync/Publish with
+  ahead/behind, dirty-switch guard, conflict workbench with Resolve with AI, stashes,
+  update branch, history actions, repo-local identity profiles and signing, AI commit
+  drafting, and GitHub PR status, review comments and pull requests.
+- **Worktrees and parallel runs** — branch-isolated worktrees with setup/teardown commands,
+  archive and restore, plus "Run on several models", a runs overview with Keep this, and
+  explicit result fusion.
+- **Walkthroughs** — AI-ordered chapters over a diff with hunk previews, shared reviewed
+  progress, stale markers and Markdown export.
+- **Scheduled tasks and goals** — daily, weekly, once and cron prompts while the app is
+  open, loop files with approval fingerprints, session goals with a token budget and an
+  evaluator loop.
+- **Usage and stats** — a local, exportable usage roll-up with a real Usage & Stats page,
+  efficiency metrics, cost warnings and opt-in provider quota cards.
+- **Integrations and trust** — a curated remote MCP catalog with consent-sheet install and
+  backups, project config trust prompts, and an enterprise `policy.json` for managed
+  installs. See [`docs/features/platform-appetite.md`](docs/features/platform-appetite.md).
+- **Quick Chat and voice** — an always-on-top Quick Chat viewport, a drop-down summon
+  shortcut, dictation through an OpenAI-compatible STT endpoint and read-aloud through the
+  system voice or TTS. See [`docs/features/voice-and-quick-chat.md`](docs/features/voice-and-quick-chat.md).
 - **Chat** — streaming Markdown, reasoning, tool and shell cards, plans, permission prompts,
   errors, retries, and completion times.
 - **Projects** — a local project registry with an add-project modal, folder browsing,
@@ -268,6 +297,7 @@ This needs NSIS (`makensis` on `PATH`, or `MAKENSIS=/path/to/makensis`). The out
   actions (permissions, extension changes, exec/network/file-write host calls, connections)
   append to a hash-chained JSONL audit log with `rchamber audit verify`.
 - **Desktop integration** — tray/menu-bar status and close-to-tray (Windows and macOS), a global summon shortcut (or `rchamber --summon` on Linux), desktop notifications with Allow once / Deny / Open for any session, `rchamber://` links, and `--open-session`, `--workspace`, `--summon`, `--new-instance` CLI entry. See [`docs/features/desktop-integration.md`](docs/features/desktop-integration.md).
+- **Quick Chat, drop-down shortcut and voice** — a compact always-on-top Quick Chat viewport for the active session, an opt-in Quake-style drop-down shortcut (or `rchamber --quake` / `rchamber --quick-chat` on Linux), opt-in dictation through an OpenAI-compatible speech-to-text endpoint with an audio-file fallback, and read-aloud through the offline system voice or an OpenAI-compatible speech endpoint. API keys stay in the OS keychain. See [`docs/features/voice-and-quick-chat.md`](docs/features/voice-and-quick-chat.md).
 
 ![RustChamber chat with session context](docs/screenshots/chat.png)
 
@@ -286,7 +316,18 @@ menu-bar icon shows the server connection, whether the active session is working
 waiting for permission (`!`); its menu opens RustChamber, starts a new session, or quits. Closing
 the window can hide it to the tray while sessions keep running. A validated summon shortcut (for
 example `Ctrl+Alt+K`) shows and focuses the window from any app; Linux desktops bind
-`rchamber --summon` in their own keyboard settings instead.
+`rchamber --summon` in their own keyboard settings instead. An opt-in second shortcut (or
+`rchamber --quake`) drops the window from the top of the display and hides it again, and
+**Quick Chat** opens a compact always-on-top window for the active session (tray, palette,
+`Ctrl+Alt+Q`, or `rchamber --quick-chat`).
+
+**Settings → Voice & Speech** turns on dictation and read-aloud. Dictation records from the
+microphone on Windows and macOS (audio files are accepted everywhere) and posts to an
+OpenAI-compatible transcription endpoint; the transcript is inserted into the draft for
+editing and never sent automatically. Read aloud speaks assistant answers with the offline
+system voice or an OpenAI-compatible speech endpoint, skipping code blocks and links. API
+keys live only in the OS keychain, and nothing is sent to a network endpoint unless you
+configure one.
 
 Desktop notifications report a finished agent turn while RustChamber is in the background,
 minimized, or hidden in the tray, a new permission request on any session, and a lost server
@@ -390,10 +431,34 @@ Saved connections live next to the settings file:
 | Linux | `~/.config/rustchamber/connections.json` |
 | Windows | `%APPDATA%\rustchamber\connections.json` |
 
-Endpoint passwords are stored in that file as plain text. SSH entries store no secret.
-The legacy endpoint and password in `settings.json` become the first saved connection and
-stop being authoritative after `connections.json` exists. The open project path is sent to
-the remote server and must also exist on that host; RustChamber does not translate paths.
+Endpoint passwords live in the OS keychain through `connection-secrets.json` (Windows
+Credential Manager, macOS Keychain, Linux Secret Service). When the keychain is unavailable,
+RustChamber keeps the password inline in `connections.json` and says so in Settings and a
+warning. SSH entries store no secret. The legacy endpoint and password in `settings.json`
+become the first saved connection and stop being authoritative after `connections.json`
+exists. The open project path is sent to the remote server and must also exist on that
+host; RustChamber does not translate paths.
+
+### First run
+
+A fresh profile opens a centered sheet over Home with two choices: **Run on this computer**
+walks through detection of the local OpenCode 2.x CLI and server, with an install command,
+an installation guide link, and a validated **Set a custom binary path** picker; **Connect to
+a server** lists saved HTTP and SSH connections, tests an address before enabling Connect,
+and saves an optional password or token in the OS keychain, never in `settings.json`.
+Completing either path reaches **Ready**, where **Open a project** opens the Add-project
+dialog. **Skip for now** leaves a persistent **Get started** chip above Home's tiles until a
+project exists.
+
+After the first run, a six-slide product tour explains choosing models, sessions and the
+queue, reviewing changes, working across machines, and adding a first project. Replay it
+from **Settings → About → Take the tour** or the command palette (`> Replay tour`). Profiles
+upgraded from 0.4.0 that already have projects or saved connections are treated as
+onboarded and never see the sheet or automatic tour. If a saved connection or the local
+server fails, Home shows a Recovery card with the failure category, a redacted address and
+a real **Retry**; **Use this computer instead** or **Connect to a server…** switches target,
+and **Copy details** copies a redacted reason line. Configuration paths honor
+`RCHAMBER_CONFIG_DIR` for isolated profiles and tests.
 
 ### Workspace data
 

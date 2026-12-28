@@ -6,9 +6,12 @@ use eframe::egui::{
 };
 use rchamber_api::models::{Agent, Command, Model, Provider, Skill};
 use rchamber_app::format::compact_number;
-use rchamber_app::{Action, Connection, ConnectionDraft, ConnectionKind, SavedConnection};
+use rchamber_app::{
+    Action, Connection, ConnectionDraft, ConnectionKind, SavedConnection, ToastKind,
+};
 
 use crate::app::ConnectionDialogState;
+use crate::diagnostics;
 
 use crate::app::RustChamber;
 use crate::icons::{self, Icon};
@@ -50,7 +53,6 @@ const CARD_MIN_HEIGHT: f32 = 132.0;
 const CARD_GAP_SETTINGS: f32 = 16.0;
 const CONNECTION_CARD_HEIGHT: f32 = 68.0;
 const CONNECTION_DIALOG_WIDTH: f32 = 440.0;
-const SETTINGS_GRID_MIN: f32 = 560.0;
 const CARD_COLUMNS_WIDE: f32 = 768.0;
 const CARD_COLUMNS_MEDIUM: f32 = 576.0;
 const LIST_ROW_HEIGHT: f32 = 34.0;
@@ -98,6 +100,9 @@ enum Section {
     Desktop,
     Transfer,
     Editor,
+    Git,
+    Integrations,
+    Voice,
 }
 
 impl Section {
@@ -119,6 +124,9 @@ impl Section {
             Section::Desktop => Icon::MessageSquare,
             Section::Transfer => Icon::FolderInput,
             Section::Editor => Icon::Pencil,
+            Section::Git => Icon::Branch,
+            Section::Integrations => Icon::Link,
+            Section::Voice => Icon::Mic,
         }
     }
 }
@@ -127,7 +135,7 @@ fn nav_title(section: Section) -> &'static str {
     match section {
         Section::General => "General & OpenCode Server",
         Section::Appearance => "Appearance & Theme Engine",
-        Section::Compute => "Compute & Quotas",
+        Section::Compute => "Usage & Stats",
         Section::Shortcuts => "Shortcuts & Keymap",
         Section::Extensions => "Extensions (Lua 5.4)",
         Section::About => "Privacy & Audit Log",
@@ -136,6 +144,9 @@ fn nav_title(section: Section) -> &'static str {
         Section::Desktop => "Desktop Integration",
         Section::Transfer => "Import & Export",
         Section::Editor => "Editor",
+        Section::Git => "Git & GitHub",
+        Section::Integrations => "Integrations (Remote MCP)",
+        Section::Voice => "Voice & Speech",
         _ => "",
     }
 }
@@ -167,7 +178,7 @@ pub struct Page {
     keywords: &'static [&'static str],
 }
 
-pub static PAGES: [Page; 16] = [
+pub static PAGES: [Page; 19] = [
     Page {
         section: Section::General,
         label: "General",
@@ -210,9 +221,21 @@ pub static PAGES: [Page; 16] = [
     Page {
         section: Section::About,
         label: "About",
-        description: "Version, links, and build details.",
+        description: "Version, links, build details, and diagnostics.",
         group: Group::General,
-        keywords: &["about", "version", "release", "changelog", "build"],
+        keywords: &[
+            "about",
+            "version",
+            "release",
+            "changelog",
+            "build",
+            "diagnostics",
+            "copy diagnostics",
+            "logs",
+            "log",
+            "troubleshooting",
+            "support",
+        ],
     },
     Page {
         section: Section::Projects,
@@ -291,22 +314,24 @@ pub static PAGES: [Page; 16] = [
     },
     Page {
         section: Section::Compute,
-        label: "Compute & Quotas",
-        description: "Local keys, managed compute pass, quotas, and the server endpoint.",
+        label: "Usage & Stats",
+        description: "Local usage roll-ups, efficiency metrics, CSV export, cost warnings, and opt-in provider quotas.",
         group: Group::General,
         keywords: &[
             "compute",
             "quota",
             "quotas",
             "usage",
-            "byok",
-            "managed",
-            "pass",
+            "stats",
+            "statistics",
+            "tokens",
+            "cost",
+            "spend",
+            "csv",
+            "export",
             "billing",
-            "telemetry",
-            "privacy",
-            "fallback",
-            "endpoint",
+            "estimate",
+            "thresholds",
             "local",
         ],
     },
@@ -364,10 +389,21 @@ pub static PAGES: [Page; 16] = [
             "status",
             "notification",
             "notifications",
+            "notify",
+            "templates",
+            "template",
+            "events",
+            "test notification",
             "hotkey",
             "shortcut",
             "global",
             "summon",
+            "quake",
+            "drop-down",
+            "dropdown",
+            "quick chat",
+            "quickchat",
+            "always on top",
             "cli",
             "url",
             "rchamber://",
@@ -399,7 +435,7 @@ pub static PAGES: [Page; 16] = [
     Page {
         section: Section::Editor,
         label: "Editor",
-        description: "Tree-sitter highlighting, diagnostics, go-to-definition and format on save.",
+        description: "Tree-sitter highlighting, diagnostics, go-to-definition, format on save, file tree actions, and the local search index.",
         group: Group::Workspace,
         keywords: &[
             "editor",
@@ -414,6 +450,98 @@ pub static PAGES: [Page; 16] = [
             "formatter",
             "rustfmt",
             "prettier",
+            "search",
+            "find in files",
+            "content search",
+            "file tree",
+            "markdown",
+            "outline",
+            "search index",
+            "index",
+            "reindex",
+            "rebuild",
+        ],
+    },
+    Page {
+        section: Section::Git,
+        label: "Git & GitHub",
+        description: "Identity profiles, commit signing, gitmoji, helper model and GitHub tokens.",
+        group: Group::Workspace,
+        keywords: &[
+            "git",
+            "github",
+            "identity",
+            "identities",
+            "profile",
+            "name",
+            "email",
+            "signing",
+            "gpgsign",
+            "commit",
+            "gitmoji",
+            "emoji",
+            "housekeeping",
+            "helper",
+            "model",
+            "token",
+            "pat",
+            "credential",
+            "credential helper",
+            "pull request",
+            "pr",
+            "remote",
+        ],
+    },
+    Page {
+        section: Section::Integrations,
+        label: "Integrations",
+        description: "Curated remote MCP servers and consented installs into the local OpenCode config.",
+        group: Group::OpenCode,
+        keywords: &[
+            "integrations",
+            "integration",
+            "mcp",
+            "model context protocol",
+            "remote",
+            "servers",
+            "connectors",
+            "github",
+            "linear",
+            "notion",
+            "sentry",
+            "stripe",
+            "figma",
+            "atlassian",
+            "oauth",
+            "token",
+            "install",
+            "uninstall",
+            "opencode config",
+        ],
+    },
+    Page {
+        section: Section::Voice,
+        label: "Voice & Speech",
+        description: "Opt-in dictation (speech to text) and read-aloud (text to speech) endpoints, API keys and voices.",
+        group: Group::General,
+        keywords: &[
+            "voice",
+            "speech",
+            "dictation",
+            "dictate",
+            "microphone",
+            "mic",
+            "transcribe",
+            "transcription",
+            "whisper",
+            "speech to text",
+            "stt",
+            "read aloud",
+            "text to speech",
+            "tts",
+            "speak",
+            "audio",
+            "keychain",
         ],
     },
 ];
@@ -430,6 +558,14 @@ pub fn open_server(ctx: &egui::Context) {
 
 pub fn open_extensions(ctx: &egui::Context) {
     set(ctx, Id::unique("settings.section"), Section::Extensions);
+}
+
+pub fn open_providers(ctx: &egui::Context) {
+    set(ctx, Id::unique("settings.section"), Section::Providers);
+}
+
+pub fn open_integrations(ctx: &egui::Context) {
+    set(ctx, Id::unique("settings.section"), Section::Integrations);
 }
 
 fn current_section(ctx: &egui::Context) -> Section {
@@ -459,6 +595,9 @@ fn nav_rank(section: Section) -> u8 {
         Section::Desktop => 13,
         Section::Transfer => 5,
         Section::Editor => 7,
+        Section::Git => 8,
+        Section::Integrations => 11,
+        Section::Voice => 14,
     }
 }
 
@@ -476,7 +615,7 @@ fn nav_chip(section: Section, extensions: usize) -> Option<String> {
     }
 }
 
-fn matches(page: &Page, needle: &str) -> bool {
+pub(crate) fn matches(page: &Page, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -825,12 +964,15 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
                         Section::Agents => agents(ui, app, &p),
                         Section::Commands => commands(ui, app, &p),
                         Section::Skills => skills(ui, app, &p),
-                        Section::Compute => compute(ui, app, &p),
+                        Section::Compute => crate::settings_usage::show(ui, app, &p),
                         Section::Accessibility => crate::settings_accessibility::show(ui, app, &p),
                         Section::Trust => crate::settings_trust::show(ui, app, &p),
                         Section::Desktop => crate::settings_desktop::show(ui, app, &p),
                         Section::Transfer => crate::settings_transfer::show(ui, app, &p),
                         Section::Editor => crate::settings_editor::show(ui, app, &p),
+                        Section::Git => crate::settings_git::show(ui, app, &p),
+                        Section::Integrations => crate::settings_integrations::show(ui, app, &p),
+                        Section::Voice => crate::settings_voice::show(ui, app, &p),
                     });
                 });
 
@@ -906,7 +1048,6 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
     } else {
         reset(ctx);
     }
-    connection_dialogs(ctx, app);
 }
 
 fn paint_card(ui: &Ui, rect: Rect, p: &Palette, shadow: &egui::epaint::Shadow) {
@@ -1943,6 +2084,37 @@ fn commit_appearance(app: &mut RustChamber, ctx: &egui::Context) {
     app.settings.save();
 }
 
+fn import_theme_from_file(app: &mut RustChamber, ctx: &egui::Context) -> Result<(), String> {
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("Color theme", &["json", "jsonc"])
+        .pick_file()
+    else {
+        return Ok(());
+    };
+    let mut file = std::fs::File::open(&path)
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+    let mut bytes = Vec::new();
+    use std::io::Read as _;
+    file.by_ref()
+        .take((theme_store::MAX_IMPORTED_THEME_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("theme.json");
+    let imported = theme_store::import_vscode_theme(file_name, &bytes)?;
+    app.settings.appearance.dark_theme = imported.dark_id.clone();
+    app.settings.appearance.light_theme = imported.light_id.clone();
+    app.ui.theme_import_error = None;
+    app.ui.theme_import_notice = Some(format!(
+        "Imported \"{}\" and selected its dark and light themes.",
+        imported.name
+    ));
+    commit_appearance(app, ctx);
+    Ok(())
+}
+
 fn brightness_control(ui: &mut Ui, value: &mut f32, p: &Palette) -> egui::Response {
     let width = ui.available_width();
     let (rect, _) =
@@ -2061,6 +2233,48 @@ fn appearance(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         }
         if theme_changed {
             commit_appearance(app, ui.ctx());
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if widgets::button_ex(
+                ui,
+                "Import theme…",
+                Some(Icon::Download),
+                widgets::ButtonVariant::Outline,
+                widgets::ButtonSize::Sm,
+                true,
+                p,
+            )
+            .clicked()
+                && let Err(error) = import_theme_from_file(app, ui.ctx())
+            {
+                app.ui.theme_import_error = Some(error);
+                app.ui.theme_import_notice = None;
+            }
+            ui.label(
+                RichText::new(
+                    "VS Code-style .json/.jsonc color theme; saved as a light/dark pair.",
+                )
+                .font(theme::font(theme::TEXT_MICRO))
+                .color(p.fg_faint),
+            );
+        });
+        if let Some(error) = &app.ui.theme_import_error {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(error)
+                    .font(theme::font(theme::TEXT_META))
+                    .color(p.error_text),
+            );
+        }
+        if let Some(notice) = &app.ui.theme_import_notice {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(notice)
+                    .font(theme::font(theme::TEXT_META))
+                    .color(p.success_text),
+            );
         }
     });
 
@@ -2555,6 +2769,7 @@ fn providers(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         "Providers",
         "Model providers OpenCode can use. Open one to browse its models, or right-click to remove it from RustChamber.",
     );
+    show_housekeeping_model(ui, app, p);
     if rows.is_empty() {
         muted(ui, p, "No providers reported yet.");
         show_hidden_providers(ui, app, p);
@@ -2611,6 +2826,58 @@ fn hide_provider(app: &mut RustChamber, id: &str) {
         app.settings.hidden_providers.push(id.to_string());
         app.settings.save();
     }
+}
+
+/// Picks the small model used for housekeeping calls such as walkthrough
+/// generation when no model is picked explicitly.
+fn show_housekeeping_model(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
+    let options = rchamber_app::walkthrough::enabled_model_options(
+        &app.model.models,
+        &app.settings.hidden_providers,
+    );
+    ui.add_space(12.0);
+    widgets::section_label(ui, "Housekeeping model", p);
+    ui.add_space(4.0);
+    muted(
+        ui,
+        p,
+        "Used for walkthroughs when no model is picked there. Falls back to the active session model, then the first enabled model.",
+    );
+    ui.add_space(6.0);
+    let current = app
+        .settings
+        .housekeeping_model
+        .as_ref()
+        .map(|model| model.key())
+        .unwrap_or_default();
+    let mut selected = current.clone();
+    let mut rows: Vec<(String, String)> = vec![(
+        String::new(),
+        "Automatic (active session model)".to_string(),
+    )];
+    for (reference, label) in &options {
+        rows.push((reference.key(), label.clone()));
+    }
+    // A stored model that is no longer enabled stays visible so the user can
+    // see why it is being skipped instead of the picker silently resetting.
+    if !selected.is_empty() && !rows.iter().any(|(key, _)| key == &selected) {
+        rows.push((selected.clone(), format!("{selected} (unavailable)")));
+    }
+    if widgets::select(
+        ui,
+        &mut selected,
+        &rows,
+        "Automatic (active session model)",
+        p,
+    ) && selected != current
+    {
+        app.settings.housekeeping_model = options
+            .iter()
+            .find(|(reference, _)| reference.key() == selected)
+            .map(|(reference, _)| reference.clone());
+        app.settings.save();
+    }
+    ui.add_space(8.0);
 }
 
 fn show_hidden_providers(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
@@ -2948,324 +3215,6 @@ fn commands(ui: &mut Ui, app: &RustChamber, p: &Palette) {
     }
 }
 
-fn settings_card_width(columns: usize, width: f32) -> f32 {
-    if columns <= 1 {
-        width
-    } else {
-        ((width - CARD_GAP_SETTINGS * (columns - 1) as f32) / columns as f32).max(0.0)
-    }
-}
-
-fn settings_card(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::new()
-        .fill(p.card)
-        .stroke(Stroke::new(theme::HAIRLINE, p.border))
-        .corner_radius(theme::radius::XL)
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            add(ui);
-        });
-}
-
-fn settings_columns(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
-    let width = ui.available_width();
-    if width >= SETTINGS_GRID_MIN {
-        let column = settings_card_width(2, width);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = CARD_GAP_SETTINGS;
-            ui.allocate_ui_with_layout(
-                Vec2::new(column, 0.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(column);
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    left(ui);
-                },
-            );
-            ui.allocate_ui_with_layout(
-                Vec2::new(column, 0.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(column);
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    right(ui);
-                },
-            );
-        });
-    } else {
-        left(ui);
-        ui.add_space(CARD_GAP_SETTINGS);
-        right(ui);
-    }
-}
-
-fn card_heading(ui: &mut Ui, p: &Palette, title: &str, description: &str) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-            ui.label(
-                RichText::new(title)
-                    .font(theme::font_semibold(theme::TEXT_UI_HEADER))
-                    .color(p.fg),
-            );
-            if !description.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(description)
-                            .font(theme::font(theme::TEXT_MICRO))
-                            .color(p.fg_muted),
-                    )
-                    .wrap(),
-                );
-            }
-        });
-    });
-}
-
-fn card_row(ui: &mut Ui, p: &Palette, label: &str, description: &str, add: impl FnOnce(&mut Ui)) {
-    let width = ui.available_width();
-    let top = ui.cursor().top();
-    ui.painter().hline(
-        ui.cursor().left()..=(ui.cursor().left() + width),
-        top,
-        p.hairline(),
-    );
-    ui.add_space(12.0);
-    let text_width = (width - 128.0).max(80.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.allocate_ui_with_layout(
-            Vec2::new(text_width, 0.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                ui.set_width(text_width);
-                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(label)
-                            .font(theme::font(theme::TEXT_UI_LABEL))
-                            .color(p.fg),
-                    )
-                    .truncate(),
-                );
-                if !description.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(description)
-                                .font(theme::font(theme::TEXT_MICRO))
-                                .color(p.fg_muted),
-                        )
-                        .wrap(),
-                    );
-                }
-            },
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            add(ui);
-        });
-    });
-    ui.add_space(12.0);
-}
-
-fn status_chip(ui: &mut Ui, label: &str, fg: Color32, bg: Color32) {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.to_string(), theme::font_mono(theme::TEXT_TAG), fg);
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(galley.size().x + 12.0, theme::TAG_HEIGHT),
-        Sense::hover(),
-    );
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::radius::XS), bg);
-    ui.painter().galley(
-        Pos2::new(rect.left() + 6.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        fg,
-    );
-}
-
-fn quota_meter(ui: &mut Ui, p: &Palette, fraction: f32) {
-    let lowered = fraction.clamp(0.0, 1.0);
-    egui::Frame::new()
-        .fill(p.bg_soft)
-        .stroke(Stroke::new(theme::HAIRLINE, p.border))
-        .corner_radius(theme::radius::MD)
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Managed pass quota")
-                        .font(theme::font_semibold(theme::TEXT_MICRO))
-                        .color(p.fg),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(if lowered > 0.0 {
-                            format!("{:.0}%", lowered * 100.0)
-                        } else {
-                            "Not enabled".into()
-                        })
-                        .font(theme::font_mono(theme::TEXT_MICRO))
-                        .color(p.fg_muted),
-                    );
-                });
-            });
-            ui.add_space(8.0);
-            let width = ui.available_width();
-            let (track, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
-            ui.painter()
-                .rect_filled(track, CornerRadius::same(3), p.border);
-            if lowered > 0.0 {
-                let fill =
-                    Rect::from_min_size(track.min, Vec2::new((width * lowered).max(3.0), 6.0));
-                ui.painter()
-                    .rect_filled(fill, CornerRadius::same(3), p.primary);
-            }
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(
-                    RichText::new("Resets when a pass is active")
-                        .font(theme::font(11.5))
-                        .color(p.fg_faint),
-                );
-                ui.label(
-                    RichText::new("Auto-fallback to local keys")
-                        .font(theme::font(11.5))
-                        .color(p.success_text),
-                );
-            });
-        });
-}
-
-fn compute(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
-    page_header(
-        ui,
-        p,
-        "Compute & Quotas",
-        "Local keys with zero account, or a managed compute pass.",
-    );
-    let active_connection = app.model.connections.active_connection();
-    let endpoint = active_connection
-        .map(|connection| connection.summary().to_string())
-        .or_else(|| {
-            app.model
-                .server
-                .as_ref()
-                .and_then(|server| server.urls.first().cloned())
-        })
-        .unwrap_or_else(|| "Managed child process".into());
-    let (connection, color) = match &app.model.connection {
-        Connection::Ready => ("Connected", p.green),
-        Connection::Connecting => ("Starting", p.primary),
-        Connection::Reconnecting(_) => ("Reconnecting", p.coral),
-        Connection::Failed(_) => ("Offline", p.red),
-        Connection::Disconnected => ("Disconnected", p.fg_muted),
-    };
-    let managed = active_connection.is_none();
-    settings_columns(
-        ui,
-        |ui| {
-            settings_card(ui, p, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(
-                        RichText::new("Compute & provider quotas")
-                            .font(theme::font_semibold(theme::TEXT_UI_HEADER))
-                            .color(p.fg),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        status_chip(ui, "No telemetry", p.success_text, p.success_soft);
-                    });
-                });
-                ui.add_space(2.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "Requests go straight to your provider keys unless a managed pass is enabled.",
-                        )
-                        .font(theme::font(theme::TEXT_MICRO))
-                        .color(p.fg_muted),
-                    )
-                    .wrap(),
-                );
-                card_row(
-                    ui,
-                    p,
-                    "Primary routing mode",
-                    if managed {
-                        "Direct connection to the managed local process"
-                    } else {
-                        "Direct connection to the configured endpoint"
-                    },
-                    |ui| {
-                        status_chip(ui, "BYOK", p.fg_muted, p.tag_bg);
-                    },
-                );
-                quota_meter(ui, p, 0.0);
-                ui.add_space(12.0);
-            });
-        },
-        |ui| {
-            settings_card(ui, p, |ui| {
-                card_heading(
-                    ui,
-                    p,
-                    "OpenCode server",
-                    "Loopback only: RustChamber never exposes the server to the network.",
-                );
-                card_row(
-                    ui,
-                    p,
-                    "Endpoint",
-                    if managed {
-                        "Managed child process supervised by RustChamber"
-                    } else {
-                        "External server; RustChamber only connects"
-                    },
-                    |ui| {
-                        if widgets::app_button(
-                            ui,
-                            "Restart",
-                            Some(Icon::Refresh),
-                            widgets::ButtonVariant::Outline,
-                            p,
-                        )
-                        .clicked()
-                        {
-                            app.backend.send(Action::Reconnect);
-                        }
-                        status_chip(ui, connection, color, p.tag_bg);
-                    },
-                );
-                card_row(ui, p, "Endpoint address", "", |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&endpoint)
-                                .font(theme::font_mono(theme::TEXT_MICRO))
-                                .color(p.fg_muted),
-                        )
-                        .truncate(),
-                    );
-                });
-                ui.label(
-                    RichText::new(
-                        "Audit events and usage stay on this machine. Nothing is uploaded.",
-                    )
-                    .font(theme::font(11.5))
-                    .color(p.fg_faint),
-                );
-            });
-        },
-    );
-}
-
 fn same_path(a: &str, b: &str) -> bool {
     trim_trailing_separators(a) == trim_trailing_separators(b)
 }
@@ -3336,6 +3285,157 @@ fn projects(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     if let Some(directory) = switch {
         app.set_workspace(directory);
     }
+
+    // Worktrees and parallel-run housekeeping settings.
+    let mut root_text = app.settings.worktree_root.clone().unwrap_or_default();
+    let mut root_changed = false;
+    section(ui, p, "Worktrees", "Local Git only", None, false, |ui| {
+        if !crate::worktrees::is_local(app) {
+            muted(
+                ui,
+                p,
+                "Worktrees are only available for local repositories on this computer. Remote and SSH workspaces cannot create worktrees.",
+            );
+            return;
+        }
+        field_row(
+            ui,
+            p,
+            "Worktree root",
+            Some(
+                "Where new worktrees are created. Leave empty for the sibling <repo>-worktrees folder.",
+            ),
+            |ui| {
+                if widgets::text_field(
+                    ui,
+                    &mut root_text,
+                    "Default: sibling <repo>-worktrees folder",
+                    p,
+                    Id::unique("settings-worktree-root"),
+                )
+                .changed()
+                {
+                    root_changed = true;
+                }
+            },
+        );
+    });
+    if root_changed {
+        let trimmed = root_text.trim();
+        app.settings.worktree_root = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        app.settings.save();
+    }
+
+    // Per-project setup and teardown commands.
+    if crate::worktrees::is_local(app) {
+        let mut save_project: Option<String> = None;
+        let project_ids: Vec<(String, String)> = app
+            .model
+            .workspace_projects()
+            .into_iter()
+            .map(|project| (project.id.clone(), project.display_name().to_string()))
+            .collect();
+        let mut reset_project: Option<String> = None;
+        section(
+            ui,
+            p,
+            "Worktree setup & teardown commands",
+            "One command per line",
+            None,
+            true,
+            |ui| {
+                if project_ids.is_empty() {
+                    muted(ui, p, "No projects yet.");
+                    return;
+                }
+                for (id, name) in &project_ids {
+                    let stored = app.model.workspace_store.project_commands(id);
+                    let entry = app
+                        .ui
+                        .worktrees
+                        .settings_commands
+                        .entry(id.clone())
+                        .or_insert_with(|| {
+                            (
+                                rchamber_app::worktree::command_lines_text(&stored.setup),
+                                rchamber_app::worktree::command_lines_text(&stored.teardown),
+                            )
+                        });
+                    ui.label(
+                        RichText::new(name)
+                            .font(theme::font_semibold(theme::TEXT_UI_LABEL))
+                            .color(p.fg),
+                    );
+                    muted(
+                        ui,
+                        p,
+                        "Setup runs in a visible terminal tab when a worktree is created; teardown runs after it is archived. Secret-looking flags are redacted in the audit log.",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            muted(ui, p, "Setup");
+                            widgets::textarea_ex(
+                                ui,
+                                &mut entry.0,
+                                "e.g. npm install",
+                                true,
+                                p,
+                                Id::unique(("settings-worktree-setup", id.as_str())),
+                            );
+                        });
+                        ui.vertical(|ui| {
+                            muted(ui, p, "Teardown");
+                            widgets::textarea_ex(
+                                ui,
+                                &mut entry.1,
+                                "e.g. docker compose down",
+                                true,
+                                p,
+                                Id::unique(("settings-worktree-teardown", id.as_str())),
+                            );
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        if widgets::primary_button(ui, "Save commands", None, p).clicked() {
+                            save_project = Some(id.clone());
+                        }
+                        if widgets::ghost_button(ui, "Reset", None, p).clicked() {
+                            reset_project = Some(id.clone());
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+            },
+        );
+        if let Some(id) = save_project
+            && let Some((setup, teardown)) = app.ui.worktrees.settings_commands.get(&id).cloned()
+        {
+            app.model.workspace_store.set_project_commands(
+                &id,
+                rchamber_app::ProjectCommands {
+                    setup: rchamber_app::worktree::parse_command_lines(&setup),
+                    teardown: rchamber_app::worktree::parse_command_lines(&teardown),
+                },
+            );
+            app.model.workspace_store.save();
+            app.model
+                .toast(ToastKind::Success, "Worktree commands saved");
+        }
+        if let Some(id) = reset_project {
+            let stored = app.model.workspace_store.project_commands(&id);
+            app.ui.worktrees.settings_commands.insert(
+                id,
+                (
+                    rchamber_app::worktree::command_lines_text(&stored.setup),
+                    rchamber_app::worktree::command_lines_text(&stored.teardown),
+                ),
+            );
+        }
+    }
 }
 
 fn value_row(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
@@ -3351,8 +3451,133 @@ fn value_row(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
     });
 }
 
+const QUICK_LINKS: [(Section, &str, &str, Icon); 4] = [
+    (
+        Section::Providers,
+        "Models & providers",
+        "Browse providers and the models the connected server exposes.",
+        Icon::Spark,
+    ),
+    (
+        Section::Editor,
+        "Editor & search",
+        "Formatting, file tree actions, and the local message index.",
+        Icon::Pencil,
+    ),
+    (
+        Section::Appearance,
+        "Appearance",
+        "Theme, type, spacing, and motion.",
+        Icon::Sun,
+    ),
+    (
+        Section::Desktop,
+        "Desktop & notifications",
+        "Tray, summon shortcut, notification events and templates.",
+        Icon::MessageSquare,
+    ),
+];
+
+fn quick_link_card(
+    ui: &mut Ui,
+    p: &Palette,
+    width: f32,
+    title: &str,
+    detail: &str,
+    icon: Icon,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 76.0), Sense::click());
+    crate::widgets::pointer(ui, &response);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    let hovered = response.hovered() || response.has_focus();
+    let fill = if hovered { p.hover } else { p.card };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(theme::radius::XL), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(theme::radius::XL),
+        Stroke::new(
+            theme::HAIRLINE,
+            if hovered { p.border_hover } else { p.border },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 28.0, rect.top() + 28.0),
+        Vec2::splat(30.0),
+    );
+    ui.painter()
+        .rect_filled(icon_rect, CornerRadius::same(theme::radius::MD), p.bg_soft);
+    icons::paint(
+        ui,
+        icon,
+        icon_rect.shrink(8.0),
+        if hovered { p.fg } else { p.fg_muted },
+    );
+    let text_left = rect.left() + 52.0;
+    let text_width = (rect.right() - 12.0 - text_left).max(40.0);
+    let title_galley = ui.painter().layout(
+        title.to_string(),
+        theme::font_semibold(theme::TEXT_UI_LABEL),
+        p.fg,
+        text_width,
+    );
+    let title_height = title_galley.size().y;
+    ui.painter()
+        .galley(Pos2::new(text_left, rect.top() + 12.0), title_galley, p.fg);
+    let detail_galley = ui.painter().layout(
+        detail.to_string(),
+        theme::font(theme::TEXT_META),
+        p.fg_muted,
+        text_width,
+    );
+    let detail_painter = ui.painter().with_clip_rect(Rect::from_min_max(
+        Pos2::new(text_left, rect.top() + 12.0 + title_height + 3.0),
+        Pos2::new(rect.right() - 8.0, rect.bottom() - 6.0),
+    ));
+    detail_painter.galley(
+        Pos2::new(text_left, rect.top() + 12.0 + title_height + 3.0),
+        detail_galley,
+        p.fg_muted,
+    );
+    if response.has_focus() {
+        widgets::focus_ring(ui, rect.shrink(1.0), theme::radius::XL, p);
+    }
+    response.clicked()
+        || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+}
+
+fn quick_links(ui: &mut Ui, p: &Palette) {
+    let width = ui.available_width();
+    let columns = if width >= 520.0 { 2 } else { 1 };
+    ui.label(
+        RichText::new("Quick links")
+            .font(theme::font_semibold(theme::TEXT_UI_LABEL))
+            .color(p.fg),
+    );
+    ui.add_space(8.0);
+    for row in QUICK_LINKS.chunks(columns) {
+        let card_width = ((width - CARD_GAP * (row.len().saturating_sub(1)) as f32)
+            / row.len() as f32)
+            .max(120.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = CARD_GAP;
+            for (section, title, detail, icon) in row {
+                if quick_link_card(ui, p, card_width, title, detail, *icon) {
+                    set(ui.ctx(), Id::unique("settings.section"), *section);
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+        ui.add_space(CARD_GAP);
+    }
+    ui.add_space(12.0);
+}
+
 fn general(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     let mut dialog: Option<ConnectionKind> = None;
+    let policy_network = app.policy.network_allowed();
+    let policy_ssh = app.policy.ssh_allowed();
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             ui.label(
@@ -3367,18 +3592,45 @@ fn general(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
                 "Managed OpenCode server, saved endpoints, and remote SSH hosts.",
                 theme::font(theme::TEXT_META),
             );
+            if app.policy.is_present() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let badge = match &app.policy.organization {
+                        Some(organization) if app.policy.is_valid() => {
+                            format!("Managed by {organization}")
+                        }
+                        _ => "Managed policy active".to_string(),
+                    };
+                    widgets::tag_chip(ui, &badge, p);
+                });
+            }
         });
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            if let Some(kind) = add_server_button(ui, p) {
+            if let Some(kind) = add_server_button(ui, p, policy_network, policy_ssh) {
                 dialog = Some(kind);
             }
         });
     });
     ui.add_space(PAGE_HEADER_GAP);
+    if !policy_network || !policy_ssh {
+        muted(
+            ui,
+            p,
+            if !policy_network {
+                "Managed policy disables remote endpoint and SSH connections. Saved servers are kept read-only so you can remove them."
+            } else {
+                "Managed policy disables SSH connections. Saved SSH servers are kept read-only so you can remove them."
+            },
+        );
+        ui.add_space(8.0);
+    }
+
+    quick_links(ui, p);
 
     let active = app.model.connections.active_id().map(str::to_string);
     let mut action: Option<ServerAction> = None;
-    if let Some(next) = connection_card(ui, p, None, active.is_none(), &app.model.connection) {
+    if let Some(next) = connection_card(ui, p, None, active.is_none(), &app.model.connection, None)
+    {
         action = Some(next);
     }
     ui.add_space(CARD_GAP);
@@ -3390,7 +3642,8 @@ fn general(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         } else {
             &disconnected
         };
-        if let Some(next) = connection_card(ui, p, Some(connection), is_active, state) {
+        let blocked = connection_policy_block(&app.policy, connection);
+        if let Some(next) = connection_card(ui, p, Some(connection), is_active, state, blocked) {
             action = Some(next);
         }
         ui.add_space(CARD_GAP);
@@ -3412,9 +3665,28 @@ fn general(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     });
 
     match action {
-        Some(ServerAction::Connect(id)) => app.connect_server(id),
+        Some(ServerAction::Connect(id)) => {
+            let blocked = id
+                .as_deref()
+                .and_then(|id| app.model.connections.find(id))
+                .and_then(|connection| connection_policy_block(&app.policy, connection));
+            if let Some(reason) = blocked {
+                app.model
+                    .toast(ToastKind::Error, format!("Connection blocked: {reason}."));
+            } else {
+                app.connect_server(id);
+            }
+        }
         Some(ServerAction::Edit(id)) => {
-            if let Some(connection) = app.model.connections.find(&id).cloned() {
+            let blocked = app
+                .model
+                .connections
+                .find(&id)
+                .and_then(|connection| connection_policy_block(&app.policy, connection));
+            if let Some(reason) = blocked {
+                app.model
+                    .toast(ToastKind::Error, format!("Connection is locked: {reason}."));
+            } else if let Some(connection) = app.model.connections.find(&id).cloned() {
                 app.open_connection_dialog(ConnectionDialogState::edit(&connection));
             }
         }
@@ -3423,8 +3695,38 @@ fn general(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         }
         None => {}
     }
-    if let Some(kind) = dialog {
+    if let Some(kind) = dialog
+        && let Some(reason) = connection_kind_policy_block(&app.policy, kind)
+    {
+        app.model
+            .toast(ToastKind::Error, format!("Connections blocked: {reason}."));
+    } else if let Some(kind) = dialog {
         app.open_connection_dialog(ConnectionDialogState::add(kind));
+    }
+}
+
+fn connection_policy_block(
+    policy: &rchamber_trust::Policy,
+    connection: &SavedConnection,
+) -> Option<&'static str> {
+    connection_kind_policy_block(policy, connection.kind)
+}
+
+fn connection_kind_policy_block(
+    policy: &rchamber_trust::Policy,
+    kind: ConnectionKind,
+) -> Option<&'static str> {
+    match kind {
+        ConnectionKind::Endpoint if !policy.network_allowed() => {
+            Some("managed policy disables remote endpoint connections")
+        }
+        ConnectionKind::Ssh if !policy.network_allowed() => {
+            Some("managed policy disables remote SSH connections")
+        }
+        ConnectionKind::Ssh if !policy.ssh_allowed() => {
+            Some("managed policy disables SSH connections")
+        }
+        _ => None,
     }
 }
 
@@ -3445,45 +3747,78 @@ enum ServerAction {
     Remove(String),
 }
 
-fn add_server_button(ui: &mut Ui, p: &Palette) -> Option<ConnectionKind> {
+fn add_server_button(
+    ui: &mut Ui,
+    p: &Palette,
+    allow_endpoint: bool,
+    allow_ssh: bool,
+) -> Option<ConnectionKind> {
     let mut chosen = None;
     ui.horizontal(|ui| {
-        let add = widgets::primary_button(ui, "Add server", Some(Icon::Plus), p);
+        let add = widgets::button_ex(
+            ui,
+            "Add server",
+            Some(Icon::Plus),
+            widgets::ButtonVariant::Primary,
+            widgets::ButtonSize::App,
+            allow_endpoint,
+            p,
+        );
+        let add = if allow_endpoint {
+            add
+        } else {
+            add.on_hover_text("Managed policy disables remote server connections.")
+        };
         let menu_id = Id::unique("settings/server/add-menu");
         let mut open: bool = ui
             .ctx()
             .data(|data| data.get_temp::<bool>(menu_id))
             .unwrap_or(false);
-        if add.clicked() {
+        if add.clicked() && allow_endpoint {
             open = !open;
         }
         let mut items = Vec::new();
-        crate::app::menu_popup(ui.ctx(), &add, menu_id, &mut open, p, 4.0, |ui, _| {
-            ui.set_width(210.0);
-            ui.spacing_mut().item_spacing.y = 4.0;
-            items.push(widgets::button(
-                ui,
-                "Add server",
-                Some(Icon::Link),
-                widgets::ButtonVariant::Ghost,
-                widgets::ButtonSize::Sm,
-                p,
-            ));
-            if items[0].clicked() {
-                chosen = Some(ConnectionKind::Endpoint);
-            }
-            items.push(widgets::button(
-                ui,
-                "Add SSH server",
-                Some(Icon::Terminal),
-                widgets::ButtonVariant::Ghost,
-                widgets::ButtonSize::Sm,
-                p,
-            ));
-            if items[1].clicked() {
-                chosen = Some(ConnectionKind::Ssh);
-            }
-        });
+        if allow_endpoint {
+            crate::app::menu_popup(ui.ctx(), &add, menu_id, &mut open, p, 4.0, |ui, _| {
+                ui.set_width(210.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                items.push(widgets::button(
+                    ui,
+                    "Add server",
+                    Some(Icon::Link),
+                    widgets::ButtonVariant::Ghost,
+                    widgets::ButtonSize::Sm,
+                    p,
+                ));
+                if items[0].clicked() {
+                    chosen = Some(ConnectionKind::Endpoint);
+                }
+                if allow_ssh {
+                    items.push(widgets::button(
+                        ui,
+                        "Add SSH server",
+                        Some(Icon::Terminal),
+                        widgets::ButtonVariant::Ghost,
+                        widgets::ButtonSize::Sm,
+                        p,
+                    ));
+                    if items[1].clicked() {
+                        chosen = Some(ConnectionKind::Ssh);
+                    }
+                } else {
+                    let ssh = widgets::button_ex(
+                        ui,
+                        "Add SSH server (disabled by policy)",
+                        Some(Icon::Terminal),
+                        widgets::ButtonVariant::Ghost,
+                        widgets::ButtonSize::Sm,
+                        false,
+                        p,
+                    );
+                    items.push(ssh);
+                }
+            });
+        }
         crate::app::menu_nav_focus(ui.ctx(), menu_id, open, &items);
         if chosen.is_some() {
             open = false;
@@ -3501,6 +3836,7 @@ fn connection_card(
     connection: Option<&SavedConnection>,
     active: bool,
     state: &Connection,
+    blocked: Option<&'static str>,
 ) -> Option<ServerAction> {
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), CONNECTION_CARD_HEIGHT),
@@ -3542,7 +3878,9 @@ fn connection_card(
         &theme::font_mono(theme::TEXT_MICRO),
         text_width,
     );
-    let (status, status_color) = if active {
+    let (status, status_color) = if blocked.is_some() {
+        ("Locked", p.warning_text)
+    } else if active {
         connection_state(state, p)
     } else {
         ("Inactive", p.fg_muted)
@@ -3677,7 +4015,7 @@ fn dialogs_connection_field(
     }
 }
 
-fn connection_dialogs(ctx: &egui::Context, app: &mut RustChamber) {
+pub fn connection_dialogs(ctx: &egui::Context, app: &mut RustChamber) {
     remove_connection_dialog(ctx, app);
     connection_dialog(ctx, app);
 }
@@ -4500,6 +4838,37 @@ fn shortcuts(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         app.settings.save();
     }
     set(&ctx, view_id, view);
+
+    ui.add_space(16.0);
+    let memory_count = app.settings.favorite_models.len()
+        + app.settings.recent_models.len()
+        + app.settings.effort_by_model.len();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "Model picker memory: {memory_count} saved favourite, recent, and effort entries."
+            ))
+            .font(theme::font(theme::TEXT_META))
+            .color(p.fg_muted),
+        );
+        let response = crate::widgets::button_ex(
+            ui,
+            "Reset model picker",
+            Some(Icon::Refresh),
+            crate::widgets::ButtonVariant::Ghost,
+            crate::widgets::ButtonSize::App,
+            memory_count > 0,
+            p,
+        );
+        if response.clicked() {
+            app.settings.reset_model_picker();
+            app.settings.save();
+            app.model.toast(
+                rchamber_app::ToastKind::Success,
+                "Model picker memory reset",
+            );
+        }
+    });
 }
 
 #[cfg(test)]
@@ -4565,7 +4934,7 @@ mod shortcut_tests {
                 .iter()
                 .any(|row| row.command == KeyCommand::NewSession)
         );
-        let filtered = build_shortcut_rows(&keymap, &settings, Scope::Session, "previous");
+        let filtered = build_shortcut_rows(&keymap, &settings, Scope::Session, "previous session");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].command, KeyCommand::PreviousSession);
         let empty = build_shortcut_rows(&keymap, &settings, Scope::Extension, "");
@@ -4817,6 +5186,9 @@ fn text_link(ui: &mut Ui, p: &Palette, label: &str, url: &str, icon: Icon) {
 
 fn about(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     page_header(ui, p, "About", "Version, links, and build details.");
+    if app.policy.is_present() {
+        policy_section(ui, p, &app.policy);
+    }
     section(ui, p, "", "", None, false, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
@@ -4854,6 +5226,20 @@ fn about(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
                         Icon::ArrowUpRight,
                     );
                 });
+                ui.add_space(6.0);
+                if widgets::button(
+                    ui,
+                    "Take the tour",
+                    Some(Icon::Spark),
+                    widgets::ButtonVariant::Outline,
+                    widgets::ButtonSize::Sm,
+                    p,
+                )
+                .clicked()
+                {
+                    app.ui.show_settings = false;
+                    crate::tour::open(app, true);
+                }
             });
         });
     });
@@ -4954,6 +5340,168 @@ fn about(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             );
         }
     });
+    section(ui, p, "Diagnostics", "", None, true, |ui| {
+        muted(
+            ui,
+            p,
+            "Copies app, OS, and server versions, the connection kind with a redacted URL, the config folder, the search index summary, and the last 40 log lines. Passwords, tokens, and URL credentials are redacted. Works offline and while disconnected.",
+        );
+        ui.add_space(10.0);
+        if widgets::button(
+            ui,
+            "Copy diagnostics",
+            Some(Icon::Copy),
+            widgets::ButtonVariant::Outline,
+            widgets::ButtonSize::Sm,
+            p,
+        )
+        .clicked()
+        {
+            let input = diagnostics_input(app);
+            let text = diagnostics::build_diagnostics(&input);
+            ui.ctx().copy_text(text);
+            app.model
+                .toast(ToastKind::Success, "Diagnostics copied to the clipboard.");
+        }
+    });
+}
+
+fn policy_section(ui: &mut Ui, p: &Palette, policy: &rchamber_trust::Policy) {
+    section(ui, p, "Managed policy", "", None, true, |ui| {
+        ui.horizontal(|ui| {
+            let badge = match &policy.organization {
+                Some(organization) if policy.is_valid() => format!("Managed by {organization}"),
+                _ if policy.is_valid() => "Managed policy active".into(),
+                _ => "Managed policy invalid (fail-closed)".into(),
+            };
+            widgets::tag_chip(ui, &badge, p);
+        });
+        ui.add_space(8.0);
+        if let Some(source) = &policy.source {
+            value_row(ui, p, "Policy file", &source.display().to_string());
+        }
+        if let Some(error) = &policy.error {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(error)
+                    .font(theme::font(theme::TEXT_META))
+                    .color(p.error_text),
+            );
+            return;
+        }
+        if let Some(allow) = policy.allow_network {
+            value_row(
+                ui,
+                p,
+                "Network connections",
+                if allow { "Allowed" } else { "Blocked" },
+            );
+        }
+        if let Some(allow) = policy.allow_ssh {
+            value_row(
+                ui,
+                p,
+                "SSH connections",
+                if allow { "Allowed" } else { "Blocked" },
+            );
+        }
+        if let Some(allow) = policy.allow_local_extensions {
+            value_row(
+                ui,
+                p,
+                "Folder/archive extensions",
+                if allow { "Allowed" } else { "Blocked" },
+            );
+        }
+        if let Some(list) = &policy.allowed_extensions {
+            let text = if list.is_empty() {
+                "No extensions allowed".to_string()
+            } else {
+                list.join(", ")
+            };
+            value_row(ui, p, "Allowed extensions", &text);
+        }
+        if let Some(binary) = &policy.opencode_binary {
+            value_row(ui, p, "Pinned OpenCode binary", binary);
+        }
+        ui.add_space(8.0);
+        muted(
+            ui,
+            p,
+            "This read-only policy file locks the matching controls. Invalid or unreadable policy files fail closed for network, SSH and extensions.",
+        );
+    });
+}
+
+fn diagnostics_input(app: &RustChamber) -> diagnostics::DiagnosticsInput {
+    let (connection_kind, connection_target) =
+        if let Some(connection) = app.model.connections.active_connection() {
+            let kind = match connection.kind {
+                ConnectionKind::Endpoint => "Saved HTTP endpoint",
+                ConnectionKind::Ssh => "Saved SSH host",
+            };
+            let target = match connection.kind {
+                ConnectionKind::Endpoint => Some(connection.endpoint.clone()),
+                ConnectionKind::Ssh => Some(connection.ssh.clone()),
+            };
+            (format!("{kind} ({})", connection.display_name()), target)
+        } else if let Some(connection) = app
+            .model
+            .boot
+            .outcome
+            .as_ref()
+            .and_then(|outcome| outcome.connection.as_ref())
+        {
+            let kind = match connection.kind {
+                ConnectionKind::Endpoint => "Saved HTTP endpoint",
+                ConnectionKind::Ssh => "Saved SSH host",
+            };
+            let target = connection
+                .endpoint
+                .clone()
+                .or_else(|| connection.ssh.clone());
+            (format!("{kind} ({})", connection.name), target)
+        } else {
+            ("Managed local server".to_string(), None)
+        };
+    let connection_state = match &app.model.connection {
+        Connection::Ready => "Ready".to_string(),
+        Connection::Connecting => "Connecting".to_string(),
+        Connection::Reconnecting(reason) => format!("Reconnecting: {reason}"),
+        Connection::Failed(reason) => format!("Failed: {reason}"),
+        Connection::Disconnected => "Disconnected".to_string(),
+    };
+    let status = &app.model.search_status;
+    let size_label = if status.size_bytes < 1024 {
+        format!("{} B", status.size_bytes)
+    } else if status.size_bytes < 1024 * 1024 {
+        format!("{:.1} KB", status.size_bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", status.size_bytes as f64 / (1024.0 * 1024.0))
+    };
+    let mut index_summary = format!(
+        "{} sessions, {} messages, {}",
+        status.sessions, status.messages, size_label
+    );
+    if status.indexing {
+        index_summary.push_str(&format!(" (indexing {}/{})", status.done, status.total));
+    }
+    diagnostics::DiagnosticsInput {
+        app_version: crate::update::app_version().to_string(),
+        os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        server_version: app
+            .model
+            .server
+            .as_ref()
+            .map(|server| server.version.clone()),
+        connection_kind,
+        connection_target,
+        connection_state,
+        config_dir: crate::os_integration::config_dir()
+            .map(|dir| dir.to_string_lossy().to_string()),
+        index_summary: Some(index_summary),
+        log_lines: diagnostics::recent_log_lines(),
+    }
 }
 
 #[cfg(test)]
@@ -4967,9 +5515,15 @@ mod tests {
 
     #[test]
     fn compute_lands_after_appearance_without_shifting_extensions() {
-        assert_eq!(PAGES.len(), 16);
+        assert_eq!(PAGES.len(), 19);
         assert_eq!(PAGES[5].section, Section::Extensions);
         assert!(PAGES.iter().any(|page| page.section == Section::Compute));
+        assert!(
+            PAGES
+                .iter()
+                .any(|page| page.section == Section::Integrations)
+        );
+        assert!(PAGES.iter().any(|page| page.section == Section::Voice));
         let order: Vec<Section> = nav_pages(Group::General)
             .iter()
             .map(|page| page.section)
@@ -4978,13 +5532,21 @@ mod tests {
         assert_eq!(order[1], Section::Appearance);
         assert_eq!(order[2], Section::Compute);
         assert!(nav_rank(Section::Compute) < nav_rank(Section::Shortcuts));
+        let page = PAGES
+            .iter()
+            .find(|page| page.section == Section::Compute)
+            .expect("usage page");
+        assert_eq!(page.label, "Usage & Stats");
+        assert!(super::matches(page, "tokens"));
+        assert!(super::matches(page, "quota"));
+        assert!(super::matches(page, "stats"));
     }
 
     #[test]
     fn nav_titles_follow_the_mock_copy() {
         assert_eq!(nav_title(Section::General), "General & OpenCode Server");
         assert_eq!(nav_title(Section::Appearance), "Appearance & Theme Engine");
-        assert_eq!(nav_title(Section::Compute), "Compute & Quotas");
+        assert_eq!(nav_title(Section::Compute), "Usage & Stats");
         assert_eq!(nav_title(Section::Shortcuts), "Shortcuts & Keymap");
         assert_eq!(nav_title(Section::Extensions), "Extensions (Lua 5.4)");
     }
@@ -4995,6 +5557,11 @@ mod tests {
             ("accessibility", Section::Accessibility),
             ("editor", Section::Editor),
             ("import", Section::Transfer),
+            ("mcp", Section::Integrations),
+            ("integrations", Section::Integrations),
+            ("voice", Section::Voice),
+            ("read aloud", Section::Voice),
+            ("quake", Section::Desktop),
         ] {
             let results = super::search_results(query);
             assert!(!results.is_empty(), "{query} returned no pages");

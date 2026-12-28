@@ -4,11 +4,12 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, Id, Layout, Margin, RichText, ScrollArea, Stroke, Ui, Vec2,
 };
 use rchamber_app::{
-    Action, ConnectionSecrets, ConnectionsStore, SecretStorageStatus, secret_storage_status,
+    Action, ConnectionSecrets, ConnectionsStore, ProjectTrustEntry, SecretStorageStatus,
+    secret_storage_status,
 };
 use rchamber_trust::{
-    AuditLog, AuditRecord, AuditVerify, Availability, KeychainStore, SecretStore,
-    audit::default_audit_dir, verify_chain,
+    AuditLog, AuditRecord, AuditVerify, Availability, KeychainStore, SecretStore, TrustDecision,
+    audit::default_audit_dir, short_hash, verify_chain,
 };
 
 use crate::app::RustChamber;
@@ -66,9 +67,10 @@ struct Toggles {
     audit_enabled: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Outcome {
     refresh: bool,
+    revoke_project: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +120,15 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             audit_enabled: app.settings.audit_enabled,
         };
         let before = toggles;
-        let outcome = draw_page(ui, p, &mut state, &mut toggles, dir.as_deref());
+        let trust_entries = app.model.project_trust.entries.clone();
+        let outcome = draw_page(
+            ui,
+            p,
+            &mut state,
+            &mut toggles,
+            dir.as_deref(),
+            &trust_entries,
+        );
 
         if toggles.vault_enabled != before.vault_enabled {
             app.settings.vault_enabled = toggles.vault_enabled;
@@ -135,6 +145,12 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         if outcome.refresh {
             refresh(&mut state, dir.as_deref());
             ui.ctx().request_repaint();
+        }
+        if let Some(directory) = outcome.revoke_project.clone() {
+            app.backend.send(Action::RevokeProjectConfigTrust {
+                directory,
+                request_id: rchamber_app::now_ms() as u64,
+            });
         }
         ui.ctx().data_mut(|data| data.insert_temp(id, state));
     });
@@ -195,6 +211,7 @@ fn draw_page(
     state: &mut PageState,
     toggles: &mut Toggles,
     dir: Option<&Path>,
+    trust_entries: &[ProjectTrustEntry],
 ) -> Outcome {
     let mut outcome = Outcome::default();
     let keychain = state
@@ -219,8 +236,94 @@ fn draw_page(
     ui.add_space(SECTION_GAP);
     capabilities_section(ui, p);
     ui.add_space(SECTION_GAP);
+    project_config_trust_section(ui, p, trust_entries, &mut outcome);
+    ui.add_space(SECTION_GAP);
     audit_section(ui, p, state, *toggles, dir, &mut outcome);
     outcome
+}
+
+fn project_config_trust_section(
+    ui: &mut Ui,
+    p: &Palette,
+    entries: &[ProjectTrustEntry],
+    outcome: &mut Outcome,
+) {
+    section_heading(ui, p, Icon::ShieldUser, "Project config trust");
+    ui.add_space(6.0);
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+        muted_note(
+            ui,
+            p,
+            "Repositories can add MCP servers and plugins through .opencode/opencode.json(c). RustChamber asks before trusting each new config snapshot and blocks project-config writes until the exact file hash is trusted. Remote and SSH files are never read.",
+        );
+        if entries.is_empty() {
+            muted_note(ui, p, "No project configs reviewed yet.");
+            return;
+        }
+        for entry in entries {
+            let decision = &entry.decision;
+            let (label, tone) = match decision.decision {
+                TrustDecision::Trusted => ("Trusted", Tone::Ok),
+                TrustDecision::Blocked => ("Blocked", Tone::Warn),
+            };
+            egui::Frame::new()
+                .fill(p.bg_soft)
+                .corner_radius(CornerRadius::same(theme::radius::MD))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        tone_pill(ui, label, tone, p);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&entry.directory)
+                                    .font(theme::font_mono(theme::TEXT_TAG))
+                                    .color(p.fg),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    let vectors = format!(
+                        "Fingerprint {} · MCP: {} · Plugins: {}",
+                        short_hash(&decision.config_hash),
+                        if decision.mcp_servers.is_empty() {
+                            "none".to_string()
+                        } else {
+                            decision.mcp_servers.join(", ")
+                        },
+                        if decision.plugins.is_empty() {
+                            "none".to_string()
+                        } else {
+                            decision.plugins.join(", ")
+                        },
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(vectors)
+                                .font(theme::font(theme::TEXT_META))
+                                .color(p.fg_muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.horizontal(|ui| {
+                        if widgets::ghost_button(ui, "Revoke", Some(Icon::Trash), p).clicked() {
+                            outcome.revoke_project = Some(entry.directory.clone());
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Saved decision for this exact hash. Changing the file asks again.",
+                            )
+                            .font(theme::font(theme::TEXT_TAG))
+                            .color(p.fg_faint),
+                        );
+                    });
+                });
+        }
+    });
 }
 
 fn card_frame(p: &Palette) -> egui::Frame {
@@ -1163,8 +1266,15 @@ mod tests {
                     &mut state,
                     &mut toggles,
                     Some(dir.path()),
+                    &[],
                 );
-                assert_eq!(outcome, Outcome { refresh: false });
+                assert_eq!(
+                    outcome,
+                    Outcome {
+                        refresh: false,
+                        revoke_project: None
+                    }
+                );
                 assert!(ui.min_rect().height() > 200.0);
             });
             assert_eq!(
@@ -1204,7 +1314,7 @@ mod tests {
         };
         egui::__run_test_ui(|ui| {
             ui.set_width(400.0);
-            let outcome = draw_page(ui, &Palette::light(), &mut state, &mut toggles, None);
+            let outcome = draw_page(ui, &Palette::light(), &mut state, &mut toggles, None, &[]);
             assert!(!outcome.refresh);
         });
         assert!(state.entries.is_empty());

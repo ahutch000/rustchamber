@@ -30,7 +30,7 @@ modules:
       env:
         CARGO_HOME: /run/build/rustchamber/cargo
         CARGO_NET_OFFLINE: 'true'
-        RCHAMBER_VERSION: 0.4.0
+        RCHAMBER_VERSION: 0.5.0
     build-commands:
       - cargo build --release --locked --offline
       - install -Dm755 target/release/rchamber /app/bin/rchamber
@@ -54,6 +54,6 @@ modules:
     sources:
       - type: git
         url: https://github.com/rustchamber/rustchamber.git
-        tag: v0.4.0
-        commit: f40cfd92b1ef99593c1846c01e36b9fec5d836ad
+        tag: v0.5.0
+        commit: b3a032675bd05669c0f1687837be208f5ea9e162
       - cargo-sources.json

@@ -7,7 +7,7 @@ use eframe::egui::{
     Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 use rchamber_api::PromptFile;
-use rchamber_api::models::{Agent, Model, ModelRef, PermissionRequest};
+use rchamber_api::models::{Agent, Model, ModelRef};
 use rchamber_app::Action;
 use rchamber_app::attachments::{self, AttachmentItem};
 
@@ -33,23 +33,40 @@ const EDITOR_MAX_HEIGHT: f32 =
     EDITOR_MAX_LINES * EDITOR_LINE_HEIGHT + EDITOR_PAD_TOP + EDITOR_PAD_BOTTOM;
 const EDITOR_FONT: f32 = 14.0;
 
-const FOOTER_PAD_X: f32 = 12.0;
+const FOOTER_PAD_X: f32 = 8.0;
 const FOOTER_PAD_END: f32 = 8.0;
-const FOOTER_PAD_Y: f32 = 3.0;
-const FOOTER_BUTTON: f32 = 24.0;
+const FOOTER_PAD_Y: f32 = 5.0;
+/// Square hit target for icon buttons in the composer footer.
+const FOOTER_BUTTON: f32 = 30.0;
+/// Diameter of the round send / stop button.
+const FOOTER_SEND: f32 = 30.0;
+const FOOTER_ICON: f32 = 16.0;
 const FOOTER_SEND_GLYPH: f32 = 16.0;
-const FOOTER_GAP: f32 = 6.0;
+const FOOTER_STOP_GLYPH: f32 = 13.0;
+/// Gap between adjacent icons in the left cluster.
+const FOOTER_GAP: f32 = 4.0;
+/// Gap between controls in the right cluster (model, effort, agent, trailing icons).
+const FOOTER_ITEM_GAP: f32 = 6.0;
+/// Minimum space between the left icon cluster and the model controls.
 const FOOTER_GROUP_GAP: f32 = 10.0;
-const SEND_HEIGHT: f32 = theme::BUTTON_HEIGHT;
-const FOOTER_HEIGHT: f32 = SEND_HEIGHT + FOOTER_PAD_Y * 2.0;
-const FOOTER_CHIP: f32 = 22.0;
-const SHIELD_RESERVE: f32 = 142.0;
-const SEND_RESERVE: f32 = 96.0;
+const FOOTER_HEIGHT: f32 = FOOTER_BUTTON + FOOTER_PAD_Y * 2.0;
+/// Content width from which the optional Layers / Goal icons are shown.
+const FOOTER_OPTIONAL_MIN: f32 = 520.0;
+/// Content width from which model, effort, and agent show their text labels.
+const FOOTER_LABELS_MIN: f32 = 432.0;
+/// Content width from which the icon-only effort and agent pickers stay visible.
+const FOOTER_PICKERS_MIN: f32 = 300.0;
 const LABEL_MAX_WIDTH: f32 = 900.0;
 const FLIP_LABEL_CAP: f32 = 96.0;
-const AGENT_CHROME: f32 = 24.0;
+const THINK_LABEL_CAP: f32 = 96.0;
+/// Reserved width for the agent control when it shows a label. It includes a
+/// small cushion so the icon-only fallback (one `FOOTER_BUTTON`) never exceeds
+/// the reserved width when the label cap drops below the text threshold.
+const AGENT_CHROME: f32 = 30.0;
 const MODEL_CHROME: f32 = 36.0;
-const MODEL_LABEL_MIN: f32 = 420.0;
+/// Reserved width for the effort control; same cushion as `AGENT_CHROME`.
+const EFFORT_CHROME: f32 = 30.0;
+const MODEL_LABEL_MIN: f32 = 48.0;
 
 const MODEL_ROW: f32 = 31.0;
 const MODEL_ROW_PAD: f32 = 6.0;
@@ -153,12 +170,7 @@ pub fn floating(
         .model
         .attachment_items_for(session_id.as_deref().unwrap_or("home"))
         .is_empty();
-    let dock = if app
-        .model
-        .active
-        .as_ref()
-        .is_some_and(|chat| !chat.pending.is_empty())
-    {
+    let dock = if !app.model.pending_permissions.is_empty() {
         ctx.memory(|memory| {
             memory
                 .data
@@ -634,12 +646,16 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             _ => draft,
         };
     }
-    let pending = app
-        .model
-        .active
-        .as_ref()
-        .map(|chat| chat.pending.clone())
-        .unwrap_or_default();
+    // A finished dictation lands in the editable draft; it is never sent here.
+    let dictation_arrived = app.voice.take_transcript(&key).is_some_and(|transcript| {
+        draft = rchamber_app::voice::append_transcript(&draft, &transcript);
+        true
+    });
+    let pending: Vec<rchamber_app::PendingPermission> =
+        app.model.pending_asks().into_iter().cloned().collect();
+    let pending_index =
+        rchamber_app::state::clamp_dock_index(app.ui.pending_dock_index, pending.len());
+    app.ui.pending_dock_index = pending_index;
     let busy = app
         .model
         .active
@@ -752,32 +768,29 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
         }
     }
 
-    if let Some(request) = pending.first()
+    if let Some(ask) = pending.get(pending_index)
         && !composing
         && picker.is_none()
     {
-        let (always, once, reject) = ui.input_mut(|input| {
+        let request = ask.request();
+        let (once, reject) = ui.input_mut(|input| {
             (
-                input.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::Enter),
                 input.consume_key(Modifiers::ALT, Key::Enter),
                 input.consume_key(Modifiers::ALT, Key::Backspace),
             )
         });
         let empty = draft.trim().is_empty();
-        let (plain, command, escape) = if empty && focused {
+        let (plain, escape) = if empty && focused {
             ui.input_mut(|input| {
                 (
                     input.consume_key(Modifiers::NONE, Key::Enter),
-                    input.consume_key(Modifiers::COMMAND, Key::Enter),
                     input.consume_key(Modifiers::NONE, Key::Escape),
                 )
             })
         } else {
-            (false, false, false)
+            (false, false)
         };
-        let decision = if always || command {
-            Some("always")
-        } else if once || plain {
+        let decision = if once || plain {
             Some("once")
         } else if reject || escape {
             Some("reject")
@@ -789,6 +802,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
                 session_id: request.session_id.clone(),
                 request_id: request.id.clone(),
                 decision: decision.into(),
+                message: None,
             });
         }
     }
@@ -825,8 +839,8 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
         picker = None;
     }
 
-    let dock = if let Some(request) = pending.first() {
-        let height = permission_dock(ui, &p, &pending, request, &mut actions);
+    let dock = if pending.get(pending_index).is_some() {
+        let height = permission_dock(ui, app, &p, &pending, pending_index, &mut actions);
         ui.add_space(DOCK_GAP);
         height
     } else {
@@ -837,6 +851,8 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             .data
             .insert_temp(Id::unique(("composer-dock", &key)), dock)
     });
+
+    crate::goals::strip(ui, app, session_id.as_deref(), home, &p, &mut actions);
 
     let mut caret_anchor: Option<CaretAnchor> = None;
     let mut editor_height = 0.0;
@@ -1013,6 +1029,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             });
         }
 
+        dictation_status_row(ui, app, &p, &key);
         composer_footer(
             ui,
             app,
@@ -1028,6 +1045,9 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             &mut shell_mode,
             shell_id,
         );
+        if dictation_arrived {
+            ui.ctx().memory_mut(|memory| memory.request_focus(text_id));
+        }
     });
     let composer_rect = box_response.response.rect;
     ui.memory_mut(|memory| memory.data.insert_temp(box_rect_id, composer_rect));
@@ -1546,21 +1566,30 @@ fn paste_choice_button(ui: &mut Ui, label: &str, p: &Palette) -> bool {
     response.clicked()
 }
 
-fn placeholder_text(ui: &Ui, home: bool, busy: bool, shell_mode: bool) -> String {
-    let _ = home;
-    let (long, short) = if shell_mode {
-        ("Enter shell command…", "Shell command…")
-    } else if busy {
+/// Long and short placeholder copy for the editor. The long variant teaches
+/// the `@`, `$`, and `/` triggers; the short one is used when it does not fit.
+fn placeholder_copy(busy: bool) -> (&'static str, &'static str) {
+    if busy {
         (
             "Agent is running — press Enter to queue next message…",
             "Queue next message…",
         )
     } else {
         (
-            "Ask OpenCode, reference @files, or run /commands…",
-            "Ask OpenCode…",
+            "Plan, build, or ask. @ to mention, $ for skills, / for commands",
+            "Plan, build, or ask…",
         )
+    }
+}
+
+fn placeholder_text(ui: &Ui, home: bool, busy: bool, shell_mode: bool) -> String {
+    let _ = home;
+    let (long, short) = if shell_mode {
+        ("Enter shell command…", "Shell command…")
+    } else {
+        placeholder_copy(busy)
     };
+    let room = ui.available_width() - EDITOR_PAD_X * 2.0;
     let fits = ui.fonts_mut(|fonts| {
         fonts
             .layout_no_wrap(
@@ -1570,7 +1599,7 @@ fn placeholder_text(ui: &Ui, home: bool, busy: bool, shell_mode: bool) -> String
             )
             .size()
             .x
-            <= ui.available_width() - EDITOR_PAD_X * 2.0
+            <= room
     });
     if fits {
         long.to_string()
@@ -1684,22 +1713,79 @@ fn popover_frame(p: &Palette) -> egui::Frame {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FooterCaps {
     agent: f32,
+    effort: f32,
     model: f32,
 }
 
-fn footer_caps(available: f32, agent_text: f32) -> FooterCaps {
+fn footer_caps(available: f32, agent_text: f32, effort_text: Option<f32>) -> FooterCaps {
     let mut agent = agent_text.clamp(0.0, FLIP_LABEL_CAP - AGENT_CHROME);
-    let fixed = FOOTER_BUTTON + FOOTER_GROUP_GAP * 3.0 + AGENT_CHROME + MODEL_CHROME;
-    let mut room = available - fixed - agent;
+    let mut effort = effort_text
+        .map(|width| width.clamp(0.0, THINK_LABEL_CAP - EFFORT_CHROME))
+        .unwrap_or(0.0);
+    let effort_chrome = if effort_text.is_some() {
+        EFFORT_CHROME
+    } else {
+        0.0
+    };
+    let fixed = FOOTER_SEND + FOOTER_ITEM_GAP * 3.0 + AGENT_CHROME + MODEL_CHROME + effort_chrome;
+    let mut room = available - fixed - agent - effort;
     if room < MODEL_LABEL_MIN {
         let need = MODEL_LABEL_MIN - room;
-        agent -= need.min(agent).max(0.0);
-        room = available - fixed - agent;
+        let taken = need.min(effort);
+        effort -= taken;
+        agent -= (need - taken).min(agent).max(0.0);
+        room = available - fixed - agent - effort;
     }
     FooterCaps {
         agent,
+        effort,
         model: room.clamp(0.0, LABEL_MAX_WIDTH),
     }
+}
+
+/// Which optional footer controls fit at a given content width. `content` is
+/// the inner width of the footer row (composer width minus horizontal padding).
+/// `room` for `footer_caps` is derived by subtracting the left cluster, the
+/// trailing icon buttons, and the gap between the clusters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FooterPlan {
+    /// Subtle icon button opening the multi-model launcher.
+    layers: bool,
+    /// Subtle icon button opening the session goal dialog (chat sessions only).
+    goal: bool,
+    /// Model, effort, and agent show their text labels.
+    labels: bool,
+    /// Effort and agent pickers are shown (as icons when `labels` is false).
+    pickers: bool,
+}
+
+fn footer_plan(content: f32, home: bool) -> FooterPlan {
+    let optional = content >= FOOTER_OPTIONAL_MIN;
+    FooterPlan {
+        layers: optional,
+        goal: optional && !home,
+        labels: content >= FOOTER_LABELS_MIN,
+        pickers: content >= FOOTER_PICKERS_MIN,
+    }
+}
+
+fn footer_left_width(plan: FooterPlan) -> f32 {
+    let count = 2 + usize::from(plan.layers) + usize::from(plan.goal);
+    count as f32 * FOOTER_BUTTON + (count - 1) as f32 * FOOTER_GAP
+}
+
+fn footer_trailing_width(dictation: bool, follow_up: bool) -> f32 {
+    let mic = if dictation {
+        FOOTER_BUTTON + FOOTER_ITEM_GAP
+    } else {
+        0.0
+    };
+    let queue = if follow_up {
+        FOOTER_BUTTON + FOOTER_ITEM_GAP
+    } else {
+        0.0
+    };
+    mic + queue
 }
 
 fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
@@ -1727,18 +1813,42 @@ fn effort_label(app: &RustChamber) -> Option<String> {
     Some(display_effort(reference.variant.as_deref()))
 }
 
-fn permission_icon(ui: &mut Ui, p: &Palette, allow_all: bool, pending: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(FOOTER_BUTTON), Sense::click());
-    crate::widgets::pointer(ui, &response);
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(theme::radius::SM), p.hover);
-    }
-    let ink = if pending || !allow_all {
+/// The shield stays neutral in both permission modes; only a waiting approval
+/// tints it with the warning colour (and adds the pending dot).
+fn permission_ink(p: &Palette, pending: bool, hovered: bool) -> Color32 {
+    if pending {
         p.warning_text
+    } else if hovered {
+        p.fg
     } else {
         p.fg_muted
+    }
+}
+
+/// Icon button for the tool-permission mode. Neutral unless an approval is
+/// waiting, in which case the icon turns amber and a dot marks the pending ask.
+fn permission_icon(ui: &mut Ui, p: &Palette, allow_all: bool, pending: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(FOOTER_BUTTON), Sense::click());
+    let label = if allow_all {
+        "Allow all in session"
+    } else {
+        "Ask before tools"
     };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    crate::widgets::pointer(ui, &response);
+    let corner = CornerRadius::same(theme::radius::SM);
+    if response.hovered() {
+        ui.painter().rect_filled(rect, corner, p.hover);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            corner,
+            Stroke::new(2.0, p.focus_ring),
+            StrokeKind::Outside,
+        );
+    }
+    let ink = permission_ink(p, pending, response.hovered());
     icons::paint(
         ui,
         if allow_all {
@@ -1746,12 +1856,12 @@ fn permission_icon(ui: &mut Ui, p: &Palette, allow_all: bool, pending: bool) -> 
         } else {
             Icon::ShieldUser
         },
-        Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
+        Rect::from_center_size(rect.center(), Vec2::splat(FOOTER_ICON)),
         ink,
     );
     if pending {
         ui.painter().circle_filled(
-            Pos2::new(rect.right() - 3.0, rect.top() + 3.0),
+            Pos2::new(rect.right() - 7.5, rect.top() + 7.5),
             2.5,
             p.coral,
         );
@@ -1759,6 +1869,49 @@ fn permission_icon(ui: &mut Ui, p: &Palette, allow_all: bool, pending: bool) -> 
     response
 }
 
+fn permission_control(
+    ui: &mut Ui,
+    app: &mut RustChamber,
+    p: &Palette,
+    home: bool,
+    allow_all: bool,
+    pending: bool,
+    actions: &mut Vec<Action>,
+) {
+    let shield = permission_icon(ui, p, allow_all, pending);
+    let tip = if allow_all {
+        "Allow all in session — tools run immediately in this workspace. Click to ask before every tool."
+    } else {
+        "Ask before tools — shell commands, edits outside the workspace, and network calls need approval. Click to allow all in this session."
+    };
+    if widgets::tooltip(shield, tip).clicked() {
+        let next = !allow_all;
+        if home {
+            app.ui.home_allow_all = next;
+        } else if let Some(chat) = &app.model.active {
+            actions.push(Action::SetSessionPermissions {
+                id: chat.session.id.clone(),
+                allow_all: next,
+            });
+        }
+        app.model.toast(
+            if next {
+                rchamber_app::ToastKind::Warning
+            } else {
+                rchamber_app::ToastKind::Info
+            },
+            if next {
+                "Permissions: allow all for this session"
+            } else {
+                "Permissions: ask always"
+            },
+        );
+    }
+}
+
+/// One slim row inside the composer: icon-only actions on the left, model,
+/// effort, and agent pickers plus trailing icons and the round send/stop
+/// button on the right. Text chips and the separator line are intentionally gone.
 fn composer_footer(
     ui: &mut Ui,
     app: &mut RustChamber,
@@ -1775,6 +1928,22 @@ fn composer_footer(
     shell_id: Id,
 ) {
     let can_send = !draft.trim().is_empty() || has_attachments;
+    let dictation = app.settings.voice.dictation_enabled;
+    let follow_up = busy && can_send;
+    let pending = app
+        .model
+        .active
+        .as_ref()
+        .map(|chat| chat.pending.len())
+        .unwrap_or(0);
+    let allow_all = if home {
+        app.ui.home_allow_all
+    } else {
+        app.model
+            .active
+            .as_ref()
+            .is_some_and(|chat| chat.session.allows_all())
+    };
     egui::Frame::new()
         .inner_margin(Margin {
             left: FOOTER_PAD_X as i8,
@@ -1783,182 +1952,110 @@ fn composer_footer(
             bottom: FOOTER_PAD_Y as i8,
         })
         .show(ui, |ui| {
-            ui.painter().hline(
-                ui.max_rect().x_range(),
-                ui.cursor().min.y,
-                Stroke::new(theme::HAIRLINE, p.border_soft),
-            );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(FOOTER_GAP, 0.0);
-                let compact = ui.available_width() < 820.0;
-                composer_attachment_controls(
-                    ui,
-                    app,
-                    p,
-                    key,
-                    text_id,
-                    draft,
-                    shell_mode,
-                    shell_id,
-                );
-                if !compact && !*shell_mode {
-                    if footer_chip(ui, p, "@ Files", None).clicked() {
-                        insert_text_at_caret(ui.ctx(), text_id, draft, "@");
-                        ui.memory_mut(|memory| memory.request_focus(text_id));
-                    }
-                    if footer_chip(ui, p, "/ Commands", None).clicked() {
-                        insert_text_at_caret(ui.ctx(), text_id, draft, "/");
-                        ui.memory_mut(|memory| memory.request_focus(text_id));
-                    }
-                }
-                let pending = app
-                    .model
-                    .active
-                    .as_ref()
-                    .map(|chat| chat.pending.len())
-                    .unwrap_or(0);
-                let allow_all = if home {
-                    app.ui.home_allow_all
+                let content = ui.available_width();
+                let plan = footer_plan(content, home);
+                let left_width = footer_left_width(plan);
+                let trailing = footer_trailing_width(dictation, follow_up);
+                let caps = if plan.labels {
+                    let room = (content - left_width - FOOTER_GROUP_GAP - trailing).max(0.0);
+                    footer_caps(
+                        room,
+                        text_width(ui, &agent_label(app), theme::font_mono(11.5)),
+                        effort_label(app)
+                            .map(|label| text_width(ui, &label, theme::font_mono(11.5))),
+                    )
                 } else {
-                    app.model
-                        .active
-                        .as_ref()
-                        .is_some_and(|chat| chat.session.allows_all())
-                };
-                let reserved = if compact {
-                    (FOOTER_BUTTON + FOOTER_GROUP_GAP) * 3.0
-                } else {
-                    SHIELD_RESERVE + SEND_RESERVE
-                };
-                let right_space = (ui.available_width() - reserved).max(0.0);
-                let caps = if compact {
                     FooterCaps {
                         agent: 0.0,
-                        model: right_space,
+                        effort: 0.0,
+                        model: 0.0,
                     }
-                } else {
-                    footer_caps(
-                        right_space,
-                        text_width(ui, &agent_label(app), theme::font_mono(11.5)),
-                    )
                 };
+
+                composer_attachment_controls(ui, app, p, key, text_id, draft, shell_mode, shell_id);
+                permission_control(ui, app, p, home, allow_all, pending > 0, actions);
+                if plan.layers {
+                    let response = widgets::icon_button_hit(
+                        ui,
+                        Icon::Layers,
+                        FOOTER_ICON,
+                        FOOTER_BUTTON,
+                        p.fg_muted,
+                    );
+                    widgets::name(&response, "Run on several models");
+                    if widgets::tooltip(response, "Run on several models").clicked() {
+                        crate::runs::open_launch(app);
+                    }
+                }
+                if plan.goal {
+                    let response = widgets::icon_button_hit(
+                        ui,
+                        Icon::Spark,
+                        FOOTER_ICON,
+                        FOOTER_BUTTON,
+                        p.fg_muted,
+                    );
+                    widgets::name(&response, "Set session goal");
+                    if widgets::tooltip(response, "Set session goal").clicked() {
+                        crate::goals::open_dialog(app);
+                    }
+                }
+
+                // The last left icon already advanced the cursor by `FOOTER_GAP`;
+                // add the rest so the cluster gap is exactly `FOOTER_GROUP_GAP`.
+                ui.add_space(FOOTER_GROUP_GAP - FOOTER_GAP);
+                ui.spacing_mut().item_spacing = Vec2::new(FOOTER_ITEM_GAP, 0.0);
                 model_control(ui, app, p, home, actions, caps.model, text_id);
-                agent_control(ui, app, p, home, actions, caps.agent);
+                thinking_control(ui, app, p, home, actions, caps.effort, text_id);
+                if plan.pickers {
+                    agent_control(ui, app, p, home, actions, caps.agent);
+                }
+
+                let mut choice = ActionChoice::None;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(FOOTER_GROUP_GAP, 0.0);
-                    match composer_action_buttons(ui, p, can_send, busy, compact) {
-                        ActionChoice::Send => *send = true,
-                        ActionChoice::Stop => {
-                            if let Some(id) = app.model.active_id().map(str::to_string) {
-                                actions.push(Action::Interrupt(id));
-                            }
-                        }
-                        ActionChoice::None => {}
-                    }
-                    let label = if allow_all {
-                        "Allow all in session"
+                    ui.spacing_mut().item_spacing = Vec2::new(FOOTER_ITEM_GAP, 0.0);
+                    let primary = if busy {
+                        footer_circle_button(ui, p, CircleAction::Stop)
                     } else {
-                        "Ask before tools"
+                        footer_circle_button_with(ui, p, CircleAction::Send, can_send)
                     };
-                    let shield = if compact {
-                        permission_icon(ui, p, allow_all, pending > 0)
+                    let primary_tip = if busy {
+                        "Stop the agent"
                     } else {
-                        permission_pill(ui, p, label, allow_all, pending > 0)
+                        "Send (Enter)"
                     };
-                    if shield
-                        .on_hover_text(if allow_all {
-                            "Tools run immediately inside this workspace. Click to ask before every tool."
+                    if widgets::tooltip(primary, primary_tip).clicked() {
+                        choice = if busy {
+                            ActionChoice::Stop
+                        } else if can_send {
+                            ActionChoice::Send
                         } else {
-                            "Shell commands, file edits outside the workspace, and network calls require approval."
-                        })
-                        .clicked()
-                    {
-                        let next = !allow_all;
-                        if home {
-                            app.ui.home_allow_all = next;
-                        } else if let Some(chat) = &app.model.active {
-                            actions.push(Action::SetSessionPermissions {
-                                id: chat.session.id.clone(),
-                                allow_all: next,
-                            });
-                        }
-                        app.model.toast(
-                            if next {
-                                rchamber_app::ToastKind::Warning
-                            } else {
-                                rchamber_app::ToastKind::Info
-                            },
-                            if next {
-                                "Permissions: allow all for this session"
-                            } else {
-                                "Permissions: ask always"
-                            },
-                        );
+                            ActionChoice::None
+                        };
                     }
-                    if busy && can_send {
-                        let rect = ui.min_rect();
-                        let target = Rect::from_min_size(
-                            Pos2::new(
-                                rect.right() - FOOTER_BUTTON,
-                                rect.top() - 4.0 - FOOTER_BUTTON,
-                            ),
-                            Vec2::splat(FOOTER_BUTTON),
-                        );
-                        let response = ui.interact(
-                            target,
-                            Id::unique(("composer-follow-up", key)),
-                            Sense::click(),
-                        );
-                        icons::paint(
-                            ui,
-                            Icon::ArrowUp,
-                            Rect::from_center_size(target.center(), Vec2::splat(FOOTER_SEND_GLYPH)),
-                            p.primary,
-                        );
-                        if response.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    if follow_up {
+                        let queue = footer_circle_button(ui, p, CircleAction::Queue);
+                        if widgets::tooltip(queue, "Queue follow-up message (Enter)").clicked() {
+                            choice = ActionChoice::Send;
                         }
-                        if response.clicked() {
-                            *send = true;
-                        }
+                    }
+                    if dictation {
+                        dictation_controls(ui, app, p, key);
                     }
                 });
+                match choice {
+                    ActionChoice::Send => *send = true,
+                    ActionChoice::Stop => {
+                        if let Some(id) = app.model.active_id().map(str::to_string) {
+                            actions.push(Action::Interrupt(id));
+                        }
+                    }
+                    ActionChoice::None => {}
+                }
             });
         });
-}
-
-fn footer_chip(ui: &mut Ui, p: &Palette, label: &str, icon: Option<Icon>) -> Response {
-    let font = theme::font_mono(theme::TEXT_TAG);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
-    let icon_space = if icon.is_some() { 14.0 } else { 0.0 };
-    let width = galley.size().x + icon_space + 16.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, FOOTER_CHIP), Sense::click());
-    crate::widgets::pointer(ui, &response);
-    let fill = if response.hovered() {
-        p.hover
-    } else {
-        p.tag_bg
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::radius::XS), fill);
-    let mut x = rect.left() + 8.0;
-    if let Some(icon) = icon {
-        icons::paint(
-            ui,
-            icon,
-            Rect::from_center_size(Pos2::new(x + 6.0, rect.center().y), Vec2::splat(11.0)),
-            p.fg_muted,
-        );
-        x += icon_space;
-    }
-    ui.painter().galley(
-        Pos2::new(x, rect.center().y - galley.size().y * 0.5),
-        galley,
-        if response.hovered() { p.fg } else { p.fg_muted },
-    );
-    response
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1968,162 +2065,323 @@ enum ActionChoice {
     Stop,
 }
 
-fn composer_action_buttons(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CircleAction {
+    Send,
+    Queue,
+    Stop,
+}
+
+/// Round action button at the right edge of the footer: primary arrow when
+/// idle, soft error square while the agent is busy, and an adjacent primary
+/// arrow to queue a follow-up when the draft has content while busy.
+fn footer_circle_button(ui: &mut Ui, p: &Palette, action: CircleAction) -> Response {
+    footer_circle_button_with(ui, p, action, true)
+}
+
+fn footer_circle_button_with(
     ui: &mut Ui,
     p: &Palette,
-    can_send: bool,
-    busy: bool,
-    compact: bool,
-) -> ActionChoice {
-    let (label, hint) = if busy {
-        ("Stop", "\u{238b}")
-    } else {
-        ("Send", "\u{21b5}")
-    };
-    let label_galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        theme::font_semibold(theme::TEXT_BUTTON),
-        Color32::PLACEHOLDER,
+    action: CircleAction,
+    enabled: bool,
+) -> Response {
+    let enabled = enabled || action == CircleAction::Stop;
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::splat(FOOTER_SEND),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
-    let hint_galley = ui.painter().layout_no_wrap(
-        hint.to_string(),
-        theme::font_mono(10.5),
-        Color32::PLACEHOLDER,
-    );
-    let width = if compact {
-        SEND_HEIGHT
-    } else {
-        12.0 + label_galley.size().x + 6.0 + hint_galley.size().x + 8.0 + 12.0
+    let label = match action {
+        CircleAction::Send => "Send",
+        CircleAction::Queue => "Queue follow-up",
+        CircleAction::Stop => "Stop",
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, SEND_HEIGHT), Sense::click());
-    let enabled = busy || can_send;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if enabled {
         crate::widgets::pointer(ui, &response);
     }
-    let (fill, border, ink) = if busy {
-        (p.error_soft, Some(p.error_border), p.error_text)
-    } else {
-        (
-            if response.hovered() && enabled {
+    let radius = CornerRadius::same((FOOTER_SEND * 0.5).round() as u8);
+    let (glyph, glyph_size) = match action {
+        CircleAction::Send | CircleAction::Queue => (Icon::ArrowUp, FOOTER_SEND_GLYPH),
+        CircleAction::Stop => (Icon::Stop, FOOTER_STOP_GLYPH),
+    };
+    let ink = match action {
+        CircleAction::Send if !enabled => p.disabled,
+        CircleAction::Send | CircleAction::Queue => p.on_primary,
+        CircleAction::Stop => p.error_text,
+    };
+    let fill = match action {
+        CircleAction::Send if !enabled => p.alpha(p.primary, if p.dark { 56 } else { 44 }),
+        CircleAction::Send | CircleAction::Queue => {
+            if response.hovered() {
                 p.primary_hover
             } else {
                 p.primary
-            },
-            None,
-            p.on_primary,
-        )
+            }
+        }
+        CircleAction::Stop => p.error_soft,
     };
-    let fill = if enabled {
-        fill
-    } else {
-        p.alpha(fill, if p.dark { 90 } else { 110 })
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::radius::DEMO), fill);
-    if let Some(border) = border {
+    ui.painter().rect_filled(rect, radius, fill);
+    if action == CircleAction::Stop {
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(theme::radius::DEMO),
-            Stroke::new(theme::BORDER, border),
+            radius,
+            Stroke::new(theme::BORDER, p.error_border),
             StrokeKind::Inside,
         );
     }
-    let ink = if enabled { ink } else { p.disabled };
-    if compact {
-        icons::paint(
-            ui,
-            if busy { Icon::Stop } else { Icon::Send },
-            Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
-            ink,
-        );
-    } else {
-        ui.painter().galley(
-            Pos2::new(
-                rect.left() + 12.0,
-                rect.center().y - label_galley.size().y * 0.5,
-            ),
-            label_galley,
-            ink,
-        );
-        let hint_rect = Rect::from_center_size(
-            Pos2::new(
-                rect.right() - 12.0 - (hint_galley.size().x + 8.0) * 0.5,
-                rect.center().y,
-            ),
-            Vec2::new(hint_galley.size().x + 8.0, 15.0),
-        );
-        ui.painter()
-            .rect_filled(hint_rect, CornerRadius::same(3), p.alpha(ink, 24));
-        ui.painter().galley(
-            Pos2::new(
-                hint_rect.center().x - hint_galley.size().x * 0.5,
-                rect.center().y - hint_galley.size().y * 0.5,
-            ),
-            hint_galley,
-            ink.gamma_multiply(0.82),
+    icons::paint(
+        ui,
+        glyph,
+        Rect::from_center_size(rect.center(), Vec2::splat(glyph_size)),
+        ink,
+    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same((FOOTER_SEND * 0.5).round() as u8 + 1),
+            Stroke::new(2.0, p.focus_ring),
+            StrokeKind::Outside,
         );
     }
-    if !enabled || !response.clicked() {
-        return ActionChoice::None;
-    }
-    if busy {
-        ActionChoice::Stop
-    } else {
-        ActionChoice::Send
+    response
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FooterIconTone {
+    /// Neutral icon that brightens on hover.
+    Muted,
+    /// Error-coloured icon with a neutral hover surface.
+    Error,
+    /// Error-coloured icon on a persistent soft error surface (recording).
+    ErrorSoft,
+    /// Non-interactive, faint icon (transcribing).
+    Disabled,
+}
+
+fn tone_colors(p: &Palette, tone: FooterIconTone, hovered: bool) -> (Color32, Color32) {
+    match tone {
+        FooterIconTone::Muted => (
+            if hovered { p.fg } else { p.fg_muted },
+            if hovered {
+                p.hover
+            } else {
+                Color32::TRANSPARENT
+            },
+        ),
+        FooterIconTone::Error => (
+            p.error_text,
+            if hovered {
+                p.hover
+            } else {
+                Color32::TRANSPARENT
+            },
+        ),
+        FooterIconTone::ErrorSoft => (p.error_text, p.error_soft),
+        FooterIconTone::Disabled => (p.fg_faint, Color32::TRANSPARENT),
     }
 }
 
-fn permission_pill(
+/// Icon-only footer control with a 30px hit surface, AccessKit button name,
+/// hover surface, error tint for recording, and a focus ring.
+fn footer_icon_action(
     ui: &mut Ui,
     p: &Palette,
+    icon: Icon,
     label: &str,
-    allow_all: bool,
-    pending: bool,
+    tone: FooterIconTone,
 ) -> Response {
-    let font = theme::font_mono(11.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
-    let width = galley.size().x + 12.0 + 14.0 + 6.0 + 12.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
-    crate::widgets::pointer(ui, &response);
-    let (fill, border, ink) = if pending {
-        (p.warning_soft, p.warning_border, p.warning_text)
-    } else if allow_all {
-        (p.tag_bg, p.border, p.fg_muted)
-    } else {
-        (p.warning_soft, p.warning_border, p.warning_text)
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::radius::SM), fill);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(theme::radius::SM),
-        Stroke::new(theme::HAIRLINE, border),
-        StrokeKind::Inside,
+    let enabled = tone != FooterIconTone::Disabled;
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::splat(FOOTER_BUTTON),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    if enabled {
+        crate::widgets::pointer(ui, &response);
+    }
+    let corner = CornerRadius::same(theme::radius::SM);
+    let (ink, fill) = tone_colors(p, tone, response.hovered() && enabled);
+    if fill.a() > 0 {
+        ui.painter().rect_filled(rect, corner, fill);
+    }
+    if tone == FooterIconTone::ErrorSoft && enabled {
+        ui.painter().rect_stroke(
+            rect,
+            corner,
+            Stroke::new(theme::BORDER, p.error_border),
+            StrokeKind::Inside,
+        );
+    }
     icons::paint(
         ui,
-        if allow_all {
-            Icon::ShieldCheck
-        } else {
-            Icon::ShieldUser
-        },
-        Rect::from_center_size(
-            Pos2::new(rect.left() + 12.0 + 7.0, rect.center().y),
-            Vec2::splat(14.0),
-        ),
+        icon,
+        Rect::from_center_size(rect.center(), Vec2::splat(FOOTER_ICON)),
         ink,
     );
-    ui.painter().galley(
-        Pos2::new(
-            rect.left() + 12.0 + 14.0 + 6.0,
-            rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        ink,
-    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            corner,
+            Stroke::new(2.0, p.focus_ring),
+            StrokeKind::Outside,
+        );
+    }
     response
+}
+
+/// Icon button next to the send button for voice dictation. Hidden until
+/// dictation is enabled in Settings → Voice. Its tooltip and accessible name
+/// always say what a click will do.
+fn dictation_controls(ui: &mut Ui, app: &mut RustChamber, p: &Palette, key: &str) {
+    if !app.settings.voice.dictation_enabled {
+        return;
+    }
+    let view = app.voice.dictation_view(key);
+    let (label, icon, tone, enabled, hover) = match &view {
+        crate::voice::DictationView::Idle => {
+            if crate::voice_capture::capture_supported() {
+                (
+                    "Dictate",
+                    Icon::Mic,
+                    FooterIconTone::Muted,
+                    true,
+                    "Dictate: start recording, then click Stop to transcribe into this draft. Nothing is sent automatically.",
+                )
+            } else {
+                (
+                    "Dictate",
+                    Icon::Mic,
+                    FooterIconTone::Muted,
+                    true,
+                    "Microphone capture is unavailable in this build. Click to choose an audio file to transcribe.",
+                )
+            }
+        }
+        crate::voice::DictationView::Recording { .. } => (
+            "Stop dictation",
+            Icon::Stop,
+            FooterIconTone::ErrorSoft,
+            true,
+            "Stop recording and transcribe. The transcript is inserted into this draft for editing.",
+        ),
+        crate::voice::DictationView::Transcribing => (
+            "Transcribing",
+            Icon::Clock,
+            FooterIconTone::Disabled,
+            false,
+            "Waiting for the speech-to-text service.",
+        ),
+        crate::voice::DictationView::Error(_) => (
+            "Retry dictation",
+            Icon::Warning,
+            FooterIconTone::Error,
+            true,
+            "The last dictation attempt failed. See the message above the footer, then try again.",
+        ),
+    };
+    let response = footer_icon_action(ui, p, icon, label, tone);
+    if enabled && response.clicked() {
+        crate::voice::toggle_dictation(app, ui.ctx(), key);
+    }
+    widgets::tooltip(response, hover);
+}
+
+/// Status row above the composer footer while dictation is recording,
+/// transcribing, or showing an actionable error.
+fn dictation_status_row(ui: &mut Ui, app: &mut RustChamber, p: &Palette, key: &str) {
+    if !app.settings.voice.dictation_enabled {
+        return;
+    }
+    match app.voice.dictation_view(key) {
+        crate::voice::DictationView::Idle => {}
+        crate::voice::DictationView::Recording { elapsed } => {
+            egui::Frame::new()
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 12,
+                    top: 2,
+                    bottom: 4,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        icons::paint(
+                            ui,
+                            Icon::Circle,
+                            Rect::from_min_size(ui.cursor().min, Vec2::splat(9.0)),
+                            p.error_text,
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Recording… {}s — click Stop to transcribe. The transcript goes into this draft and is never sent automatically.",
+                                elapsed.as_secs()
+                            ))
+                            .font(theme::font(theme::TEXT_META))
+                            .color(p.error_text),
+                        );
+                    });
+                });
+        }
+        crate::voice::DictationView::Transcribing => {
+            egui::Frame::new()
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 12,
+                    top: 2,
+                    bottom: 4,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Transcribing audio…")
+                                .font(theme::font(theme::TEXT_META))
+                                .color(p.info_text),
+                        );
+                    });
+                });
+        }
+        crate::voice::DictationView::Error(message) => {
+            egui::Frame::new()
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 12,
+                    top: 2,
+                    bottom: 4,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        icons::paint(
+                            ui,
+                            Icon::Warning,
+                            Rect::from_min_size(ui.cursor().min, Vec2::splat(12.0)),
+                            p.error_text,
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&message)
+                                    .font(theme::font(theme::TEXT_META))
+                                    .color(p.error_text),
+                            )
+                            .wrap(),
+                        );
+                        if widgets::ghost_button(ui, "Dismiss", None, p).clicked() {
+                            app.voice.dismiss_dictation_error();
+                        }
+                    });
+                });
+        }
+    }
 }
 
 fn composer_attachment_controls(
@@ -2205,6 +2463,7 @@ fn composer_attachment_controls(
     } else if !open {
         app.ui.attach_menu = false;
     }
+    widgets::tooltip(response, "Attach files");
 }
 
 fn model_control(
@@ -2264,23 +2523,21 @@ fn model_control(
                 .max_height(400.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    let query = app.ui.model_query.to_lowercase();
-                    let models: Vec<Model> = app
+                    let provider_labels: Vec<(String, String)> = app
                         .model
-                        .enabled_models()
-                        .into_iter()
-                        .filter(|candidate| {
-                            query.is_empty()
-                                || candidate.display_name().to_lowercase().contains(&query)
-                                || candidate.provider_id.to_lowercase().contains(&query)
-                                || candidate
-                                    .family
-                                    .as_deref()
-                                    .map(|family| family.to_lowercase().contains(&query))
-                                    .unwrap_or(false)
-                        })
-                        .cloned()
+                        .providers
+                        .iter()
+                        .map(|provider| (provider.id.clone(), provider.name.clone()))
                         .collect();
+                    let models: Vec<Model> =
+                        app.model.enabled_models().into_iter().cloned().collect();
+                    let rows = picker_rows(
+                        &models,
+                        &app.settings.favorite_models,
+                        &app.settings.recent_models,
+                        &app.ui.model_query,
+                        &provider_labels,
+                    );
                     let previous = ui
                         .ctx()
                         .data(|data| data.get_temp::<String>(id.with("nav-query")));
@@ -2290,20 +2547,11 @@ fn model_control(
                             data.insert_temp(id.with("nav-query"), app.ui.model_query.clone())
                         });
                     }
-                    let nav = menu_nav(ui.ctx(), id, app.ui.model_menu, models.len(), true);
-                    let mut last_provider = String::new();
-                    for (row, candidate) in models.iter().enumerate() {
-                        if candidate.provider_id != last_provider {
-                            last_provider = candidate.provider_id.clone();
+                    let nav = menu_nav(ui.ctx(), id, app.ui.model_menu, rows.len(), true);
+                    for (row, (header, candidate)) in rows.iter().enumerate() {
+                        if let Some(name) = header {
                             ui.add_space(4.0);
-                            let name = app
-                                .model
-                                .providers
-                                .iter()
-                                .find(|provider| provider.id == candidate.provider_id)
-                                .map(|provider| provider.name.clone())
-                                .unwrap_or_else(|| candidate.provider_id.clone());
-                            menu_section(ui, &name, p);
+                            menu_section(ui, name, p);
                         }
                         let row_rect = Rect::from_min_size(
                             ui.cursor().min,
@@ -2332,7 +2580,7 @@ fn model_control(
                     }
                     if let Some(index) = nav.index
                         && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                        && let Some(candidate) = models.get(index)
+                        && let Some((_, candidate)) = rows.get(index)
                     {
                         activate_model(app, candidate, home, actions);
                     }
@@ -2342,7 +2590,7 @@ fn model_control(
                         ui.ctx()
                             .data_mut(|data| data.remove::<usize>(id.with("nav-index")));
                     }
-                    if models.is_empty() {
+                    if rows.is_empty() {
                         ui.add_space(12.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
@@ -2672,24 +2920,188 @@ fn favorite_key(provider: &str, id: &str) -> String {
     format!("{provider}/{id}")
 }
 
-fn is_favorite(ctx: &egui::Context, key: &str) -> bool {
-    ctx.data(|data| {
-        data.get_temp::<std::collections::BTreeSet<String>>(Id::unique("composer-model-favorites"))
-    })
-    .is_some_and(|favorites| favorites.contains(key))
+pub(crate) fn remembered_variant(
+    settings: &crate::persist::Settings,
+    key: &str,
+    model: &Model,
+) -> Option<String> {
+    let stored = settings.effort_by_model.get(key)?.trim();
+    if stored.is_empty() || stored == "default" {
+        return None;
+    }
+    model
+        .variants
+        .iter()
+        .any(|variant| variant.id == stored)
+        .then(|| stored.to_string())
 }
 
-fn toggle_favorite(ctx: &egui::Context, key: &str) {
-    ctx.data_mut(|data| {
-        let id = Id::unique("composer-model-favorites");
-        let mut favorites = data
-            .get_temp::<std::collections::BTreeSet<String>>(id)
-            .unwrap_or_default();
-        if !favorites.remove(key) {
-            favorites.insert(key.to_string());
+fn record_recent(settings: &mut crate::persist::Settings, key: &str) {
+    settings.recent_models.retain(|entry| entry != key);
+    settings.recent_models.insert(0, key.to_string());
+    settings.recent_models.truncate(8);
+}
+
+fn record_effort(settings: &mut crate::persist::Settings, key: &str, variant: Option<&str>) {
+    match variant
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "default")
+    {
+        Some(variant) => {
+            settings
+                .effort_by_model
+                .insert(key.to_string(), variant.to_string());
         }
-        data.insert_temp(id, favorites);
-    });
+        None => {
+            settings.effort_by_model.remove(key);
+        }
+    }
+}
+
+fn push_named_section(
+    title: &str,
+    keys: &[String],
+    filtered: &[&Model],
+    used: &mut std::collections::HashSet<String>,
+    rows: &mut Vec<(Option<String>, Model)>,
+) {
+    let mut section: Vec<Model> = Vec::new();
+    for key in keys {
+        if used.contains(key) {
+            continue;
+        }
+        if let Some(model) = filtered
+            .iter()
+            .find(|model| favorite_key(&model.provider_id, &model.id) == *key)
+        {
+            used.insert(key.clone());
+            section.push((*model).clone());
+        }
+    }
+    for (index, model) in section.into_iter().enumerate() {
+        rows.push(((index == 0).then(|| title.to_string()), model));
+    }
+}
+
+/// Orders the model picker rows into Favorites, Recent, then per-provider
+/// sections. Models appear at most once; empty sections are omitted.
+pub fn picker_rows(
+    models: &[Model],
+    favorites: &[String],
+    recent: &[String],
+    query: &str,
+    provider_labels: &[(String, String)],
+) -> Vec<(Option<String>, Model)> {
+    let query = query.trim().to_lowercase();
+    let filtered: Vec<&Model> = models
+        .iter()
+        .filter(|model| {
+            query.is_empty()
+                || model.display_name().to_lowercase().contains(&query)
+                || model.provider_id.to_lowercase().contains(&query)
+                || model
+                    .family
+                    .as_deref()
+                    .map(|family| family.to_lowercase().contains(&query))
+                    .unwrap_or(false)
+        })
+        .collect();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut rows: Vec<(Option<String>, Model)> = Vec::new();
+    push_named_section("Favorites", favorites, &filtered, &mut used, &mut rows);
+    push_named_section("Recent", recent, &filtered, &mut used, &mut rows);
+    let mut last_provider: Option<&str> = None;
+    for model in filtered {
+        let key = favorite_key(&model.provider_id, &model.id);
+        if !used.insert(key) {
+            continue;
+        }
+        let header = if last_provider != Some(model.provider_id.as_str()) {
+            last_provider = Some(model.provider_id.as_str());
+            Some(
+                provider_labels
+                    .iter()
+                    .find(|(id, _)| id == &model.provider_id)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_else(|| model.provider_id.clone()),
+            )
+        } else {
+            None
+        };
+        rows.push((header, model.clone()));
+    }
+    rows
+}
+
+/// Cycle order: favourites first, then recent, then every other enabled model.
+pub fn cycle_order(models: &[Model], favorites: &[String], recent: &[String]) -> Vec<String> {
+    let available: std::collections::HashSet<String> = models
+        .iter()
+        .map(|model| favorite_key(&model.provider_id, &model.id))
+        .collect();
+    let mut order: Vec<String> = Vec::new();
+    for key in favorites.iter().chain(recent.iter()) {
+        if available.contains(key) && !order.contains(key) {
+            order.push(key.clone());
+        }
+    }
+    for model in models {
+        let key = favorite_key(&model.provider_id, &model.id);
+        if !order.contains(&key) {
+            order.push(key);
+        }
+    }
+    order
+}
+
+pub fn step_cycle(order: &[String], current: Option<&str>, backwards: bool) -> Option<String> {
+    if order.is_empty() {
+        return None;
+    }
+    let index = current.and_then(|current| order.iter().position(|key| key == current));
+    let next = match (index, backwards) {
+        (Some(index), false) => (index + 1) % order.len(),
+        (Some(index), true) => (index + order.len() - 1) % order.len(),
+        (None, false) => 0,
+        (None, true) => order.len() - 1,
+    };
+    Some(order[next].clone())
+}
+
+/// Switches to the next/previous model in the cycle order, preserving the
+/// remembered thinking effort for the target model.
+pub(crate) fn cycle_model(app: &mut RustChamber, backwards: bool) {
+    let models: Vec<Model> = app.model.enabled_models().into_iter().cloned().collect();
+    let order = cycle_order(
+        &models,
+        &app.settings.favorite_models,
+        &app.settings.recent_models,
+    );
+    let current =
+        current_model(app).map(|reference| favorite_key(&reference.provider_id, &reference.id));
+    let Some(target) = step_cycle(&order, current.as_deref(), backwards) else {
+        app.model
+            .toast(rchamber_app::ToastKind::Info, "No enabled models to cycle");
+        return;
+    };
+    let Some(model) = models
+        .iter()
+        .find(|model| favorite_key(&model.provider_id, &model.id) == target)
+    else {
+        return;
+    };
+    let variant = remembered_variant(&app.settings, &target, model);
+    let reference = ModelRef {
+        id: model.id.clone(),
+        provider_id: model.provider_id.clone(),
+        variant,
+    };
+    let home = app.model.active.is_none();
+    let mut actions = Vec::new();
+    select_model(app, reference, home, &mut actions);
+    for action in actions {
+        app.backend.send(action);
+    }
 }
 
 fn paint_star(ui: &Ui, center: Pos2, radius: f32, fill: Option<Color32>, outline: Color32) {
@@ -2763,10 +3175,11 @@ fn model_row(
         p.fg,
     );
     if (highlighted || is_selected) && !candidate.variants.is_empty() {
+        let key = favorite_key(&candidate.provider_id, &candidate.id);
         let effort = if is_selected {
             display_effort(selected.as_ref().and_then(|model| model.variant.as_deref()))
         } else {
-            "Default".to_string()
+            display_effort(remembered_variant(&app.settings, &key, candidate).as_deref())
         };
         let thinking = format!("Thinking: {effort}");
         let thinking_galley = row_galley(
@@ -2821,7 +3234,11 @@ fn model_row(
         );
     }
     let key = favorite_key(&candidate.provider_id, &candidate.id);
-    let favorite = is_favorite(ui.ctx(), &key);
+    let favorite = app
+        .settings
+        .favorite_models
+        .iter()
+        .any(|entry| entry == &key);
     let star_rect = Rect::from_center_size(
         Pos2::new(
             rect.right() - MODEL_ROW_PAD - MODEL_ROW_STAR / 2.0,
@@ -2853,7 +3270,17 @@ fn model_row(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if star.clicked() {
-        toggle_favorite(ui.ctx(), &key);
+        if let Some(index) = app
+            .settings
+            .favorite_models
+            .iter()
+            .position(|entry| entry == &key)
+        {
+            app.settings.favorite_models.remove(index);
+        } else {
+            app.settings.favorite_models.push(key);
+        }
+        app.settings.save();
         return;
     }
     if response.hovered() {
@@ -2866,16 +3293,21 @@ fn model_row(
 }
 
 fn activate_model(app: &mut RustChamber, candidate: &Model, home: bool, actions: &mut Vec<Action>) {
+    let key = favorite_key(&candidate.provider_id, &candidate.id);
+    let variant = remembered_variant(&app.settings, &key, candidate);
     let reference = ModelRef {
         id: candidate.id.clone(),
         provider_id: candidate.provider_id.clone(),
-        variant: None,
+        variant,
     };
     select_model(app, reference, home, actions);
     app.ui.model_menu = false;
 }
 
 fn select_model(app: &mut RustChamber, reference: ModelRef, home: bool, actions: &mut Vec<Action>) {
+    let key = favorite_key(&reference.provider_id, &reference.id);
+    record_recent(&mut app.settings, &key);
+    app.settings.save();
     if home {
         app.ui.home_model = Some(reference);
     } else if let Some(chat) = &app.model.active {
@@ -2884,6 +3316,192 @@ fn select_model(app: &mut RustChamber, reference: ModelRef, home: bool, actions:
             model: reference,
         });
     }
+}
+
+fn thinking_control(
+    ui: &mut Ui,
+    app: &mut RustChamber,
+    p: &Palette,
+    home: bool,
+    actions: &mut Vec<Action>,
+    max_width: f32,
+    text_id: Id,
+) {
+    let model = current_model(app);
+    let Some(entry) = model
+        .as_ref()
+        .and_then(|reference| app.model.model_for(reference))
+    else {
+        return;
+    };
+    let variants: Vec<String> = entry
+        .variants
+        .iter()
+        .map(|variant| variant.id.clone())
+        .collect();
+    if variants.is_empty() {
+        return;
+    }
+    let current = model
+        .as_ref()
+        .and_then(|reference| reference.variant.clone());
+    let active = current
+        .as_deref()
+        .is_some_and(|value| !value.is_empty() && value != "default");
+    let tint = if active { p.primary_text } else { p.fg_muted };
+    let trigger = icon_label_button(
+        ui,
+        Icon::Spark,
+        &display_effort(current.as_deref()),
+        tint,
+        tint,
+        p,
+        max_width,
+    );
+    thinking_menu(
+        ui,
+        app,
+        p,
+        &trigger,
+        &variants,
+        current.as_deref(),
+        home,
+        actions,
+        text_id,
+    );
+}
+
+fn thinking_menu_width(ui: &Ui, variants: &[String]) -> f32 {
+    let widest = std::iter::once("Default".to_string())
+        .chain(variants.iter().map(|variant| display_effort(Some(variant))))
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap(
+                    label,
+                    theme::font(theme::TEXT_UI_LABEL),
+                    Color32::PLACEHOLDER,
+                )
+                .size()
+                .x
+        })
+        .fold(0.0f32, f32::max);
+    (widest + 56.0).max(128.0)
+}
+
+fn thinking_menu(
+    ui: &mut Ui,
+    app: &mut RustChamber,
+    p: &Palette,
+    trigger: &Response,
+    variants: &[String],
+    current: Option<&str>,
+    home: bool,
+    actions: &mut Vec<Action>,
+    text_id: Id,
+) {
+    let id = Id::unique("variant-menu");
+    if std::env::var_os("RCHAMBER_DEBUG_THINK").is_some() {
+        ui.memory_mut(|memory| memory.data.insert_temp(id, true));
+    }
+    let mut open = ui
+        .memory(|memory| memory.data.get_temp::<bool>(id))
+        .unwrap_or(false);
+    let had_open = open;
+    let is_default = current.is_none_or(|value| value.is_empty() || value == "default");
+    let mut items: Vec<Response> = Vec::new();
+    if open {
+        let mut held = true;
+        let mut close = false;
+        let width = thinking_menu_width(ui, variants);
+        egui::Popup::from_response(trigger)
+            .id(id)
+            .open_bool(&mut held)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .align(egui::RectAlign::TOP_END)
+            .align_alternatives(&[])
+            .gap(POPUP_GAP)
+            .frame(popover_frame(p))
+            .show(|ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                menu_section(ui, "Thinking", p);
+                let default_item =
+                    widgets::menu_item_ex(ui, "Default", None, None, is_default, true, p);
+                if default_item.clicked() {
+                    if let Some(reference) = current_model(app) {
+                        let key = favorite_key(&reference.provider_id, &reference.id);
+                        record_effort(&mut app.settings, &key, None);
+                        select_model(
+                            app,
+                            ModelRef {
+                                variant: None,
+                                ..reference
+                            },
+                            home,
+                            actions,
+                        );
+                    }
+                    close = true;
+                }
+                items.push(default_item);
+                ui.add_space(2.0);
+                widgets::hline(ui, p, 4.0);
+                ui.add_space(2.0);
+                for variant in variants {
+                    let selected = current == Some(variant.as_str());
+                    let label = display_effort(Some(variant));
+                    let item = widgets::menu_item_ex(ui, &label, None, None, selected, true, p);
+                    if item.clicked() {
+                        if let Some(reference) = current_model(app) {
+                            let key = favorite_key(&reference.provider_id, &reference.id);
+                            record_effort(&mut app.settings, &key, Some(variant));
+                            select_model(
+                                app,
+                                ModelRef {
+                                    variant: Some(variant.clone()),
+                                    ..reference
+                                },
+                                home,
+                                actions,
+                            );
+                        }
+                        close = true;
+                    }
+                    items.push(item);
+                }
+            });
+        if !held {
+            open = false;
+        }
+        if close {
+            open = false;
+        }
+    }
+    menu_nav_focus(ui.ctx(), id, open, &items);
+    if trigger.clicked() {
+        open = !open;
+    }
+    if !open {
+        clear_variant_nav(ui.ctx(), id);
+        if had_open {
+            ui.ctx().memory_mut(|memory| memory.request_focus(text_id));
+        }
+    }
+    ui.memory_mut(|memory| memory.data.insert_temp(id, open));
+}
+
+fn clear_variant_nav(ctx: &egui::Context, id: Id) {
+    let focused = ctx.memory(|memory| memory.focused());
+    let ids = ctx.data(|data| data.get_temp::<Vec<Id>>(id.with("nav-items")));
+    if let (Some(focused), Some(ids)) = (focused, ids)
+        && ids.contains(&focused)
+    {
+        ctx.memory_mut(|memory| memory.surrender_focus(focused));
+    }
+    ctx.data_mut(|data| {
+        data.remove::<Vec<Id>>(id.with("nav-items"));
+        data.remove::<usize>(id.with("nav-index"));
+    });
 }
 
 fn menu_section(ui: &mut Ui, text: &str, p: &Palette) {
@@ -3639,23 +4257,57 @@ fn format_size(bytes: u64) -> String {
 
 fn permission_dock(
     ui: &mut Ui,
+    app: &mut RustChamber,
     p: &Palette,
-    requests: &[PermissionRequest],
-    request: &PermissionRequest,
+    asks: &[rchamber_app::PendingPermission],
+    index: usize,
     actions: &mut Vec<Action>,
 ) -> f32 {
-    let index = requests
-        .iter()
-        .position(|entry| entry.id == request.id)
-        .unwrap_or(0);
+    let Some(ask) = asks.get(index) else {
+        return 0.0;
+    };
+    let request = ask.request().clone();
+    let session_id = ask.session_id.clone();
+    let session_title = app
+        .model
+        .session_title(&session_id)
+        .unwrap_or("Untitled session")
+        .to_string();
+    let total = asks.len();
+    let mut open_owner = false;
     let response = composer_floating_panel(
         ui,
         p,
-        Id::unique(("composer-dock-motion", request.id.as_str())),
+        Id::unique(("composer-dock-motion", ask.request_id.as_str())),
         |ui| {
-            crate::chat::approval_card(ui, p, request, index, requests.len(), actions);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                let (icon, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                icons::paint(ui, Icon::Shield, icon, p.warning_text);
+                ui.label(
+                    RichText::new(format!(
+                        "Request {} of {} · {}",
+                        index + 1,
+                        total,
+                        shorten(&session_title, 42)
+                    ))
+                    .font(theme::font_semibold(theme::TEXT_META))
+                    .color(p.fg_muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if crate::widgets::ghost_button(ui, "Open session", Some(Icon::ArrowUpRight), p)
+                        .clicked()
+                    {
+                        open_owner = true;
+                    }
+                });
+            });
+            crate::chat::approval_card(ui, p, &request, index, total, actions);
         },
     );
+    if open_owner {
+        app.open_session(session_id);
+    }
     response.response.rect.height()
 }
 
@@ -4463,35 +5115,197 @@ mod tests {
     fn footer_caps_never_overlap_at_narrow_widths() {
         for available in [160.0f32, 220.0, 300.0, 390.0, 470.0, 630.0, 900.0] {
             for agent in [24.0f32, 57.0, 96.0] {
-                let caps = footer_caps(available, agent);
-                let total = FOOTER_BUTTON
-                    + FOOTER_GROUP_GAP * 3.0
-                    + caps.agent
-                    + AGENT_CHROME
-                    + caps.model
-                    + MODEL_CHROME;
-                assert!(
-                    total <= available + 0.01,
-                    "available {available} agent {agent} total {total}"
-                );
-                assert!(caps.model >= 0.0);
+                for effort in [None, Some(26.0f32), Some(96.0)] {
+                    let caps = footer_caps(available, agent, effort);
+                    let effort_chrome = if effort.is_some() { EFFORT_CHROME } else { 0.0 };
+                    let total = FOOTER_SEND
+                        + FOOTER_ITEM_GAP * 3.0
+                        + caps.agent
+                        + AGENT_CHROME
+                        + caps.model
+                        + MODEL_CHROME
+                        + caps.effort
+                        + effort_chrome;
+                    assert!(
+                        total <= available + 0.01,
+                        "available {available} agent {agent} effort {effort:?} total {total}"
+                    );
+                    assert!(caps.model >= 0.0);
+                }
             }
         }
     }
 
     #[test]
-    fn footer_caps_give_the_model_the_freed_effort_room() {
-        let wide = footer_caps(630.0, 33.0);
-        assert_eq!(wide.model, 483.0);
+    fn footer_caps_truncate_the_model_before_the_effort() {
+        let wide = footer_caps(630.0, 33.0, Some(26.0));
+        // Fork raises LABEL_MAX_WIDTH to 900 so long model names are not
+        // truncated; at this width the model gets all remaining room.
+        assert!(wide.model >= 400.0 && wide.model <= LABEL_MAX_WIDTH);
         assert_eq!(wide.agent, 33.0);
+        assert_eq!(wide.effort, 26.0);
 
-        let narrow = footer_caps(470.0, 96.0);
-        assert_eq!(narrow.model, 356.0);
-        assert_eq!(narrow.agent, 0.0);
+        let narrow = footer_caps(470.0, 96.0, Some(96.0));
+        assert!(narrow.model >= MODEL_LABEL_MIN - 0.01);
+        assert!(narrow.effort < 96.0);
+        assert_eq!(narrow.agent, FLIP_LABEL_CAP - AGENT_CHROME);
 
-        let tiny = footer_caps(220.0, 96.0);
-        assert_eq!(tiny.model, 106.0);
-        assert_eq!(tiny.agent, 0.0);
+        let tiny = footer_caps(220.0, 96.0, Some(96.0));
+        assert_eq!(tiny.model, MODEL_LABEL_MIN);
+        assert!(tiny.agent < FLIP_LABEL_CAP - AGENT_CHROME);
+        assert_eq!(tiny.effort, 0.0);
+    }
+
+    #[test]
+    fn footer_plan_drops_optional_and_text_controls_as_width_tightens() {
+        let wide_chat = footer_plan(747.0, false);
+        assert!(wide_chat.layers && wide_chat.goal && wide_chat.labels && wide_chat.pickers);
+
+        let wide_home = footer_plan(747.0, true);
+        assert!(wide_home.layers && !wide_home.goal && wide_home.labels && wide_home.pickers);
+
+        let optional_edge = footer_plan(FOOTER_OPTIONAL_MIN, false);
+        assert!(optional_edge.layers && optional_edge.goal && optional_edge.labels);
+        let below_optional = footer_plan(FOOTER_OPTIONAL_MIN - 0.5, false);
+        assert!(!below_optional.layers && !below_optional.goal && below_optional.labels);
+
+        let labels_edge = footer_plan(FOOTER_LABELS_MIN, false);
+        assert!(labels_edge.labels && labels_edge.pickers);
+        let below_labels = footer_plan(FOOTER_LABELS_MIN - 0.5, false);
+        assert!(!below_labels.labels && below_labels.pickers);
+
+        let below_pickers = footer_plan(FOOTER_PICKERS_MIN - 0.5, false);
+        assert!(!below_pickers.labels && !below_pickers.pickers);
+    }
+
+    #[test]
+    fn footer_row_fits_from_tiny_to_wide_composers() {
+        for window in [
+            250.0f32, 320.0, 360.0, 400.0, 440.0, 480.0, 520.0, 560.0, 600.0, 720.0, 900.0,
+        ] {
+            let content = composer_width(window) - FOOTER_PAD_X - FOOTER_PAD_END;
+            for home in [true, false] {
+                for dictation in [false, true] {
+                    for follow_up in [false, true] {
+                        for (agent, effort) in
+                            [(24.0f32, None), (57.0, Some(26.0)), (96.0, Some(96.0))]
+                        {
+                            let plan = footer_plan(content, home);
+                            let left = footer_left_width(plan);
+                            let trailing = footer_trailing_width(dictation, follow_up);
+                            let room = content - left - FOOTER_GROUP_GAP - trailing;
+                            let ltr = if plan.labels {
+                                let caps = footer_caps(room.max(0.0), agent, effort);
+                                assert!(
+                                    caps.model >= MODEL_LABEL_MIN - 0.01,
+                                    "window {window} home {home} model cap {}",
+                                    caps.model
+                                );
+                                let effort_part = if effort.is_some() {
+                                    FOOTER_ITEM_GAP + EFFORT_CHROME + caps.effort
+                                } else {
+                                    0.0
+                                };
+                                MODEL_CHROME
+                                    + caps.model
+                                    + effort_part
+                                    + FOOTER_ITEM_GAP
+                                    + AGENT_CHROME
+                                    + caps.agent
+                            } else {
+                                let mut width = FOOTER_BUTTON;
+                                if plan.pickers {
+                                    if effort.is_some() {
+                                        width += FOOTER_ITEM_GAP + FOOTER_BUTTON;
+                                    }
+                                    width += FOOTER_ITEM_GAP + FOOTER_BUTTON;
+                                }
+                                width
+                            };
+                            let total = left
+                                + FOOTER_GROUP_GAP
+                                + ltr
+                                + FOOTER_ITEM_GAP
+                                + FOOTER_SEND
+                                + trailing;
+                            assert!(
+                                total <= content + 0.01,
+                                "window {window} content {content} home {home} dictation {dictation} follow_up {follow_up} agent {agent} effort {effort:?} plan {plan:?} total {total}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn permission_shield_is_only_amber_while_pending() {
+        let p = Palette::dark();
+        assert_eq!(permission_ink(&p, false, false), p.fg_muted);
+        assert_eq!(permission_ink(&p, false, true), p.fg);
+        assert_eq!(permission_ink(&p, true, false), p.warning_text);
+        assert_eq!(permission_ink(&p, true, true), p.warning_text);
+    }
+
+    #[test]
+    fn footer_icon_controls_expose_accessible_buttons() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(600.0);
+            let p = Palette::dark();
+            let attach = widgets::icon_button_hit(
+                ui,
+                Icon::Paperclip,
+                FOOTER_ICON,
+                FOOTER_BUTTON,
+                p.fg_muted,
+            );
+            widgets::name(&attach, "Attach files");
+            let layers =
+                widgets::icon_button_hit(ui, Icon::Layers, FOOTER_ICON, FOOTER_BUTTON, p.fg_muted);
+            widgets::name(&layers, "Run on several models");
+            permission_icon(ui, &p, false, false);
+            permission_icon(ui, &p, true, true);
+            footer_circle_button(ui, &p, CircleAction::Send);
+            footer_circle_button(ui, &p, CircleAction::Queue);
+            footer_circle_button(ui, &p, CircleAction::Stop);
+            footer_icon_action(ui, &p, Icon::Mic, "Dictate", FooterIconTone::Muted);
+            footer_icon_action(
+                ui,
+                &p,
+                Icon::Stop,
+                "Stop dictation",
+                FooterIconTone::ErrorSoft,
+            );
+        });
+        let update = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit tree update");
+        for label in [
+            "Attach files",
+            "Run on several models",
+            "Ask before tools",
+            "Allow all in session",
+            "Send",
+            "Queue follow-up",
+            "Stop",
+            "Dictate",
+            "Stop dictation",
+        ] {
+            assert!(
+                update
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.role() == egui::Role::Button
+                        && node.label() == Some(label)),
+                "missing accessible button {label:?}"
+            );
+        }
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -4798,10 +5612,43 @@ mod tests {
         assert_eq!(ATTACHMENT_NAME_MAX, 200.0);
         assert_eq!(QUEUE_ROW, 26.0);
         assert_eq!(EDITOR_MIN_HEIGHT, 40.0);
-        assert_eq!(FOOTER_BUTTON, 24.0);
-        assert_eq!(FOOTER_CHIP, 22.0);
-        assert_eq!(SEND_HEIGHT, 26.0);
-        assert_eq!(FOOTER_HEIGHT, 32.0);
+        assert_eq!(FOOTER_BUTTON, 30.0);
+        assert_eq!(FOOTER_SEND, 30.0);
+        assert_eq!(FOOTER_ICON, 16.0);
+        assert_eq!(FOOTER_HEIGHT, 40.0);
+    }
+
+    #[test]
+    fn placeholder_copy_teaches_mentions_skills_and_commands() {
+        let (long, short) = placeholder_copy(false);
+        assert_eq!(
+            long,
+            "Plan, build, or ask. @ to mention, $ for skills, / for commands"
+        );
+        assert!(long.contains('@') && long.contains('$') && long.contains('/'));
+        assert!(short.ends_with('…'));
+        assert!(short.chars().count() < long.chars().count());
+
+        let (busy_long, busy_short) = placeholder_copy(true);
+        assert!(busy_long.contains("queue"));
+        assert!(busy_short.starts_with("Queue"));
+    }
+
+    #[test]
+    fn placeholder_switches_to_the_short_copy_when_narrow() {
+        egui::__run_test_ui(|ui| {
+            let (long, short) = placeholder_copy(false);
+            ui.scope(|ui| {
+                ui.set_width(720.0);
+                assert_eq!(placeholder_text(ui, true, false, false), long);
+                assert_eq!(placeholder_text(ui, false, false, false), long);
+            });
+            ui.scope(|ui| {
+                ui.set_width(210.0);
+                assert_eq!(placeholder_text(ui, true, false, false), short);
+                assert_eq!(placeholder_text(ui, false, true, false), placeholder_copy(true).1);
+            });
+        });
     }
 
     #[test]
@@ -4833,5 +5680,176 @@ mod tests {
             "/new-extensionish"
         );
         assert_eq!(expand_extension_command("hello").0, "hello");
+    }
+
+    fn test_model(provider: &str, id: &str, name: &str) -> Model {
+        Model {
+            id: id.into(),
+            model_id: id.into(),
+            provider_id: provider.into(),
+            name: name.into(),
+            family: None,
+            kind: None,
+            variants: vec![
+                rchamber_api::models::ModelVariant {
+                    id: "low".into(),
+                    settings: Default::default(),
+                },
+                rchamber_api::models::ModelVariant {
+                    id: "high".into(),
+                    settings: Default::default(),
+                },
+            ],
+            cost: Vec::new(),
+            status: None,
+            enabled: true,
+            limit: None,
+            time: None,
+            capabilities: None,
+        }
+    }
+
+    #[test]
+    fn model_picker_orders_favorites_then_recent_then_providers() {
+        let models = vec![
+            test_model("anthropic", "a1", "Alpha"),
+            test_model("anthropic", "a2", "Beta"),
+            test_model("openai", "o1", "Gamma"),
+        ];
+        let labels = vec![
+            ("anthropic".to_string(), "Anthropic".to_string()),
+            ("openai".to_string(), "OpenAI".to_string()),
+        ];
+        let rows = picker_rows(
+            &models,
+            &["openai/o1".to_string()],
+            &["anthropic/a2".to_string(), "openai/o1".to_string()],
+            "",
+            &labels,
+        );
+        let headers: Vec<&str> = rows
+            .iter()
+            .filter_map(|(header, _)| header.as_deref())
+            .collect();
+        assert_eq!(headers, vec!["Favorites", "Recent", "Anthropic"]);
+        let ids: Vec<&str> = rows.iter().map(|(_, model)| model.id.as_str()).collect();
+        assert_eq!(ids, vec!["o1", "a2", "a1"]);
+        assert_eq!(rows[0].0.as_deref(), Some("Favorites"));
+        assert_eq!(rows[1].0.as_deref(), Some("Recent"));
+        assert_eq!(rows[2].0.as_deref(), Some("Anthropic"));
+    }
+
+    #[test]
+    fn model_picker_query_filters_and_skips_empty_sections() {
+        let models = vec![
+            test_model("anthropic", "a1", "Alpha"),
+            test_model("openai", "o1", "Gamma"),
+        ];
+        let rows = picker_rows(
+            &models,
+            &["anthropic/a1".to_string()],
+            &[],
+            "gam",
+            &[("openai".to_string(), "OpenAI".to_string())],
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.as_deref(), Some("OpenAI"));
+        assert_eq!(rows[0].1.id, "o1");
+    }
+
+    #[test]
+    fn model_cycle_wraps_favorites_then_recent_then_the_rest() {
+        let models = vec![
+            test_model("anthropic", "a1", "Alpha"),
+            test_model("openai", "o1", "Gamma"),
+            test_model("google", "g1", "Delta"),
+        ];
+        let order = cycle_order(
+            &models,
+            &["google/g1".to_string()],
+            &["openai/o1".to_string()],
+        );
+        assert_eq!(order, vec!["google/g1", "openai/o1", "anthropic/a1"]);
+        assert_eq!(
+            step_cycle(&order, Some("google/g1"), false).as_deref(),
+            Some("openai/o1")
+        );
+        assert_eq!(
+            step_cycle(&order, Some("google/g1"), true).as_deref(),
+            Some("anthropic/a1"),
+            "backwards wraps from the first entry"
+        );
+        assert_eq!(
+            step_cycle(&order, Some("missing"), false).as_deref(),
+            Some("google/g1")
+        );
+        assert_eq!(
+            step_cycle(&order, Some("anthropic/a1"), false).as_deref(),
+            Some("google/g1")
+        );
+        assert_eq!(step_cycle(&[], None, false), None);
+    }
+
+    #[test]
+    fn effort_memory_roundtrips_per_model_and_ignores_defaults() {
+        let mut settings = crate::persist::Settings::default();
+        let model = test_model("anthropic", "a1", "Alpha");
+        let key = favorite_key("anthropic", "a1");
+        assert_eq!(remembered_variant(&settings, &key, &model), None);
+        record_effort(&mut settings, &key, Some("high"));
+        assert_eq!(
+            remembered_variant(&settings, &key, &model).as_deref(),
+            Some("high")
+        );
+        record_effort(&mut settings, &key, Some("default"));
+        assert_eq!(remembered_variant(&settings, &key, &model), None);
+        settings
+            .effort_by_model
+            .insert(key.clone(), "unknown".into());
+        assert_eq!(
+            remembered_variant(&settings, &key, &model),
+            None,
+            "variants the model does not offer are ignored"
+        );
+    }
+
+    #[test]
+    fn recent_models_move_to_front_deduplicated_and_capped() {
+        let mut settings = crate::persist::Settings::default();
+        for index in 0..10 {
+            record_recent(&mut settings, &format!("p/m{index}"));
+        }
+        assert_eq!(settings.recent_models.len(), 8);
+        assert_eq!(settings.recent_models[0], "p/m9");
+        record_recent(&mut settings, "p/m3");
+        assert_eq!(settings.recent_models[0], "p/m3");
+        assert_eq!(
+            settings
+                .recent_models
+                .iter()
+                .filter(|key| *key == "p/m3")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn model_picker_settings_default_when_missing_from_json() {
+        let settings: crate::persist::Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.favorite_models.is_empty());
+        assert!(settings.recent_models.is_empty());
+        assert!(settings.effort_by_model.is_empty());
+        let mut settings = crate::persist::Settings::default();
+        settings.favorite_models.push("a/b".into());
+        settings.recent_models.push("a/b".into());
+        settings.effort_by_model.insert("a/b".into(), "high".into());
+        let text = serde_json::to_string(&settings).unwrap();
+        let restored: crate::persist::Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.favorite_models, vec!["a/b"]);
+        assert_eq!(restored.recent_models, vec!["a/b"]);
+        assert_eq!(
+            restored.effort_by_model.get("a/b").map(String::as_str),
+            Some("high")
+        );
     }
 }

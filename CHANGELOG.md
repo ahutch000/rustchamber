@@ -1,5 +1,85 @@
 # Changelog
 
+## 0.5.0 - 2026-12-27
+
+- **First run:** a fresh profile opens a skippable onboarding sheet over Home. Welcome offers
+  a local setup checklist (live OpenCode 2.x detection driven by backend events, a 2 s
+  ticker only while visible, OS-aware install command with copy feedback, installation guide
+  link, and a validated custom binary picker) or a server step with saved connections, URL
+  validation, optional keychain-backed password, six-state connection test banners, SSH
+  machine setup, and Connect gating. Ready opens the Add-project dialog or starts the tour;
+  Skip leaves a persistent **Get started** chip until a project exists. Settings store the
+  first-run progress fields with defaults, and upgraded profiles with projects or saved
+  connections are inferred as onboarded without showing the sheet or automatic tour.
+- **Boot outcome and recovery:** the backend now resolves a typed boot outcome (local,
+  saved HTTP endpoint, or SSH with a probe status and CLI detection) and emits it as an
+  event; `ResolveBoot` re-probes, reconnects, coalesces repeated requests, and updates the
+  outcome. New `rchamber-api` probe classification covers ok/latency, auth, update
+  recommended, incompatible, wrong service, and unreachable against local mock servers.
+  Failed boots show a Recovery card with the variant-specific copy, redacted scheme/host/port
+  display, Retry, target-switch, settings, guide, and redacted Copy details actions; the
+  generic failure message remains for unexpected disconnects.
+- **Product tour and modal primitive:** a reusable modal/focus-trap primitive backs the
+  onboarding sheet and a six-slide painted product tour (models hidden when the catalog is
+  empty, saved-server empty state, bold/placeholder parser, arrow/dot/Continue/Esc keyboard
+  paths, focus restore, reduced-motion-gated entry, single-column narrow layout). The tour
+  runs once after onboarding when no project exists and the connection is Ready, closes when
+  the first project appears, and replays from **Settings → About → Take the tour** or the
+  palette's **Replay tour** command. `RCHAMBER_CONFIG_DIR` now relocates settings, drafts,
+  workspace, connections, and secret-reference files consistently.
+- **Daily flow:** local FTS5 message search index with background sync, rebuild/clear
+  controls and palette scopes (titles + messages, titles only, my messages, agent replies,
+  reasoning); find-in-files content search from the palette with hidden/ignored toggles;
+  unread flags and mark-all-as-read, pinned lists, an Overview page with bulk-cleanup
+  preview; a cross-session pending-permission dock (deny with reason, Always allow pattern
+  confirmation), message timeline with fork and staged revert, Markdown session export,
+  and model favourites/recent/effort memory; reviewed-file tracking, find-in-changes and a
+  branch diff scope; terminal selection to chat, dev-server URL detection, shell picker and
+  login shell; file tree create/rename/delete/copy/show-gitignored, Markdown outline and
+  attach; settings quick cards with descriptor search, Copy diagnostics with log redaction,
+  and per-event notification toggles with safe templates.
+- **Git safety, identity and GitHub:** a network-operation journal that marks interrupted
+  push/pull/fetch outcomes and reconciles with "Check again" without auto-retry, Sync and
+  Publish dialogs with ahead/behind counts, a dirty-switch guard for every checkout, AI
+  commit drafting from the staged diff with insertable highlights and heuristic fallback,
+  gitmoji picker, stash list/apply/pop/drop, conflict workbench with Resolve with AI,
+  update-branch merge/rebase with auto-stash, history actions, repo-local identity profiles
+  with commit-signing toggle, a credential helper with keychain PAT, GitHub PR status card,
+  attach failed checks/review comments, and create pull request.
+- **Worktrees and parallel runs:** worktree create/list/remove/archive/restore with
+  sibling-folder default, per-project setup/teardown commands with redacted audit, moving
+  or creating sessions in worktrees grouped under their project; "Run on several models"
+  with run-group metadata, overview cards with Keep this, optional worktree per run, and an
+  explicit fused result from a chosen judge model.
+- **Walkthroughs:** AI-ordered chapters and stops over the current diff with strict schema
+  validation, content-addressed cache, painted hunk previews, reviewed progress shared with
+  the diff view, stale-step detection and Markdown export.
+- **Scheduled tasks and goals:** daily/weekly/once/cron tasks in `scheduled.json`, a
+  leader-leased backend scheduler that runs only while RustChamber is open, Run now,
+  existing-session dispatch through the inbox, loop files with SHA-256 approval,
+  check-command gate and worktree per run; per-session goals with token budget and a
+  scripted evaluator loop, plus goals on scheduled tasks and queued messages.
+- **Usage, costs and leads:** local grow-only usage roll-up (`usage.sqlite`), a real
+  Usage & Stats page with ranges, daily bars, model breakdown, efficiency metrics and CSV
+  export, cost warning thresholds, opt-in provider quota cards, and lead-lite sessions with
+  a brief editor, local digest strip, visible replies and reversible child-session handoff.
+- **Integrations, trust and platform:** a curated remote MCP catalog with a read-only
+  Integrations page, consent-sheet install/uninstall/restore with backups and audit, a
+  project config trust store; enterprise `policy.json` gating; VS Code-style theme import;
+  `rchamber://connect` confirm sheet; a Quick Chat always-on-top viewport, Quake drop-down
+  shortcut, dictation through an OpenAI-compatible STT endpoint and read-aloud through the
+  system voice or an HTTP TTS endpoint; XLSX cell-level diff, a CSV/TSV table viewer and
+  submodule pointer summaries. See `docs/features/` for the first-run, platform and
+  voice/quick-chat guides.
+- **Interface polish:** first-run and tour now sit on a frosted, blurred backdrop with a
+  large editorial tour card and six painted preview scenes; the Welcome step no longer
+  scrolls. The composer footer is a single slim icon row (attach, permissions, optional
+  multi-run/goal/dictation actions, model, effort, agent, round send/stop). Panel tabs use
+  a deterministic no-scroll strip that shrinks labels, folds extra tabs into an overflow
+  menu, and keeps terminal header actions in a menu. The Git panel loads snapshots on a
+  worker thread, avoids refresh churn on reopen and uses uniform 16px side padding across
+  sections, with the Worktrees section reflowed for narrow panels.
+
 ## 0.4.0 - 2026-12-26
 
 - **Native diff workbench:** the Changes surface now loads worktree and index diffs

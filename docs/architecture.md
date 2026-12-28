@@ -40,7 +40,24 @@ Dependencies point downward: `rchamber` depends on `rchamber-ui`; the UI depends
 
 The active connection is one of three shapes: the implicit managed local server, a saved
 HTTP endpoint, or a saved SSH target. `Action::ConnectServer` selects one and persists it as
-the last active connection; the next launch uses the same entry.
+the last active connection; the next launch uses the same entry. `Action::ConnectDraft`
+saves or updates a connection, activates it, and reconnects in one step, while
+`Action::ResolveBoot { target }` re-probes or re-launches the local, saved-endpoint, or SSH
+target and emits a fresh typed `BootOutcome` (`local` or connection id, probe status, CLI
+detection, server version, or a missing-connection marker). Repeated `ResolveBoot` requests
+for the target that just finished are coalesced, and the model ignores a duplicate request
+while the same target is already pending. Saved endpoints are probed with the same
+`/api/info` → `/global/health` fallback and Basic auth as the client before launch; SSH
+targets use the real tunnel launch result instead of a synthetic latency probe.
+
+The onboarding sheet and product tour are driven by `first_run` and `tour` state plus the
+boot outcome, never by UI-side I/O. A fresh profile opens the sheet with stage persistence
+(`onboarding_last_step`), existing profiles without first-run keys are migrated to
+onboarded when workspace projects, saved connections, or legacy endpoint/workspace values
+exist, and failed boots render the Home Recovery card with redacted host display
+(scheme + host + port only). Both overlays use `overlay::Modal` for the scrim, AccessKit
+dialog name, initial focus, trapped tab order, Escape/backdrop results, motion-gated entry,
+and focus restoration.
 
 For the managed server, the backend looks for the `opencode` binary in `PATH` and in common
 install locations, then starts:
@@ -194,6 +211,23 @@ drafts gate covers both `drafts.json` and `workspace.new_session_drafts`: withou
 fingerprints the live target state with each cached preview and rebuilds the plan against the
 current state immediately before applying, so a preview that survived closing Settings can
 never write a stale merge snapshot.
+
+Usage, quotas and leads keep their own local files in the same config folder, never sealed
+by the vault and never included in export bundles:
+
+- `usage.sqlite` is a grow-only daily roll-up (`usage_daily` keyed by local day, server,
+  project, provider, model and variant, plus `usage_sessions`, `usage_session_days`
+  baselines and `usage_projects` cursors). The backend worker reads sessions in bounded
+  batches and folds assistant message metadata in on a blocking thread; nothing touches
+  SQLite on the UI thread. Re-syncing is idempotent and deleting a session never changes
+  existing totals. Delete `usage.sqlite` (or use Reset usage history) to rebuild from the
+  sessions that still exist on the server.
+- `quota_cache.json` stores last-known provider quota windows. Endpoints are only contacted
+  for providers switched on in Settings -> Usage, and tokens are read from the provider's own
+  local sign-in, never logged or cached.
+- `leads.json` stores lead briefs, child-session handoffs and declined digest suggestions.
+  Lead briefs are not injected into model context; digest replies are sent as ordinary
+  visible user messages.
 
 The headless CLI commands `rchamber import` and `rchamber export` call `cli_import` and
 `cli_export` in the same module. They load the local settings, workspace, connections, and

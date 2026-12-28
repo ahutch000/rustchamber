@@ -12,6 +12,47 @@ mod args;
 mod instance;
 mod platform;
 
+/// Tees formatted log lines to stderr and to the bounded in-process buffer
+/// that feeds "Copy diagnostics" in Settings → About.
+struct DiagnosticsLogWriter;
+
+struct DiagnosticsLineWriter {
+    pending: Vec<u8>,
+}
+
+impl std::io::Write for DiagnosticsLineWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), buf);
+        self.pending.extend_from_slice(buf);
+        while let Some(position) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=position).collect();
+            let text = String::from_utf8_lossy(&line);
+            rchamber_ui::diagnostics::push_log_line(&text);
+        }
+        // Bound a pathological write without a newline.
+        if self.pending.len() > 16 * 1024 {
+            let text = String::from_utf8_lossy(&self.pending).to_string();
+            rchamber_ui::diagnostics::push_log_line(&text);
+            self.pending.clear();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut std::io::stderr())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DiagnosticsLogWriter {
+    type Writer = DiagnosticsLineWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        DiagnosticsLineWriter {
+            pending: Vec::new(),
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     rchamber_ui::perf::mark_process_start();
     let raw_args: Vec<String> = std::env::args().collect();
@@ -26,7 +67,8 @@ fn main() -> eframe::Result<()> {
             | Command::ExtCheck(_)
             | Command::Import(_)
             | Command::Export(_)
-            | Command::Audit(_))
+            | Command::Audit(_)
+            | Command::CredentialHelper(_))
     );
     if cli {
         #[cfg(windows)]
@@ -69,6 +111,15 @@ fn main() -> eframe::Result<()> {
             }
             return Ok(());
         }
+        Ok(Command::CredentialHelper(action)) => {
+            // Headless: Git invokes this as a credential helper. The token is
+            // read from or written to the OS keychain and never logged.
+            let code = run_credential_helper_cli(&action);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
         Ok(Command::Launch(launch)) => launch,
         Err(error) => {
             eprintln!("{error}");
@@ -84,6 +135,7 @@ fn main() -> eframe::Result<()> {
         }))
         .with_target(false)
         .compact()
+        .with_writer(DiagnosticsLogWriter)
         .init();
 
     let screenshot = std::env::var_os("RCHAMBER_SCREENSHOT").is_some();
@@ -114,6 +166,12 @@ fn main() -> eframe::Result<()> {
     }
     for link in launch.links_with_session() {
         rchamber_ui::os_integration::enqueue_link(link);
+    }
+    if launch.quick_chat {
+        rchamber_ui::os_integration::request_quick_chat();
+    }
+    if launch.quake {
+        rchamber_ui::os_integration::request_quake_toggle();
     }
 
     platform::apply_scale_override();
@@ -157,6 +215,26 @@ fn main() -> eframe::Result<()> {
     // this process.
     drop(instance_server);
     result
+}
+
+fn run_credential_helper_cli(action: &str) -> i32 {
+    use std::io::{Read, Write};
+    let mut input = String::new();
+    let _ = std::io::stdin().lock().read_to_string(&mut input);
+    let store = rchamber_app::vault::keychain_store();
+    let (code, stdout, stderr) =
+        rchamber_app::github::run_credential_helper(&[action.to_string()], &input, store);
+    if !stdout.is_empty() {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(stdout.as_bytes());
+        let _ = out.flush();
+    }
+    if !stderr.is_empty() {
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(stderr.as_bytes());
+        let _ = err.write_all(b"\n");
+    }
+    code
 }
 
 fn run_ext_check(path: &str) {

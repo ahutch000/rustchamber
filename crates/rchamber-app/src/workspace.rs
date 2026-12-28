@@ -4,7 +4,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const WORKSPACE_VERSION: u32 = 3;
+pub const WORKSPACE_VERSION: u32 = 5;
+
+/// Shared key format for reviewed files: one set per workspace root and scope
+/// fingerprint, so switching scope or workspace starts from an empty set and
+/// the same key can be reused by future walkthrough progress.
+pub fn reviewed_key(workspace: &str, scope_fingerprint: &str) -> String {
+    format!("v1:{}:{workspace}:{scope_fingerprint}", workspace.len())
+}
 
 fn default_version() -> u32 {
     WORKSPACE_VERSION
@@ -77,6 +84,70 @@ pub struct SessionFolder {
     pub collapsed: bool,
 }
 
+/// A user-named list of pinned sessions shown above projects in the sidebar.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinnedList {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+}
+
+/// A Git worktree created through RustChamber and shown under its project.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WorktreeRecord {
+    pub id: String,
+    pub project_id: String,
+    /// Repository root the checkout belongs to.
+    pub repo: String,
+    pub name: String,
+    pub path: String,
+    pub branch: String,
+    #[serde(default)]
+    pub base: Option<String>,
+    /// True when RustChamber created `branch`; false when checking out an
+    /// existing branch.
+    #[serde(default)]
+    pub created_branch: bool,
+    pub created_at: f64,
+}
+
+/// An archived worktree. The checkout folder was removed but the branch and
+/// saved commit let the user restore it later.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ArchivedWorktree {
+    pub id: String,
+    pub project_id: String,
+    pub repo: String,
+    pub name: String,
+    pub path: String,
+    pub branch: String,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+    pub archived_at: f64,
+    /// True when uncommitted changes were discarded with explicit confirmation.
+    #[serde(default)]
+    pub discarded_changes: bool,
+}
+
+/// Per-project setup and teardown commands run in a terminal tab when a
+/// worktree is created or archived.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectCommands {
+    #[serde(default)]
+    pub setup: Vec<String>,
+    #[serde(default)]
+    pub teardown: Vec<String>,
+}
+
+impl ProjectCommands {
+    pub fn is_empty(&self) -> bool {
+        self.setup.is_empty() && self.teardown.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspaceStore {
     #[serde(default = "default_version")]
@@ -101,6 +172,29 @@ pub struct WorkspaceStore {
     pub hidden_sections: Vec<String>,
     #[serde(default)]
     pub display: DisplayPrefs,
+    /// Sessions explicitly marked unread by the user. Cleared when a session
+    /// is opened or marked read, and persisted across restarts.
+    #[serde(default)]
+    pub unread_sessions: HashSet<String>,
+    /// Pinned session lists in display order.
+    #[serde(default)]
+    pub pinned_lists: Vec<PinnedList>,
+    /// Reviewed file paths keyed by [`reviewed_key`], stored sorted for
+    /// deterministic files on disk.
+    #[serde(default)]
+    pub reviewed_files: std::collections::BTreeMap<String, Vec<String>>,
+    /// Git identity profile id assigned to each repository root path.
+    #[serde(default)]
+    pub git_identities: std::collections::BTreeMap<String, String>,
+    /// Registered worktrees in creation order.
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeRecord>,
+    /// Archived worktrees that can be restored from their branch or commit.
+    #[serde(default)]
+    pub archived_worktrees: Vec<ArchivedWorktree>,
+    /// Per-project setup/teardown commands keyed by project id.
+    #[serde(default)]
+    pub project_commands: HashMap<String, ProjectCommands>,
 }
 
 impl Default for WorkspaceStore {
@@ -117,19 +211,49 @@ impl Default for WorkspaceStore {
             collapsed_sections: HashSet::new(),
             hidden_sections: Vec::new(),
             display: DisplayPrefs::default(),
+            unread_sessions: HashSet::new(),
+            pinned_lists: Vec::new(),
+            reviewed_files: std::collections::BTreeMap::new(),
+            git_identities: std::collections::BTreeMap::new(),
+            worktrees: Vec::new(),
+            archived_worktrees: Vec::new(),
+            project_commands: HashMap::new(),
         }
     }
 }
 
 impl WorkspaceStore {
-    pub fn path() -> Option<PathBuf> {
+    /// Returns the assigned Git identity profile id for a repository root.
+    pub fn git_identity_for(&self, root: &str) -> Option<&str> {
+        self.git_identities.get(root).map(String::as_str)
+    }
+
+    pub fn set_git_identity(&mut self, root: &str, profile_id: Option<&str>) {
+        match profile_id.filter(|value| !value.trim().is_empty()) {
+            Some(id) => {
+                self.git_identities.insert(root.to_string(), id.to_string());
+            }
+            None => {
+                self.git_identities.remove(root);
+            }
+        }
+    }
+
+    fn config_dir() -> Option<PathBuf> {
+        if let Some(dir) = std::env::var_os("RCHAMBER_CONFIG_DIR").filter(|value| !value.is_empty())
+        {
+            return Some(PathBuf::from(dir));
+        }
         let base = directories::BaseDirs::new()?;
-        Some(base.config_dir().join("rustchamber").join("workspace.json"))
+        Some(base.config_dir().join("rustchamber"))
+    }
+
+    pub fn path() -> Option<PathBuf> {
+        Some(Self::config_dir()?.join("workspace.json"))
     }
 
     pub fn chats_directory() -> Option<PathBuf> {
-        let base = directories::BaseDirs::new()?;
-        let path = base.config_dir().join("rustchamber").join("chats");
+        let path = Self::config_dir()?.join("chats");
         std::fs::create_dir_all(&path).ok()?;
         Some(path)
     }
@@ -601,6 +725,66 @@ impl WorkspaceStore {
         projects
     }
 
+    pub fn is_reviewed(&self, key: &str, path: &str) -> bool {
+        self.reviewed_files.get(key).is_some_and(|paths| {
+            paths
+                .binary_search_by(|probe| probe.as_str().cmp(path))
+                .is_ok()
+        })
+    }
+
+    pub fn reviewed_paths(&self, key: &str) -> &[String] {
+        self.reviewed_files
+            .get(key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn set_reviewed(&mut self, key: &str, path: &str, reviewed: bool) {
+        let paths = self.reviewed_files.entry(key.to_string()).or_default();
+        let existing = paths.binary_search_by(|probe| probe.as_str().cmp(path));
+        match (reviewed, existing) {
+            (true, Err(index)) => paths.insert(index, path.to_string()),
+            (false, Ok(index)) => {
+                paths.remove(index);
+            }
+            _ => return,
+        }
+        if paths.is_empty() {
+            self.reviewed_files.remove(key);
+        }
+    }
+
+    /// Replaces the reviewed set for `key`, keeping it sorted and removing the
+    /// entry when empty.
+    pub fn replace_reviewed(&mut self, key: &str, paths: impl IntoIterator<Item = String>) {
+        let mut next: Vec<String> = paths.into_iter().collect();
+        next.sort();
+        next.dedup();
+        if next.is_empty() {
+            self.reviewed_files.remove(key);
+        } else {
+            self.reviewed_files.insert(key.to_string(), next);
+        }
+    }
+
+    /// Drops reviewed paths that are no longer part of the scope, keeping the
+    /// persisted sets bounded as files change.
+    pub fn retain_reviewed(&mut self, key: &str, present: &HashSet<String>) -> bool {
+        let Some(paths) = self.reviewed_files.get_mut(key) else {
+            return false;
+        };
+        let before = paths.len();
+        paths.retain(|path| present.contains(path));
+        if paths.len() != before {
+            if paths.is_empty() {
+                self.reviewed_files.remove(key);
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn mark_active_project(&mut self, id: &str) {
         self.active_project_id = Some(id.to_string());
     }
@@ -623,7 +807,311 @@ impl WorkspaceStore {
             return Some(project);
         }
         let directory = session.directory()?;
-        self.project_for_directory(directory)
+        if let Some(project) = self.project_for_directory(directory) {
+            return Some(project);
+        }
+        let project_id = self.project_for_worktree_path(directory)?;
+        self.projects
+            .iter()
+            .find(|project| project.id == project_id)
+    }
+
+    // ----- Worktree registry -------------------------------------------------
+
+    pub fn worktrees_for_project(&self, project_id: &str) -> Vec<&WorktreeRecord> {
+        self.worktrees
+            .iter()
+            .filter(|worktree| worktree.project_id == project_id)
+            .collect()
+    }
+
+    pub fn worktrees_for_repo(&self, repo: &str) -> Vec<&WorktreeRecord> {
+        self.worktrees
+            .iter()
+            .filter(|worktree| paths_match(&worktree.repo, repo))
+            .collect()
+    }
+
+    pub fn worktree_for_path(&self, path: &str) -> Option<&WorktreeRecord> {
+        self.worktrees
+            .iter()
+            .find(|worktree| paths_match(&worktree.path, path))
+    }
+
+    pub fn project_for_worktree_path(&self, path: &str) -> Option<&str> {
+        self.worktrees
+            .iter()
+            .find(|worktree| paths_match(&worktree.path, path))
+            .map(|worktree| worktree.project_id.as_str())
+    }
+
+    /// Adds or replaces a worktree registry record, returning its id.
+    pub fn register_worktree(&mut self, mut record: WorktreeRecord) -> String {
+        if record.id.trim().is_empty() {
+            let stamp = now_ms() as u64;
+            let mut seq = 0u64;
+            record.id = loop {
+                let candidate = format!("wt:{stamp}:{seq}");
+                if !self.worktrees.iter().any(|entry| entry.id == candidate)
+                    && !self
+                        .archived_worktrees
+                        .iter()
+                        .any(|entry| entry.id == candidate)
+                {
+                    break candidate;
+                }
+                seq += 1;
+            };
+        }
+        if let Some(existing) = self
+            .worktrees
+            .iter_mut()
+            .find(|entry| entry.id == record.id || paths_match(&entry.path, &record.path))
+        {
+            *existing = record;
+            return existing.id.clone();
+        }
+        let id = record.id.clone();
+        self.worktrees.push(record);
+        id
+    }
+
+    pub fn remove_worktree(&mut self, id: &str) -> Option<WorktreeRecord> {
+        let index = self
+            .worktrees
+            .iter()
+            .position(|worktree| worktree.id == id)?;
+        Some(self.worktrees.remove(index))
+    }
+
+    pub fn archived_worktrees_for_project(&self, project_id: &str) -> Vec<&ArchivedWorktree> {
+        self.archived_worktrees
+            .iter()
+            .filter(|worktree| worktree.project_id == project_id)
+            .collect()
+    }
+
+    /// Moves a registered worktree into the archive list and returns the
+    /// removed registry record.
+    pub fn archive_worktree(
+        &mut self,
+        id: &str,
+        head_sha: Option<String>,
+        session_ids: Vec<String>,
+        archived_at: f64,
+        discarded_changes: bool,
+    ) -> Option<ArchivedWorktree> {
+        let record = self.remove_worktree(id)?;
+        let archived = ArchivedWorktree {
+            id: record.id.clone(),
+            project_id: record.project_id.clone(),
+            repo: record.repo.clone(),
+            name: record.name.clone(),
+            path: record.path.clone(),
+            branch: record.branch.clone(),
+            head_sha,
+            session_ids,
+            archived_at,
+            discarded_changes,
+        };
+        self.archived_worktrees
+            .retain(|entry| !paths_match(&entry.path, &archived.path));
+        self.archived_worktrees.push(archived.clone());
+        Some(archived)
+    }
+
+    /// Removes an archive record (used after a successful restore).
+    pub fn take_archived_worktree(&mut self, id: &str) -> Option<ArchivedWorktree> {
+        let index = self
+            .archived_worktrees
+            .iter()
+            .position(|entry| entry.id == id)?;
+        Some(self.archived_worktrees.remove(index))
+    }
+
+    pub fn drop_archived_worktree(&mut self, id: &str) -> bool {
+        let before = self.archived_worktrees.len();
+        self.archived_worktrees.retain(|entry| entry.id != id);
+        self.archived_worktrees.len() != before
+    }
+
+    /// Setup/teardown commands for a project, empty when none are configured.
+    pub fn project_commands(&self, project_id: &str) -> ProjectCommands {
+        self.project_commands
+            .get(project_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Stores normalized command lists (trimmed, blanks dropped, duplicates
+    /// removed while keeping order). Empty lists remove the entry.
+    pub fn set_project_commands(&mut self, project_id: &str, commands: ProjectCommands) {
+        let normalize = |lines: Vec<String>| {
+            let mut output: Vec<String> = Vec::new();
+            for line in lines {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && !output.iter().any(|existing| existing == trimmed) {
+                    output.push(trimmed.to_string());
+                }
+            }
+            output
+        };
+        let setup = normalize(commands.setup);
+        let teardown = normalize(commands.teardown);
+        if setup.is_empty() && teardown.is_empty() {
+            self.project_commands.remove(project_id);
+        } else {
+            self.project_commands
+                .insert(project_id.to_string(), ProjectCommands { setup, teardown });
+        }
+    }
+
+    // ----- Local unread flags ------------------------------------------------
+
+    pub fn is_marked_unread(&self, id: &str) -> bool {
+        self.unread_sessions.contains(id)
+    }
+
+    pub fn mark_unread(&mut self, id: &str) {
+        if !id.trim().is_empty() {
+            self.unread_sessions.insert(id.to_string());
+        }
+    }
+
+    pub fn mark_read(&mut self, id: &str) -> bool {
+        self.unread_sessions.remove(id)
+    }
+
+    /// Clears every explicit unread flag and returns the ids that were set.
+    pub fn mark_all_read(&mut self) -> Vec<String> {
+        let mut ids: Vec<String> = self.unread_sessions.drain().collect();
+        ids.sort();
+        ids
+    }
+
+    // ----- Pinned lists ------------------------------------------------------
+
+    pub fn create_pinned_list(&mut self, name: &str) -> String {
+        let stamp = now_ms() as u64;
+        let mut seq = 0u64;
+        let id = loop {
+            let candidate = format!("list:{stamp}:{seq}");
+            if !self.pinned_lists.iter().any(|list| list.id == candidate) {
+                break candidate;
+            }
+            seq += 1;
+        };
+        let name = name.trim();
+        self.pinned_lists.push(PinnedList {
+            id: id.clone(),
+            name: if name.is_empty() {
+                "New list".into()
+            } else {
+                name.to_string()
+            },
+            session_ids: Vec::new(),
+        });
+        id
+    }
+
+    /// Creates a list containing `session_id` (used by "Pin to → New list…").
+    pub fn create_pinned_list_with_session(&mut self, name: &str, session_id: &str) -> String {
+        let id = self.create_pinned_list(name);
+        self.pin_session_to_list(&id, session_id);
+        id
+    }
+
+    pub fn rename_pinned_list(&mut self, id: &str, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        match self.pinned_lists.iter_mut().find(|list| list.id == id) {
+            Some(list) => {
+                list.name = name.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn remove_pinned_list(&mut self, id: &str) -> bool {
+        let before = self.pinned_lists.len();
+        self.pinned_lists.retain(|list| list.id != id);
+        self.pinned_lists.len() != before
+    }
+
+    pub fn pin_session_to_list(&mut self, list_id: &str, session_id: &str) -> bool {
+        if session_id.trim().is_empty() {
+            return false;
+        }
+        let Some(list) = self.pinned_lists.iter_mut().find(|list| list.id == list_id) else {
+            return false;
+        };
+        if list.session_ids.iter().any(|id| id == session_id) {
+            return false;
+        }
+        list.session_ids.push(session_id.to_string());
+        true
+    }
+
+    pub fn unpin_session_from_list(&mut self, list_id: &str, session_id: &str) -> bool {
+        let Some(list) = self.pinned_lists.iter_mut().find(|list| list.id == list_id) else {
+            return false;
+        };
+        let before = list.session_ids.len();
+        list.session_ids.retain(|id| id != session_id);
+        list.session_ids.len() != before
+    }
+
+    pub fn is_session_in_list(&self, list_id: &str, session_id: &str) -> bool {
+        self.pinned_lists
+            .iter()
+            .find(|list| list.id == list_id)
+            .is_some_and(|list| list.session_ids.iter().any(|id| id == session_id))
+    }
+
+    /// Removes a session from every pinned list (used when a session is deleted).
+    pub fn forget_pinned_session(&mut self, session_id: &str) {
+        for list in &mut self.pinned_lists {
+            list.session_ids.retain(|id| id != session_id);
+        }
+    }
+
+    /// Moves a pinned list up (`delta < 0`) or down (`delta > 0`), clamped to
+    /// the ends. Returns true when the order changed.
+    pub fn move_pinned_list(&mut self, id: &str, delta: i32) -> bool {
+        let Some(index) = self.pinned_lists.iter().position(|list| list.id == id) else {
+            return false;
+        };
+        let target = index as i64 + delta as i64;
+        let target = target.clamp(0, self.pinned_lists.len().saturating_sub(1) as i64) as usize;
+        if target == index {
+            return false;
+        }
+        let list = self.pinned_lists.remove(index);
+        self.pinned_lists.insert(target, list);
+        true
+    }
+
+    /// Visible pinned lists after dropping unknown session ids and empty
+    /// lists. Each entry carries the resolved session ids in stored order.
+    pub fn visible_pinned_lists<'a>(
+        &'a self,
+        known_sessions: &HashSet<String>,
+    ) -> Vec<(&'a PinnedList, Vec<&'a str>)> {
+        self.pinned_lists
+            .iter()
+            .filter_map(|list| {
+                let sessions: Vec<&str> = list
+                    .session_ids
+                    .iter()
+                    .filter(|id| known_sessions.contains(*id))
+                    .map(String::as_str)
+                    .collect();
+                (!sessions.is_empty()).then_some((list, sessions))
+            })
+            .collect()
     }
 }
 
@@ -696,8 +1184,86 @@ fn accept_version(mut store: WorkspaceStore) -> Option<WorkspaceStore> {
     if store.version > WORKSPACE_VERSION {
         return None;
     }
+    let from_version = store.version;
+    migrate(&mut store, from_version);
     store.version = WORKSPACE_VERSION;
     Some(store)
+}
+
+/// Explicit schema migrations between workspace versions.
+///
+/// Version 4 added local unread flags, pinned lists, and reviewed file sets.
+/// Version 5 added Git identity assignments, the worktree registry, archived
+/// worktrees, and per-project setup/teardown commands. Older stores have none
+/// of them, so they start empty; duplicate list/session/worktree ids and
+/// unsorted reviewed paths are normalised so the in-memory invariants hold for
+/// hand-edited or merged files too.
+fn migrate(store: &mut WorkspaceStore, from_version: u32) {
+    if from_version < 4 {
+        store.unread_sessions.clear();
+        store.pinned_lists.clear();
+        store.reviewed_files.clear();
+    }
+    if from_version < 5 {
+        store.git_identities.clear();
+    }
+    let mut worktree_ids = HashSet::new();
+    let mut worktree_paths: Vec<String> = Vec::new();
+    store.worktrees.retain(|worktree| {
+        let valid = !worktree.id.trim().is_empty()
+            && !worktree.path.trim().is_empty()
+            && !worktree.name.trim().is_empty()
+            && worktree_ids.insert(worktree.id.clone())
+            && !worktree_paths
+                .iter()
+                .any(|path| paths_match(path, &worktree.path));
+        if valid {
+            worktree_paths.push(worktree.path.clone());
+        }
+        valid
+    });
+    let mut archived_ids = HashSet::new();
+    store.archived_worktrees.retain(|worktree| {
+        !worktree.id.trim().is_empty()
+            && !worktree.path.trim().is_empty()
+            && archived_ids.insert(worktree.id.clone())
+    });
+    for archived in &mut store.archived_worktrees {
+        let mut seen = HashSet::new();
+        archived
+            .session_ids
+            .retain(|id| !id.trim().is_empty() && seen.insert(id.clone()));
+    }
+    store.project_commands.retain(|project, commands| {
+        let clean = |lines: &mut Vec<String>| {
+            let mut seen = HashSet::new();
+            lines.retain(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty() && seen.insert(trimmed.to_string())
+            });
+            for line in lines.iter_mut() {
+                *line = line.trim().to_string();
+            }
+        };
+        clean(&mut commands.setup);
+        clean(&mut commands.teardown);
+        !project.trim().is_empty() && !commands.is_empty()
+    });
+    store.reviewed_files.retain(|_, paths| {
+        paths.sort();
+        paths.dedup();
+        !paths.is_empty()
+    });
+    store.unread_sessions.retain(|id| !id.trim().is_empty());
+    let mut list_ids = HashSet::new();
+    store
+        .pinned_lists
+        .retain(|list| !list.id.is_empty() && list_ids.insert(list.id.clone()));
+    for list in &mut store.pinned_lists {
+        let mut session_ids = HashSet::new();
+        list.session_ids
+            .retain(|id| !id.trim().is_empty() && session_ids.insert(id.clone()));
+    }
 }
 
 fn now_ms() -> f64 {
@@ -1239,6 +1805,233 @@ mod tests {
     }
 
     #[test]
+    fn unread_flags_roundtrip_and_mark_all_read_clears_them() {
+        let mut store = WorkspaceStore::default();
+        store.mark_unread("ses_1");
+        store.mark_unread("ses_2");
+        store.mark_unread("ses_1");
+        assert_eq!(store.unread_sessions.len(), 2);
+        assert!(store.is_marked_unread("ses_1"));
+
+        let text = serde_json::to_string(&store).unwrap();
+        let mut restored: WorkspaceStore = serde_json::from_str(&text).unwrap();
+        assert!(restored.is_marked_unread("ses_2"));
+        assert!(restored.mark_read("ses_1"));
+        assert!(!restored.is_marked_unread("ses_1"));
+        assert_eq!(restored.mark_all_read(), vec!["ses_2"]);
+        assert!(restored.unread_sessions.is_empty());
+    }
+
+    #[test]
+    fn pinned_lists_create_rename_reorder_remove_and_resolve() {
+        let mut store = WorkspaceStore::default();
+        let first = store.create_pinned_list("Focus");
+        let second = store.create_pinned_list_with_session("Review", "ses_2");
+        let third = store.create_pinned_list("   ");
+        assert_eq!(store.pinned_lists[0].name, "Focus");
+        assert_eq!(store.pinned_lists[2].name, "New list");
+        assert!(store.is_session_in_list(&second, "ses_2"));
+        assert!(store.pin_session_to_list(&first, "ses_1"));
+        assert!(!store.pin_session_to_list(&first, "ses_1"));
+        assert_eq!(store.pinned_lists[0].session_ids, vec!["ses_1"]);
+
+        assert!(store.rename_pinned_list(&first, "  Today  "));
+        assert!(!store.rename_pinned_list(&first, "   "));
+        assert_eq!(store.pinned_lists[0].name, "Today");
+
+        assert!(store.move_pinned_list(&third, -1));
+        let order: Vec<&str> = store
+            .pinned_lists
+            .iter()
+            .map(|list| list.id.as_str())
+            .collect();
+        assert_eq!(order, vec![first.as_str(), third.as_str(), second.as_str()]);
+        assert!(!store.move_pinned_list(&first, -1), "clamped at the top");
+
+        let known: HashSet<String> = ["ses_1".to_string(), "ses_3".to_string()].into();
+        let visible = store.visible_pinned_lists(&known);
+        assert_eq!(visible.len(), 1, "empty lists and unknown ids are hidden");
+        assert_eq!(visible[0].0.id, first);
+        assert_eq!(visible[0].1, vec!["ses_1"]);
+
+        store.forget_pinned_session("ses_1");
+        assert!(store.visible_pinned_lists(&known).is_empty());
+        assert!(store.remove_pinned_list(&first));
+        assert!(!store.remove_pinned_list(&first));
+    }
+
+    #[test]
+    fn pinned_lists_and_unread_flags_persist_through_save_and_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let mut store = WorkspaceStore::default();
+        store.projects.push(entry("p1", "/tmp/a", "A", 1.0));
+        let list = store.create_pinned_list_with_session("Focus", "ses_1");
+        store.mark_unread("ses_1");
+        assert!(store.save_to(&path));
+
+        let restored = WorkspaceStore::load_from(&path);
+        assert_eq!(restored.version, WORKSPACE_VERSION);
+        assert!(restored.is_marked_unread("ses_1"));
+        assert_eq!(restored.pinned_lists.len(), 1);
+        assert_eq!(restored.pinned_lists[0].id, list);
+        assert_eq!(restored.pinned_lists[0].name, "Focus");
+        assert_eq!(restored.pinned_lists[0].session_ids, vec!["ses_1"]);
+    }
+
+    #[test]
+    fn version_three_fixture_migrates_to_current_workspace_shape() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let fixture = r#"{
+            "version": 3,
+            "projects": [{"id":"p1","canonical":"/tmp/alpha","name":"Alpha","name_override":null,"color":null,"hidden":false,"added_at":10.0,"server":null}],
+            "order": ["p1"],
+            "active_project_id": "p1",
+            "collapsed_sections": ["chats"],
+            "display": {"grouping":"Time"}
+        }"#;
+        std::fs::write(&path, fixture).unwrap();
+        let store = WorkspaceStore::load_from(&path);
+
+        assert_eq!(store.version, WORKSPACE_VERSION);
+        assert_eq!(store.projects.len(), 1);
+        assert_eq!(store.active_project_id.as_deref(), Some("p1"));
+        assert!(store.collapsed_sections.contains("chats"));
+        assert_eq!(store.display.grouping, SessionGrouping::Time);
+        assert!(store.unread_sessions.is_empty());
+        assert!(store.pinned_lists.is_empty());
+        assert!(store.reviewed_files.is_empty());
+    }
+
+    #[test]
+    fn current_version_fixture_loads_unread_and_pinned_lists() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let fixture = r#"{
+            "version": 4,
+            "projects": [],
+            "unread_sessions": ["ses_9"],
+            "pinned_lists": [
+                {"id":"list:1","name":"Focus","session_ids":["ses_1","ses_2"]},
+                {"id":"list:2","name":"Later","session_ids":[]}
+            ]
+        }"#;
+        std::fs::write(&path, fixture).unwrap();
+        let store = WorkspaceStore::load_from(&path);
+        // Version 4 migrated forward to the current schema; unread and pinned
+        // lists are preserved and the new version-5 collections start empty.
+        assert_eq!(store.version, WORKSPACE_VERSION);
+        assert!(store.git_identities.is_empty());
+        assert!(store.worktrees.is_empty());
+        assert!(store.archived_worktrees.is_empty());
+        assert!(store.project_commands.is_empty());
+        assert!(store.is_marked_unread("ses_9"));
+        assert_eq!(store.pinned_lists.len(), 2);
+        assert_eq!(store.pinned_lists[0].name, "Focus");
+
+        let known: HashSet<String> = ["ses_1".to_string()].into();
+        let visible = store.visible_pinned_lists(&known);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].1, vec!["ses_1"]);
+        assert!(store.reviewed_files.is_empty());
+    }
+
+    #[test]
+    fn git_identity_assignments_roundtrip_and_clear() {
+        let mut store = WorkspaceStore::default();
+        store.set_git_identity("/tmp/repo", Some("identity-1"));
+        assert_eq!(store.git_identity_for("/tmp/repo"), Some("identity-1"));
+        let text = serde_json::to_string(&store).unwrap();
+        let restored: WorkspaceStore = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.git_identity_for("/tmp/repo"), Some("identity-1"));
+        store.set_git_identity("/tmp/repo", None);
+        assert_eq!(store.git_identity_for("/tmp/repo"), None);
+        let legacy = r#"{"version":4,"projects":[]}"#;
+        let parsed: WorkspaceStore = serde_json::from_str(legacy).unwrap();
+        assert!(accept_version(parsed).is_some());
+    }
+
+    #[test]
+    fn current_version_fixture_loads_reviewed_files() {
+        let key = reviewed_key("/tmp/a", "changed");
+        let fixture = format!(
+            r#"{{"version":4,"projects":[],"unread_sessions":["ses_1"],"reviewed_files":{{"{key}":["b.rs","a.rs","a.rs"]}}}}"#
+        );
+        let parsed: WorkspaceStore = serde_json::from_str(&fixture).unwrap();
+        let store = accept_version(parsed).expect("current version is accepted");
+        assert_eq!(store.version, WORKSPACE_VERSION);
+        assert!(store.is_marked_unread("ses_1"));
+        assert_eq!(
+            store.reviewed_paths(&key),
+            ["a.rs".to_string(), "b.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn reviewed_files_persist_per_workspace_and_scope_and_prune_stale_paths() {
+        use crate::workspace::reviewed_key;
+
+        let mut store = WorkspaceStore::default();
+        let changed = reviewed_key("C:/work/app", "changed");
+        let turn = reviewed_key("C:/work/app", "turn:ses_1");
+        let other = reviewed_key("D:/work/other", "changed");
+        assert_ne!(changed, turn);
+        assert_ne!(changed, other);
+
+        store.set_reviewed(&changed, "src/main.rs", true);
+        store.set_reviewed(&changed, "src/lib.rs", true);
+        store.set_reviewed(&changed, "src/main.rs", true);
+        assert!(store.is_reviewed(&changed, "src/main.rs"));
+        assert_eq!(
+            store.reviewed_paths(&changed),
+            ["src/lib.rs".to_string(), "src/main.rs".to_string()]
+        );
+        // Switching scope or workspace starts from an empty set.
+        assert!(!store.is_reviewed(&turn, "src/main.rs"));
+        assert!(!store.is_reviewed(&other, "src/main.rs"));
+
+        let directory = std::env::temp_dir().join(format!(
+            "rchamber-workspace-reviewed-{}-{}",
+            std::process::id(),
+            now_ms() as u64
+        ));
+        let path = directory.join("workspace.json");
+        assert!(store.save_to(&path));
+        let mut restored = WorkspaceStore::load_from(&path);
+        assert!(restored.is_reviewed(&changed, "src/main.rs"));
+        assert!(!restored.is_reviewed(&turn, "src/main.rs"));
+        assert_eq!(restored.version, WORKSPACE_VERSION);
+
+        let present: HashSet<String> = ["src/main.rs".to_string()].into_iter().collect();
+        assert!(restored.retain_reviewed(&changed, &present));
+        assert!(!restored.is_reviewed(&changed, "src/lib.rs"));
+        assert!(restored.is_reviewed(&changed, "src/main.rs"));
+        assert!(!restored.retain_reviewed(&changed, &present));
+
+        restored.set_reviewed(&changed, "src/main.rs", false);
+        assert!(!restored.is_reviewed(&changed, "src/main.rs"));
+        assert!(!restored.reviewed_files.contains_key(&changed));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn older_workspaces_without_reviewed_files_load_empty() {
+        let json = r#"{"version":3,"projects":[],"order":[]}"#;
+        let parsed: WorkspaceStore = serde_json::from_str(json).unwrap();
+        let store = accept_version(parsed).expect("v3 is accepted");
+        assert_eq!(store.version, WORKSPACE_VERSION);
+        assert!(store.unread_sessions.is_empty());
+        assert!(store.pinned_lists.is_empty());
+        assert!(store.reviewed_files.is_empty());
+        assert!(
+            store
+                .reviewed_paths(&reviewed_key("/tmp/a", "changed"))
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn explicit_path_helpers_roundtrip_and_report_write_success() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("nested").join("workspace.json");
@@ -1258,5 +2051,151 @@ mod tests {
         let blocked = directory.path().join("blocked");
         std::fs::write(&blocked, "occupied").unwrap();
         assert!(!store.save_to(&blocked.join("workspace.json")));
+    }
+}
+
+#[cfg(test)]
+mod worktree_store_tests {
+    use super::*;
+
+    fn record(id: &str, project: &str, name: &str, path: &str) -> WorktreeRecord {
+        WorktreeRecord {
+            id: id.into(),
+            project_id: project.into(),
+            repo: "/repo".into(),
+            name: name.into(),
+            path: path.into(),
+            branch: format!("wt-{name}"),
+            base: Some("main".into()),
+            created_branch: true,
+            created_at: 1.0,
+        }
+    }
+
+    #[test]
+    fn worktree_registry_roundtrips_and_migrates_from_v4() {
+        let mut store = WorkspaceStore::default();
+        let id = store.register_worktree(record("", "p1", "auth", "/tmp/repo-worktrees/auth"));
+        assert!(id.starts_with("wt:"));
+        assert_eq!(store.worktrees_for_project("p1").len(), 1);
+        assert!(
+            store
+                .worktree_for_path("/tmp/repo-worktrees/auth")
+                .is_some()
+        );
+        assert_eq!(
+            store.project_for_worktree_path("/tmp/repo-worktrees/auth"),
+            Some("p1")
+        );
+        let archived = store
+            .archive_worktree(&id, Some("abc123".into()), vec!["s1".into()], 10.0, false)
+            .expect("archived record");
+        assert_eq!(archived.branch, "wt-auth");
+        assert_eq!(archived.head_sha.as_deref(), Some("abc123"));
+        assert!(store.worktrees.is_empty());
+        assert_eq!(store.archived_worktrees_for_project("p1").len(), 1);
+
+        let text = serde_json::to_string_pretty(&store).unwrap();
+        let restored: WorkspaceStore = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.version, WORKSPACE_VERSION);
+        assert_eq!(restored.archived_worktrees, store.archived_worktrees);
+        let taken = restored.archived_worktrees_for_project("p1")[0].id.clone();
+        assert!(restored.clone().take_archived_worktree(&taken).is_some());
+
+        // A version-4 workspace loads and migrates to version 5 with empty
+        // worktree collections and no commands.
+        let v4 = r#"{"version":4,"projects":[],"folders":[],"folder_sessions":{},"order":[],"active_project_id":null,"new_session_drafts":{},"collapsed_projects":[],"collapsed_sections":[],"hidden_sections":[],"unread_sessions":[],"pinned_lists":[],"reviewed_files":{}}"#;
+        let migrated: WorkspaceStore = serde_json::from_str(v4).unwrap();
+        assert_eq!(migrated.version, 4);
+        let migrated = accept_version(migrated).expect("accepted");
+        assert_eq!(migrated.version, WORKSPACE_VERSION);
+        assert!(migrated.worktrees.is_empty());
+        assert!(migrated.archived_worktrees.is_empty());
+        assert!(migrated.project_commands.is_empty());
+    }
+
+    #[test]
+    fn project_commands_persist_and_normalize() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let mut store = WorkspaceStore::default();
+        store.set_project_commands(
+            "p1",
+            ProjectCommands {
+                setup: vec![
+                    "  npm install  ".into(),
+                    "".into(),
+                    "npm install".into(),
+                    "npm run build".into(),
+                ],
+                teardown: vec!["npm run clean".into(), "   ".into()],
+            },
+        );
+        let saved = store.project_commands("p1");
+        assert_eq!(saved.setup, vec!["npm install", "npm run build"]);
+        assert_eq!(saved.teardown, vec!["npm run clean"]);
+        assert!(store.save_to(&path));
+
+        let loaded = WorkspaceStore::load_from(&path);
+        assert_eq!(loaded.project_commands("p1"), saved);
+        assert!(loaded.project_commands("missing").is_empty());
+
+        store.set_project_commands("p1", ProjectCommands::default());
+        assert!(store.project_commands("p1").is_empty());
+        assert!(!store.project_commands.contains_key("p1"));
+    }
+}
+
+#[cfg(test)]
+mod worktree_grouping_tests {
+    use super::*;
+    use rchamber_api::models::Session;
+    use serde_json::json;
+
+    fn session_in(id: &str, directory: &str) -> Session {
+        serde_json::from_value(json!({
+            "id": id,
+            "projectID": "p1",
+            "time": { "created": 1.0, "updated": 2.0 },
+            "location": { "directory": directory }
+        }))
+        .expect("session")
+    }
+
+    #[test]
+    fn worktree_sessions_group_under_their_project() {
+        let mut store = WorkspaceStore::default();
+        store.projects.push(ProjectEntry {
+            id: "p1".into(),
+            canonical: "/repo".into(),
+            name: "repo".into(),
+            name_override: None,
+            color: None,
+            hidden: false,
+            added_at: 1.0,
+            server: None,
+        });
+        store.register_worktree(WorktreeRecord {
+            id: String::new(),
+            project_id: "p1".into(),
+            repo: "/repo".into(),
+            name: "feature".into(),
+            path: "/repo-worktrees/feature".into(),
+            branch: "wt/feature".into(),
+            base: Some("main".into()),
+            created_branch: true,
+            created_at: 2.0,
+        });
+        let session = session_in("s1", "/repo-worktrees/feature");
+        let project = store.project_for_session(&session).expect("project");
+        assert_eq!(project.id, "p1");
+        assert!(store.worktree_for_path("/repo-worktrees/feature").is_some());
+        let main_session = session_in("s2", "/repo");
+        assert_eq!(
+            store
+                .project_for_session(&main_session)
+                .map(|p| p.id.as_str()),
+            Some("p1")
+        );
     }
 }

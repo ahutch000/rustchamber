@@ -58,6 +58,10 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     if !app.model.files.tree.contains_key(&root) {
         request_directory(&ctx, &app.backend, &root, false);
     }
+    let pending_refresh: Vec<String> = std::mem::take(&mut app.model.files.pending_refresh);
+    for dir in pending_refresh {
+        request_directory(&ctx, &app.backend, &dir, true);
+    }
 
     let mut close = false;
     let mut toggle_expanded = false;
@@ -142,6 +146,8 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
             surfaces::move_item(&mut app.model.files.open_tabs, from, to);
         }
     }
+
+    file_op_dialog(&ctx, app, &p);
 
     let body = ui.available_rect_before_wrap();
     if body.height() < 20.0 {
@@ -238,12 +244,13 @@ fn tree_panel(ui: &mut Ui, app: &mut RustChamber, p: &Palette, root: &str, ctx: 
         Connection::Failed(reason) => Some(reason.clone()),
         _ => None,
     };
+    let can_edit = local_workspace_root(app, root).is_some();
     let marks = git_marks(&app.model, p);
     let backend = &app.backend;
     let files = &mut app.model.files;
 
     ui.add_space(8.0);
-    search_field_row(ui, files, backend, p, root);
+    search_field_row(ui, files, backend, p, root, ctx, can_edit);
     ui.add_space(8.0);
 
     let query = files.search_query.trim().to_string();
@@ -288,7 +295,12 @@ fn tree_panel(ui: &mut Ui, app: &mut RustChamber, p: &Palette, root: &str, ctx: 
         return;
     }
 
-    let rows = collect_rows(files, root, ctx, backend, connected);
+    let rules = if files.show_ignored || !can_edit {
+        rchamber_app::IgnoreRules::default()
+    } else {
+        rchamber_app::IgnoreRules::load(Path::new(root))
+    };
+    let rows = collect_rows(files, root, &rules, ctx, backend, connected);
 
     if rows.is_empty() {
         surfaces::inline_empty(ui, p, "This folder is empty");
@@ -297,6 +309,7 @@ fn tree_panel(ui: &mut Ui, app: &mut RustChamber, p: &Palette, root: &str, ctx: 
 
     let mut toggle: Option<(String, bool)> = None;
     let mut open: Option<(String, bool)> = None;
+    let mut menu_actions: Vec<FileMenuAction> = Vec::new();
 
     ScrollArea::vertical()
         .id_salt(("files-tree-rows", root))
@@ -315,14 +328,87 @@ fn tree_panel(ui: &mut Ui, app: &mut RustChamber, p: &Palette, root: &str, ctx: 
                             !row.directory && files.open_tabs.iter().any(|tab| tab == &row.path);
                         let mark = marks.get(row.path.as_str()).copied();
                         let response = tree_row(ui, p, row, selected, open_tab, mark);
-                        if response.clicked() {
+                        let clicked = response.clicked();
+                        let double_clicked = response.double_clicked();
+                        let mut menu_action: Option<FileMenuAction> = None;
+                        response.context_menu(|ui| {
+                            ui.set_min_width(190.0);
+                            if widgets::menu_item(
+                                ui,
+                                "Copy relative path",
+                                Some(Icon::Copy),
+                                None,
+                                p,
+                            )
+                            .clicked()
+                            {
+                                menu_action = Some(FileMenuAction::CopyRelative(row.path.clone()));
+                                ui.close();
+                            }
+                            if widgets::menu_item(
+                                ui,
+                                "Copy absolute path",
+                                Some(Icon::Copy),
+                                None,
+                                p,
+                            )
+                            .clicked()
+                            {
+                                menu_action = Some(FileMenuAction::CopyAbsolute(row.path.clone()));
+                                ui.close();
+                            }
+                            if can_edit {
+                                ui.separator();
+                                if widgets::menu_item(ui, "New file…", Some(Icon::Plus), None, p)
+                                    .clicked()
+                                {
+                                    menu_action = Some(FileMenuAction::NewFile(row.path.clone()));
+                                    ui.close();
+                                }
+                                if widgets::menu_item(
+                                    ui,
+                                    "New folder…",
+                                    Some(Icon::FolderPlus),
+                                    None,
+                                    p,
+                                )
+                                .clicked()
+                                {
+                                    menu_action = Some(FileMenuAction::NewFolder(row.path.clone()));
+                                    ui.close();
+                                }
+                                if widgets::menu_item(ui, "Rename…", Some(Icon::Pencil), None, p)
+                                    .clicked()
+                                {
+                                    menu_action = Some(FileMenuAction::Rename(row.path.clone()));
+                                    ui.close();
+                                }
+                                if widgets::menu_item_destructive(
+                                    ui,
+                                    "Delete…",
+                                    Some(Icon::Trash),
+                                    None,
+                                    true,
+                                    p,
+                                )
+                                .clicked()
+                                {
+                                    menu_action = Some(FileMenuAction::Delete(row.path.clone()));
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if let Some(action) = menu_action {
+                            menu_actions.push(action);
+                        }
+                        if clicked {
                             if row.directory {
                                 toggle = Some((row.path.clone(), !row.open));
                             } else {
                                 open = Some((row.path.clone(), false));
                             }
                         }
-                        if response.double_clicked() && !row.directory {
+                        if double_clicked && !row.directory {
                             open = Some((row.path.clone(), true));
                         }
                     }
@@ -345,6 +431,309 @@ fn tree_panel(ui: &mut Ui, app: &mut RustChamber, p: &Palette, root: &str, ctx: 
     if let Some((path, pinned)) = open {
         open_file(ctx, files, backend, &path, pinned);
     }
+    for action in menu_actions {
+        apply_tree_menu_action(app, ctx, root, &action);
+    }
+}
+
+#[derive(Clone, Debug)]
+enum FileMenuAction {
+    CopyRelative(String),
+    CopyAbsolute(String),
+    NewFile(String),
+    NewFolder(String),
+    Rename(String),
+    Delete(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileDialogState {
+    NewFile {
+        parent: String,
+    },
+    NewFolder {
+        parent: String,
+    },
+    Rename {
+        path: String,
+        name: String,
+    },
+    Delete {
+        path: String,
+        name: String,
+        typed: String,
+        error: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct FileOpDialog {
+    state: FileDialogState,
+    error: Option<String>,
+    name_draft: String,
+}
+
+fn file_dialog_id() -> Id {
+    Id::unique("files-op-dialog")
+}
+
+fn parent_directory(path: &str) -> String {
+    Path::new(path)
+        .parent()
+        .map(|parent| parent.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn open_file_dialog(ctx: &egui::Context, state: FileDialogState) {
+    let name_draft = match &state {
+        FileDialogState::Rename { name, .. } => name.clone(),
+        FileDialogState::Delete { .. } => String::new(),
+        FileDialogState::NewFile { .. } | FileDialogState::NewFolder { .. } => String::new(),
+    };
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            file_dialog_id(),
+            FileOpDialog {
+                state,
+                error: None,
+                name_draft,
+            },
+        );
+    });
+    ctx.request_repaint();
+}
+
+fn close_file_dialog(ctx: &egui::Context) {
+    crate::overlay::restore_focus(ctx, Id::unique("files-op-modal"));
+    ctx.data_mut(|data| {
+        data.remove::<FileOpDialog>(file_dialog_id());
+    });
+}
+
+fn apply_tree_menu_action(
+    app: &mut RustChamber,
+    ctx: &egui::Context,
+    root: &str,
+    action: &FileMenuAction,
+) {
+    match action {
+        FileMenuAction::CopyRelative(path) => {
+            let relative = Path::new(path)
+                .strip_prefix(root)
+                .map(|rest| rest.to_string_lossy().to_string())
+                .unwrap_or_else(|_| display_path(root, path));
+            ctx.copy_text(relative);
+            app.model.toast(ToastKind::Info, "Copied relative path.");
+        }
+        FileMenuAction::CopyAbsolute(path) => {
+            ctx.copy_text(path.clone());
+            app.model.toast(ToastKind::Info, "Copied absolute path.");
+        }
+        FileMenuAction::NewFile(path) => {
+            let parent = if Path::new(path).is_dir() {
+                path.clone()
+            } else {
+                parent_directory(path)
+            };
+            open_file_dialog(ctx, FileDialogState::NewFile { parent });
+        }
+        FileMenuAction::NewFolder(path) => {
+            let parent = if Path::new(path).is_dir() {
+                path.clone()
+            } else {
+                parent_directory(path)
+            };
+            open_file_dialog(ctx, FileDialogState::NewFolder { parent });
+        }
+        FileMenuAction::Rename(path) => {
+            open_file_dialog(
+                ctx,
+                FileDialogState::Rename {
+                    path: path.clone(),
+                    name: file_name(path),
+                },
+            );
+        }
+        FileMenuAction::Delete(path) => {
+            open_file_dialog(
+                ctx,
+                FileDialogState::Delete {
+                    path: path.clone(),
+                    name: file_name(path),
+                    typed: String::new(),
+                    error: None,
+                },
+            );
+        }
+    }
+}
+
+fn file_op_dialog(ctx: &egui::Context, app: &mut RustChamber, p: &Palette) {
+    let Some(mut dialog) = ctx.data(|data| data.get_temp::<FileOpDialog>(file_dialog_id())) else {
+        return;
+    };
+    let modal_id = Id::unique("files-op-modal");
+    let (title, description): (String, String) = match &dialog.state {
+        FileDialogState::NewFile { parent } => (
+            "New file".into(),
+            format!(
+                "Create an empty file in {}",
+                display_path(&app.workspace_directory(), parent)
+            ),
+        ),
+        FileDialogState::NewFolder { parent } => (
+            "New folder".into(),
+            format!(
+                "Create a folder in {}",
+                display_path(&app.workspace_directory(), parent)
+            ),
+        ),
+        FileDialogState::Rename { path, .. } => {
+            ("Rename".into(), format!("New name for {}", file_name(path)))
+        }
+        FileDialogState::Delete { name, .. } => (
+            "Delete".into(),
+            format!("This permanently deletes {name}. Type the name to confirm."),
+        ),
+    };
+    let mut submit = false;
+    let mut cancel = false;
+    let is_delete = matches!(dialog.state, FileDialogState::Delete { .. });
+    let field_id = Id::unique("files-op-name-field");
+    let outcome = crate::overlay::Modal::new(modal_id, &title)
+        .width(420.0)
+        .initial_focus(Some(field_id))
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new(&title)
+                    .font(theme::font_semibold(theme::TEXT_UI_HEADER))
+                    .color(p.fg),
+            );
+            ui.label(
+                RichText::new(&description)
+                    .font(theme::font(theme::TEXT_META))
+                    .color(p.fg_muted),
+            );
+            ui.add_space(6.0);
+            let field = widgets::text_field_ex(
+                ui,
+                &mut dialog.name_draft,
+                if is_delete { "Type the name" } else { "Name" },
+                dialog.error.is_some(),
+                true,
+                p,
+                field_id,
+            );
+            let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if field.lost_focus() && enter {
+                submit = true;
+            }
+            if let Some(error) = dialog.error.as_deref() {
+                ui.label(
+                    RichText::new(error)
+                        .font(theme::font(theme::TEXT_META))
+                        .color(p.error_text),
+                );
+            }
+            ui.add_space(6.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_submit = match &dialog.state {
+                    FileDialogState::Delete { name, .. } => dialog.name_draft.trim() == name,
+                    _ => !dialog.name_draft.trim().is_empty(),
+                };
+                let label = match &dialog.state {
+                    FileDialogState::NewFile { .. } => "Create file",
+                    FileDialogState::NewFolder { .. } => "Create folder",
+                    FileDialogState::Rename { .. } => "Rename",
+                    FileDialogState::Delete { .. } => "Delete",
+                };
+                let variant = if is_delete {
+                    widgets::ButtonVariant::Destructive
+                } else {
+                    widgets::ButtonVariant::Primary
+                };
+                ui.add_enabled_ui(can_submit, |ui| {
+                    if widgets::button(ui, label, None, variant, widgets::ButtonSize::Sm, p)
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                });
+                if widgets::ghost_button(ui, "Cancel", None, p).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    let dismissed = !outcome.result.is_open();
+    if dismissed || cancel {
+        close_file_dialog(ctx);
+        return;
+    }
+    if submit {
+        let workspace = app.workspace_directory();
+        let op = match &dialog.state {
+            FileDialogState::NewFile { parent } => {
+                match rchamber_app::validate_entry_name(&dialog.name_draft) {
+                    Ok(name) => Some(rchamber_app::FileTreeOp::CreateFile {
+                        parent: parent.clone(),
+                        name: name.to_string(),
+                    }),
+                    Err(error) => {
+                        dialog.error = Some(error);
+                        None
+                    }
+                }
+            }
+            FileDialogState::NewFolder { parent } => {
+                match rchamber_app::validate_entry_name(&dialog.name_draft) {
+                    Ok(name) => Some(rchamber_app::FileTreeOp::CreateFolder {
+                        parent: parent.clone(),
+                        name: name.to_string(),
+                    }),
+                    Err(error) => {
+                        dialog.error = Some(error);
+                        None
+                    }
+                }
+            }
+            FileDialogState::Rename { path, .. } => {
+                match rchamber_app::validate_entry_name(&dialog.name_draft) {
+                    Ok(name) => Some(rchamber_app::FileTreeOp::Rename {
+                        path: path.clone(),
+                        new_name: name.to_string(),
+                    }),
+                    Err(error) => {
+                        dialog.error = Some(error);
+                        None
+                    }
+                }
+            }
+            FileDialogState::Delete { path, name, .. } => {
+                if dialog.name_draft.trim() != name {
+                    dialog.error = Some(format!("Type `{name}` exactly to confirm."));
+                    None
+                } else {
+                    Some(rchamber_app::FileTreeOp::Delete { path: path.clone() })
+                }
+            }
+        };
+        if let Some(op) = op {
+            let request_id = next_op_request();
+            app.backend.send(Action::FileTreeOp {
+                workspace,
+                op,
+                request_id,
+            });
+            close_file_dialog(ctx);
+            return;
+        }
+    }
+    ctx.data_mut(|data| data.insert_temp(file_dialog_id(), dialog));
+}
+
+fn next_op_request() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 fn search_field_row(
@@ -353,6 +742,8 @@ fn search_field_row(
     backend: &Backend,
     p: &Palette,
     root: &str,
+    ctx: &egui::Context,
+    can_edit: bool,
 ) {
     let field_id = Id::unique("files-search-field");
     let (row, _) = ui.allocate_exact_size(
@@ -367,8 +758,10 @@ fn search_field_row(
             ))
             .layout(Layout::left_to_right(Align::Center)),
     );
-    row_ui.spacing_mut().item_spacing.x = 4.0;
-    let field_width = (row_ui.available_width() - 32.0).max(80.0);
+    row_ui.spacing_mut().item_spacing.x = 2.0;
+    let buttons = if can_edit { 4.0 } else { 1.0 };
+    let buttons_width = buttons * (surfaces::PANEL_ACTION + 2.0);
+    let field_width = (row_ui.available_width() - buttons_width - 4.0).max(60.0);
     let start = row_ui.cursor().min;
     let mut field_ui = row_ui.new_child(
         egui::UiBuilder::new()
@@ -388,6 +781,44 @@ fn search_field_row(
     row_ui.add_space(field_width + 4.0);
     if surfaces::panel_button(&mut row_ui, p, Icon::Refresh, "Refresh tree").clicked() {
         backend.send(Action::LoadDirectory(root.to_string()));
+    }
+    if can_edit {
+        let ignored_tip = if files.show_ignored {
+            "Hide gitignored files"
+        } else {
+            "Show gitignored files"
+        };
+        if surfaces::panel_button(
+            &mut row_ui,
+            p,
+            if files.show_ignored {
+                Icon::Eye
+            } else {
+                Icon::EyeOff
+            },
+            ignored_tip,
+        )
+        .clicked()
+        {
+            files.show_ignored = !files.show_ignored;
+            ctx.request_repaint();
+        }
+        if surfaces::panel_button(&mut row_ui, p, Icon::Plus, "New file…").clicked() {
+            open_file_dialog(
+                ctx,
+                FileDialogState::NewFile {
+                    parent: root.to_string(),
+                },
+            );
+        }
+        if surfaces::panel_button(&mut row_ui, p, Icon::FolderPlus, "New folder…").clicked() {
+            open_file_dialog(
+                ctx,
+                FileDialogState::NewFolder {
+                    parent: root.to_string(),
+                },
+            );
+        }
     }
     dispatch_search(&mut row_ui, files, backend, changed);
 }
@@ -924,6 +1355,9 @@ fn viewer(
         diagnostics.len(),
     );
     let mut reload = toolbar.reload;
+    if toolbar.attach_file {
+        attach_file_to_chat(app, &active, &location, &buffer.text);
+    }
     if toolbar.export {
         let file = local_path(&location, &active);
         match viewers::export_csv(&file) {
@@ -1293,7 +1727,7 @@ struct GotoLine {
 }
 
 /// Scrolls `path` to `line` (0-based) on the next frame that renders it.
-fn request_goto_line(ctx: &egui::Context, path: &str, line: usize) {
+pub(crate) fn request_goto_line(ctx: &egui::Context, path: &str, line: usize) {
     let seq = GOTO_LINE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ctx.data_mut(|data| {
         data.insert_temp(
@@ -2182,24 +2616,317 @@ fn large_file_note(ui: &mut Ui, p: &Palette) {
     surfaces::hairline(ui, p);
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutlineHeading {
+    pub level: u8,
+    pub title: String,
+    /// 0-based line number in the Markdown source.
+    pub line: usize,
+}
+
+/// Extracts ATX headings (`#` through `######`) outside fenced code blocks.
+pub(crate) fn markdown_outline(text: &str) -> Vec<OutlineHeading> {
+    let mut headings = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let trimmed = line.trim_start();
+        if let Some((marker, length)) = fence {
+            let repeats = trimmed.chars().take_while(|c| *c == marker).count();
+            if repeats >= length && trimmed[repeats..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let marker = trimmed.chars().next().unwrap();
+            let length = trimmed.chars().take_while(|c| *c == marker).count();
+            fence = Some((marker, length));
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if indent > 3 {
+            continue;
+        }
+        let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+        if !(1..=6).contains(&hashes) {
+            continue;
+        }
+        let after = &trimmed[hashes..];
+        if !after.is_empty() && !after.starts_with([' ', '\t']) {
+            continue;
+        }
+        let mut title = after.trim();
+        if title.ends_with('#') {
+            let without = title.trim_end_matches('#');
+            if without.is_empty() || without.ends_with([' ', '\t']) {
+                title = without.trim_end();
+            }
+        }
+        if title.is_empty() {
+            continue;
+        }
+        headings.push(OutlineHeading {
+            level: hashes as u8,
+            title: title.to_string(),
+            line: index,
+        });
+    }
+    headings
+}
+
+fn markdown_outline_cached(ctx: &egui::Context, path: &str, text: &str) -> Vec<OutlineHeading> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let fingerprint = hasher.finish();
+    let id = Id::unique(("files-md-outline-cache", path));
+    if let Some((cached, headings)) =
+        ctx.data(|data| data.get_temp::<(u64, Vec<OutlineHeading>)>(id))
+        && cached == fingerprint
+    {
+        return headings;
+    }
+    let headings = markdown_outline(text);
+    ctx.data_mut(|data| data.insert_temp(id, (fingerprint, headings.clone())));
+    headings
+}
+
 fn markdown_view(ui: &mut Ui, md: &mut Markdown, p: &Palette, path: &str, text: &str) {
+    let ctx = ui.ctx().clone();
+    let headings = markdown_outline_cached(&ctx, path, text);
+    let available = ui.available_width();
+    let show_outline = !headings.is_empty() && available >= 520.0;
+    if !show_outline {
+        ScrollArea::vertical()
+            .id_salt(("files-md-scroll", path))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let inner = available.clamp(240.0, 760.0);
+                let side = ((available - inner) * 0.5).max(12.0);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(side);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(inner);
+                        md.show_at(ui, Id::unique(("files-md", path)), text, p);
+                    });
+                });
+                ui.add_space(24.0);
+            });
+        return;
+    }
+    const OUTLINE_WIDTH: f32 = 190.0;
+    let body = ui.available_rect_before_wrap();
+    let outline_rect = Rect::from_min_max(
+        body.min,
+        egui::Pos2::new(body.left() + OUTLINE_WIDTH, body.bottom()),
+    );
+    let preview_rect = Rect::from_min_max(
+        egui::Pos2::new(body.left() + OUTLINE_WIDTH, body.top()),
+        body.max,
+    );
+    let selected_id = Id::unique(("files-md-active-heading", path));
+    let selected = ctx
+        .data(|data| data.get_temp::<usize>(selected_id))
+        .unwrap_or(usize::MAX);
+    let mut jump: Option<usize> = None;
+    {
+        let mut outline_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(outline_rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        outline_ui.set_clip_rect(outline_rect);
+        outline_ui.add_space(12.0);
+        outline_ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Outline")
+                    .font(theme::font_semibold(theme::TEXT_MICRO))
+                    .color(p.fg_muted),
+            );
+        });
+        outline_ui.add_space(4.0);
+        ScrollArea::vertical()
+            .id_salt(("files-md-outline", path))
+            .max_height(outline_rect.height() - 36.0)
+            .auto_shrink([false, false])
+            .show(&mut outline_ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (index, heading) in headings.iter().enumerate() {
+                    let indent = (heading.level.saturating_sub(1) as f32 * 8.0).min(40.0);
+                    let label = heading.title.clone();
+                    let is_selected = selected == index;
+                    let (rect, response) = ui.allocate_exact_size(
+                        Vec2::new((ui.available_width() - 8.0).max(60.0), 24.0),
+                        Sense::click(),
+                    );
+                    response.widget_info(|| {
+                        let mut info = egui::WidgetInfo::labeled(egui::Role::Button, true, &label);
+                        info.selected = Some(is_selected);
+                        info
+                    });
+                    crate::widgets::pointer(ui, &response);
+                    let row = Rect::from_min_max(
+                        egui::Pos2::new(rect.left() + 6.0, rect.top()),
+                        egui::Pos2::new(rect.right() - 2.0, rect.bottom()),
+                    );
+                    if is_selected {
+                        ui.painter().rect_filled(
+                            row,
+                            CornerRadius::same(theme::radius::SM),
+                            p.selection,
+                        );
+                    } else if response.hovered() {
+                        ui.painter().rect_filled(
+                            row,
+                            CornerRadius::same(theme::radius::SM),
+                            p.hover,
+                        );
+                    }
+                    let galley = surfaces::truncated_galley(
+                        ui,
+                        label,
+                        theme::font(12.5),
+                        if is_selected {
+                            p.selection_fg
+                        } else {
+                            p.fg_muted
+                        },
+                        (row.width() - indent - 10.0).max(24.0),
+                    );
+                    ui.painter().galley(
+                        egui::Pos2::new(
+                            row.left() + 4.0 + indent,
+                            row.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        if is_selected {
+                            p.selection_fg
+                        } else {
+                            p.fg_muted
+                        },
+                    );
+                    if response.clicked()
+                        || response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        jump = Some(index);
+                        ctx.data_mut(|data| data.insert_temp(selected_id, index));
+                    }
+                }
+            });
+    }
+    ui.painter().vline(
+        outline_rect.right(),
+        Rangef::new(outline_rect.top(), outline_rect.bottom()),
+        Stroke::new(0.5, surfaces::edge_muted(p)),
+    );
+    let mut preview_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(preview_rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    preview_ui.set_clip_rect(preview_rect);
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len().max(1);
     ScrollArea::vertical()
         .id_salt(("files-md-scroll", path))
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show(&mut preview_ui, |ui| {
             let available = ui.available_width();
             let inner = available.clamp(240.0, 760.0);
             let side = ((available - inner) * 0.5).max(12.0);
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.add_space(side);
-                ui.vertical(|ui| {
-                    ui.set_max_width(inner);
-                    md.show_at(ui, Id::unique(("files-md", path)), text, p);
+            let mut sections: Vec<(Option<usize>, usize, usize)> = Vec::new();
+            let first_heading = headings.first().map(|heading| heading.line).unwrap_or(0);
+            if first_heading > 0 {
+                sections.push((None, 0, first_heading.min(total_lines)));
+            }
+            for (index, heading) in headings.iter().enumerate() {
+                let start = heading.line.min(lines.len());
+                let end = headings
+                    .get(index + 1)
+                    .map(|next| next.line)
+                    .unwrap_or(lines.len())
+                    .min(lines.len());
+                sections.push((Some(index), start, end.max(start)));
+            }
+            for (heading_index, start, end) in sections {
+                let chunk = lines[start..end].join("\n");
+                if chunk.trim().is_empty() {
+                    continue;
+                }
+                let start_cursor = ui.cursor().min;
+                ui.horizontal(|ui| {
+                    ui.add_space(side);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(inner);
+                        md.show_at(
+                            ui,
+                            Id::unique((
+                                "files-md",
+                                path,
+                                heading_index.unwrap_or(usize::MAX),
+                                start,
+                            )),
+                            &chunk,
+                            p,
+                        );
+                    });
                 });
-            });
+                let end_cursor = ui.cursor().min;
+                if let Some(target) = jump
+                    && heading_index == Some(target)
+                {
+                    let rect = Rect::from_min_max(
+                        start_cursor,
+                        egui::Pos2::new(
+                            start_cursor.x + available,
+                            end_cursor.y.max(start_cursor.y + 24.0),
+                        ),
+                    );
+                    ui.scroll_to_rect(rect, Some(Align::TOP));
+                }
+            }
             ui.add_space(24.0);
         });
+}
+
+/// Attaches the open text file to the active chat composer as a bounded inline
+/// context chip using the existing composer attachment mechanism.
+fn attach_file_to_chat(app: &mut RustChamber, path: &str, location: &str, text: &str) {
+    let name = file_name(path);
+    let relative = display_path(location, path);
+    let body = if text.len() > attachments::MAX_CONTEXT_BYTES {
+        let note = format!(
+            "\n\n… (truncated at {} KB)",
+            attachments::MAX_CONTEXT_BYTES / 1024
+        );
+        let mut cut = attachments::MAX_CONTEXT_BYTES.saturating_sub(note.len());
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}{}", &text[..cut], note)
+    } else {
+        text.to_string()
+    };
+    let description = format!("File · {relative}");
+    match attachments::context_attachment(&body, &name, &description) {
+        Ok(item) => {
+            let key = app.model.active_id().unwrap_or("home").to_string();
+            let label = item.file.name.clone().unwrap_or_else(|| name.clone());
+            app.model.add_attachment(&key, item);
+            app.model.toast(
+                ToastKind::Success,
+                format!("Attached {label} to chat context."),
+            );
+        }
+        Err(error) => app.model.toast(
+            ToastKind::Error,
+            format!("Could not attach {name}: {}", sentence(&error)),
+        ),
+    }
 }
 
 fn loading_file(
@@ -2505,6 +3232,7 @@ struct ToolbarResult {
     export: bool,
     format: bool,
     toggle_diagnostics: bool,
+    attach_file: bool,
 }
 
 #[derive(Default)]
@@ -2645,7 +3373,7 @@ fn toolbar(
     let status_width = if ready { STATUS_SLOT } else { 0.0 };
 
     let available = content.available_width();
-    let actions_width = 4.0 * (surfaces::PANEL_ACTION + 4.0);
+    let actions_width = 5.0 * (surfaces::PANEL_ACTION + 4.0);
     let mut plan = ToolbarFlags {
         wrap: false,
         stats: false,
@@ -2771,6 +3499,10 @@ fn toolbar(
             ctx.copy_text(buffer.text.clone());
             ctx.memory_mut(|memory| memory.data.insert_temp(copied_id, now));
             ctx.request_repaint_after(Duration::from_millis(1600));
+        }
+        let attach = surfaces::panel_action(ui, p, Icon::Paperclip, ready, "Attach file to chat");
+        if attach.clicked() {
+            result.attach_file = true;
         }
         let find = surfaces::panel_action(ui, p, Icon::Search, true, "Find in file");
         if find.clicked() {
@@ -3802,20 +4534,26 @@ struct TreeRow {
 fn collect_rows(
     files: &FilesState,
     root: &str,
+    rules: &rchamber_app::IgnoreRules,
     ctx: &egui::Context,
     backend: &Backend,
     connected: bool,
 ) -> Vec<TreeRow> {
     let mut rows = Vec::new();
     if let Some(entries) = files.tree.get(root) {
-        collect_children(&mut rows, entries, files, ctx, backend, connected, 0);
+        collect_children(
+            &mut rows, entries, root, rules, files, ctx, backend, connected, 0,
+        );
     }
     rows
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_children(
     rows: &mut Vec<TreeRow>,
     entries: &[FileEntry],
+    root: &str,
+    rules: &rchamber_app::IgnoreRules,
     files: &FilesState,
     ctx: &egui::Context,
     backend: &Backend,
@@ -3837,6 +4575,21 @@ fn collect_children(
 
     for entry in ordered {
         let directory = is_directory(entry);
+        if !rules.is_empty() {
+            let relative = Path::new(&entry.path)
+                .strip_prefix(root)
+                .ok()
+                .map(|rest| {
+                    rest.components()
+                        .map(|component| component.as_os_str().to_string_lossy().to_string())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .unwrap_or_default();
+            if rules.is_ignored(&relative, directory) {
+                continue;
+            }
+        }
         let open = directory && files.expanded.contains(&entry.path);
         rows.push(TreeRow {
             path: entry.path.clone(),
@@ -3848,9 +4601,17 @@ fn collect_children(
 
         if open {
             match files.tree.get(&entry.path) {
-                Some(children) => {
-                    collect_children(rows, children, files, ctx, backend, connected, depth + 1)
-                }
+                Some(children) => collect_children(
+                    rows,
+                    children,
+                    root,
+                    rules,
+                    files,
+                    ctx,
+                    backend,
+                    connected,
+                    depth + 1,
+                ),
                 None => {
                     if connected {
                         request_directory(ctx, backend, &entry.path, false);
@@ -4681,5 +5442,63 @@ mod tests {
             data.insert_temp(editor::definition_result_id(2), definition_result(2, "dup"));
         });
         assert!(take_definition_result(&ctx).is_none());
+    }
+
+    #[test]
+    fn markdown_outline_parses_atx_headings_and_skips_code_fences() {
+        let text = "\
+# Title
+
+Intro paragraph with # not a heading.
+
+## Setup ##
+
+```bash
+# comment inside code
+## still code
+```
+
+### Deep *emphasis*
+   ## Indented heading
+####### Too many hashes
+#NoSpace
+
+~~~
+# tilde fence
+~~~
+";
+        let headings = markdown_outline(text);
+        let summary: Vec<(u8, &str, usize)> = headings
+            .iter()
+            .map(|heading| (heading.level, heading.title.as_str(), heading.line))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (1, "Title", 0),
+                (2, "Setup", 4),
+                (3, "Deep *emphasis*", 11),
+                (2, "Indented heading", 12),
+            ]
+        );
+        assert!(markdown_outline("no headings here").is_empty());
+    }
+
+    #[test]
+    fn attach_file_caps_the_context_chip_size() {
+        let text = "x".repeat(attachments::MAX_CONTEXT_BYTES + 100);
+        let note = format!(
+            "\n\n… (truncated at {} KB)",
+            attachments::MAX_CONTEXT_BYTES / 1024
+        );
+        let mut cut = attachments::MAX_CONTEXT_BYTES.saturating_sub(note.len());
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let bounded = format!("{}{}", &text[..cut], note);
+        assert!(bounded.len() <= attachments::MAX_CONTEXT_BYTES);
+        let item = attachments::context_attachment(&bounded, "big.txt", "File · big.txt")
+            .expect("bounded body fits");
+        assert!(item.file.description.unwrap_or_default().contains("File"));
     }
 }

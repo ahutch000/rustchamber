@@ -14,6 +14,105 @@ const UNTRACKED_LIST_LIMIT: usize = 4 * 1024 * 1024;
 const UNTRACKED_FILE_LIMIT: usize = 8 * 1024 * 1024;
 const CONTEXT_LINES: u32 = 3;
 
+/// From→to gitlink (submodule) pointer summary. Subjects are looked up from
+/// local git history only; when a commit is not fetched locally the subject is
+/// `None` and the UI shows the short SHA with an honest note.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubmodulePointer {
+    pub old_sha: Option<String>,
+    pub new_sha: Option<String>,
+    pub old_subject: Option<String>,
+    pub new_subject: Option<String>,
+    /// The worktree submodule reports uncommitted changes (`-dirty` in diff).
+    pub dirty: bool,
+}
+
+impl SubmodulePointer {
+    pub fn short_old(&self) -> Option<String> {
+        self.old_sha.as_deref().map(short_sha)
+    }
+
+    pub fn short_new(&self) -> Option<String> {
+        self.new_sha.as_deref().map(short_sha)
+    }
+}
+
+pub fn short_sha(sha: &str) -> String {
+    sha.chars().take(7).collect()
+}
+
+/// Parses `-Subproject commit` / `+Subproject commit` lines from a gitlink
+/// patch. Returns `None` when the patch has no pointer lines.
+pub fn parse_submodule_pointer(patch: &str) -> Option<SubmodulePointer> {
+    let mut pointer = SubmodulePointer::default();
+    let mut found = false;
+    for line in patch.lines() {
+        for (prefix, old) in [
+            ("-Subproject commit ", true),
+            ("+Subproject commit ", false),
+        ] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                found = true;
+                let mut text = rest.trim();
+                if let Some(stripped) = text.strip_suffix("-dirty") {
+                    pointer.dirty = true;
+                    text = stripped.trim();
+                }
+                let sha = text.split_whitespace().next().unwrap_or("");
+                let valid = (4..=64).contains(&sha.len())
+                    && sha.chars().all(|character| character.is_ascii_hexdigit());
+                if valid {
+                    let sha = sha.to_ascii_lowercase();
+                    if old {
+                        pointer.old_sha = Some(sha);
+                    } else {
+                        pointer.new_sha = Some(sha);
+                    }
+                }
+            }
+        }
+    }
+    found.then_some(pointer)
+}
+
+fn submodule_subject(repo: &Path, path: &str, sha: &str) -> Option<String> {
+    const MAX_SUBJECT_CHARS: usize = 120;
+    if !(4..=64).contains(&sha.len())
+        || !sha.chars().all(|character| character.is_ascii_hexdigit())
+        || sha.starts_with('-')
+    {
+        return None;
+    }
+    let _ = valid_path(path).ok()?;
+    let mut candidates: Vec<&Path> = vec![repo];
+    let submodule_path = repo.join(path);
+    if submodule_path.is_dir() {
+        candidates.insert(0, submodule_path.as_path());
+    }
+    for candidate in candidates {
+        if let Ok(captured) = run_capture(candidate, &["log", "-1", "--format=%s", sha], None, 4096)
+        {
+            let text = String::from_utf8_lossy(&captured.stdout);
+            let subject = text.lines().next().unwrap_or("").trim();
+            if !subject.is_empty() {
+                return Some(subject.chars().take(MAX_SUBJECT_CHARS).collect());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_submodule_pointer(repo: &Path, path: &str, patch: &str) -> Option<SubmodulePointer> {
+    let mut pointer = parse_submodule_pointer(patch).unwrap_or_default();
+    if let Some(old) = pointer.old_sha.clone() {
+        pointer.old_subject = submodule_subject(repo, path, &old);
+    }
+    if let Some(new) = pointer.new_sha.clone() {
+        pointer.new_subject = submodule_subject(repo, path, &new);
+    }
+    Some(pointer)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeFileDiff {
     pub file: String,
@@ -29,6 +128,7 @@ pub struct NativeFileDiff {
     pub copied: bool,
     pub mode_change: bool,
     pub submodule: bool,
+    pub submodule_pointer: Option<SubmodulePointer>,
     pub line_stageable: bool,
 }
 
@@ -52,6 +152,7 @@ impl From<&FilePatch> for NativeFileDiff {
             copied: file.copy,
             mode_change: file.mode_change,
             submodule: file.submodule,
+            submodule_pointer: None,
             line_stageable: file.line_stageable(),
         }
     }
@@ -102,13 +203,18 @@ fn diff_command(staged: bool, path: Option<&str>) -> Result<Vec<String>, GitErro
     Ok(args)
 }
 
-fn parse_diff_output(captured: &Captured) -> DiffResult {
+fn parse_diff_output(repo: &Path, captured: &Captured) -> DiffResult {
     let text = String::from_utf8_lossy(&captured.stdout);
     let parsed = parse_patch(&text);
     let mut files: Vec<NativeFileDiff> = parsed.files.iter().map(NativeFileDiff::from).collect();
     // A capped capture can stop mid-hunk; drop the last (possibly incomplete) file.
     if captured.truncated {
         files.pop();
+    }
+    for file in &mut files {
+        if file.submodule {
+            file.submodule_pointer = resolve_submodule_pointer(repo, &file.file, &file.patch);
+        }
     }
     DiffResult {
         files,
@@ -121,7 +227,7 @@ fn parse_diff_output(captured: &Captured) -> DiffResult {
 pub fn worktree_diff(repo: &Path, path: Option<&str>) -> Result<DiffResult, GitError> {
     let args = diff_command(false, path)?;
     let captured = run_args(repo, &args, None, DIFF_BYTE_LIMIT)?;
-    let mut result = parse_diff_output(&captured);
+    let mut result = parse_diff_output(repo, &captured);
     let filter = match path {
         Some(path) => Some(valid_repo_path(path)?.to_string()),
         None => None,
@@ -154,11 +260,97 @@ pub fn worktree_diff(repo: &Path, path: Option<&str>) -> Result<DiffResult, GitE
     Ok(result)
 }
 
+/// Read-only branch comparison metadata: the upstream of the checked-out
+/// branch (when one is configured), its merge-base with `HEAD`, and the list
+/// of local branches that can be picked as a base.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchBaseInfo {
+    pub upstream: Option<String>,
+    pub merge_base: Option<String>,
+    pub branches: Vec<String>,
+}
+
+fn valid_revision(revision: &str) -> Result<&str, GitError> {
+    let revision = revision.trim();
+    if revision.is_empty() {
+        return Err(GitError::Failed("branch base is empty".into()));
+    }
+    if revision.starts_with('-')
+        || revision
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(GitError::Failed("branch base is invalid".into()));
+    }
+    Ok(revision)
+}
+
+/// Computes the merge-base of two revisions. Returns `None` when the history
+/// is unrelated or either revision is missing.
+pub fn merge_base(repo: &Path, left: &str, right: &str) -> Result<Option<String>, GitError> {
+    let left = valid_revision(left)?;
+    let right = valid_revision(right)?;
+    let args = vec![
+        "merge-base".to_string(),
+        left.to_string(),
+        right.to_string(),
+    ];
+    match run_args(repo, &args, None, DEFAULT_CAPTURE_BYTES) {
+        Ok(captured) => {
+            let text = String::from_utf8_lossy(&captured.stdout).trim().to_string();
+            Ok((!text.is_empty()).then_some(text))
+        }
+        Err(GitError::Failed(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Detects the checked-out branch's upstream and lists local branches.
+pub fn branch_base_info(repo: &Path) -> Result<BranchBaseInfo, GitError> {
+    let branches = crate::repo::branches(repo)?;
+    let upstream = {
+        let args = vec![
+            "rev-parse".to_string(),
+            "--abbrev-ref".into(),
+            "--symbolic-full-name".into(),
+            "@{upstream}".into(),
+        ];
+        match run_args(repo, &args, None, DEFAULT_CAPTURE_BYTES) {
+            Ok(captured) => {
+                let name = String::from_utf8_lossy(&captured.stdout).trim().to_string();
+                (!name.is_empty()).then_some(name)
+            }
+            Err(_) => None,
+        }
+    };
+    let merge_base = match upstream.as_deref() {
+        Some(upstream) => merge_base(repo, upstream, "HEAD")?,
+        None => None,
+    };
+    Ok(BranchBaseInfo {
+        upstream,
+        merge_base,
+        branches,
+    })
+}
+
+/// Read-only diff of the current branch against the merge-base with `base`:
+/// equivalent to `git diff <base>...HEAD`.
+pub fn branch_diff(repo: &Path, base: &str) -> Result<DiffResult, GitError> {
+    let base = valid_revision(base)?;
+    let mut args = diff_command(false, None)?;
+    // Drop the empty `--`-less command shape: replace the staged flag with the
+    // three-dot range. `diff_command(false, None)` never adds `--cached`.
+    args.push(format!("{base}...HEAD"));
+    let captured = run_args(repo, &args, None, DIFF_BYTE_LIMIT)?;
+    Ok(parse_diff_output(repo, &captured))
+}
+
 /// Staged changes (index against `HEAD`). Works on an unborn branch.
 pub fn cached_diff(repo: &Path, path: Option<&str>) -> Result<DiffResult, GitError> {
     let args = diff_command(true, path)?;
     let captured = run_args(repo, &args, None, DIFF_BYTE_LIMIT)?;
-    Ok(parse_diff_output(&captured))
+    Ok(parse_diff_output(repo, &captured))
 }
 
 pub fn load_snapshot(repo: &Path) -> Result<GitSnapshot, GitError> {

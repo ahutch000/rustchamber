@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Id, Layout, Margin, Pos2, Rect, Response, RichText,
-    ScrollArea, Sense, Stroke, Ui, Vec2,
+    Sense, Stroke, Ui, Vec2,
 };
 
 use crate::icons::{self, Icon};
@@ -33,6 +33,12 @@ const TAB_LABEL_GAP: f32 = 6.0;
 const TAB_CLOSE: f32 = 20.0;
 const TAB_CLOSE_GAP: f32 = 4.0;
 const TAB_MAX_WIDTH: f32 = 224.0;
+const TAB_MIN_WIDTH: f32 = 72.0;
+const TAB_CLOSEABLE_MIN: f32 = 92.0;
+const TAB_OVERFLOW_WIDTH: f32 = 30.0;
+/// Below this width a tab drops its inline close button to keep the label
+/// readable; middle-click, the context menu and the overflow menu still close it.
+const TAB_CLOSE_VISIBLE_WIDTH: f32 = 96.0;
 const MODE_ICON: f32 = 14.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -276,28 +282,40 @@ pub fn panel_header(
     if is_strip {
         let available = (actions_left - row.left() - 8.0).max(0.0);
         if available > 24.0 {
+            let widths: Vec<f32> = tabs.iter().map(|tab| measure_tab(ui, p, tab)).collect();
+            let mins: Vec<f32> = tabs
+                .iter()
+                .enumerate()
+                .map(|(index, tab)| {
+                    let floor = if tab.closable {
+                        TAB_CLOSEABLE_MIN
+                    } else {
+                        TAB_MIN_WIDTH
+                    };
+                    widths[index].min(floor)
+                })
+                .collect();
+            let active = tabs.iter().position(|tab| tab.active).unwrap_or(0);
+            let plan = plan_tab_strip(&widths, &mins, available, active);
+            let tabs_width: f32 = plan.visible.iter().map(|(_, width)| *width).sum();
+            let overflow_width = if plan.overflow.is_empty() {
+                0.0
+            } else {
+                TAB_OVERFLOW_WIDTH
+            };
+            let used = (tabs_width + overflow_width).min(available);
             let strip_rect = Rect::from_min_max(
                 Pos2::new(row.left(), row.top()),
-                Pos2::new(row.left() + available, row.bottom()),
+                Pos2::new(row.left() + used, row.bottom()),
             );
-            let content_width: f32 = tabs.iter().map(|tab| measure_tab(ui, p, tab)).sum();
             let mut strip_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(strip_rect)
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            let indicator_id = strip_ui.scope_id().with("indicator");
-            ScrollArea::horizontal()
-                .id_salt(("panel-tabs", ui.scope_id()))
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .auto_shrink([false, true])
-                .show(&mut strip_ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.horizontal(|ui| {
-                        panel_tabs(ui, p, tabs, strip_rect, indicator_id, &mut result);
-                    });
-                });
-            content_right = (strip_rect.left() + content_width).min(strip_rect.right()) + 8.0;
+            strip_ui.spacing_mut().item_spacing.x = 0.0;
+            panel_tabs(&mut strip_ui, p, tabs, strip_rect, &plan, &mut result);
+            content_right = (strip_rect.right() + 8.0).min(actions_left);
         }
     } else if let Some(tab) = tabs.first() {
         content_right = paint_mode_label(ui, p, tab, row, actions_left - 4.0);
@@ -364,6 +382,7 @@ fn measure_tab(ui: &Ui, p: &Palette, tab: &PanelTab) -> f32 {
         + close
 }
 
+#[cfg(test)]
 fn tab_drop_target(rects: &[Rect], pointer_x: f32, from: usize) -> Option<usize> {
     if rects.is_empty() || from >= rects.len() {
         return None;
@@ -376,43 +395,138 @@ fn tab_drop_target(rects: &[Rect], pointer_x: f32, from: usize) -> Option<usize>
     (target < rects.len() && target != from).then_some(target)
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabStripPlan {
+    pub visible: Vec<(usize, f32)>,
+    pub overflow: Vec<usize>,
+}
+
+/// Deterministic tab strip layout: natural widths when everything fits, shrink
+/// toward readable minimums when tight, and a window around the active tab plus
+/// an overflow menu when even that is not enough (no hidden horizontal scroll).
+pub fn plan_tab_strip(widths: &[f32], mins: &[f32], available: f32, active: usize) -> TabStripPlan {
+    let count = widths.len();
+    if count == 0 {
+        return TabStripPlan::default();
+    }
+    let active = active.min(count - 1);
+    let total: f32 = widths.iter().sum();
+    if total <= available {
+        return TabStripPlan {
+            visible: widths.iter().copied().enumerate().collect(),
+            overflow: Vec::new(),
+        };
+    }
+    let mins: Vec<f32> = widths
+        .iter()
+        .enumerate()
+        .map(|(index, width)| {
+            mins.get(index)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, (*width).max(0.0))
+        })
+        .collect();
+    let min_total: f32 = mins.iter().sum();
+    if min_total <= available {
+        let extra = (available - min_total).max(0.0);
+        let slack: f32 = widths
+            .iter()
+            .zip(&mins)
+            .map(|(width, min)| (width - min).max(0.0))
+            .sum();
+        let factor = if slack > 0.0 {
+            (extra / slack).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let visible = widths
+            .iter()
+            .enumerate()
+            .map(|(index, width)| (index, mins[index] + (width - mins[index]).max(0.0) * factor))
+            .collect();
+        return TabStripPlan {
+            visible,
+            overflow: Vec::new(),
+        };
+    }
+    let budget = (available - TAB_OVERFLOW_WIDTH).max(0.0);
+    let active_width = mins[active].min(budget);
+    let mut start = active;
+    let mut end = active + 1;
+    let mut used = active_width;
+    loop {
+        let mut progressed = false;
+        if end < count && used + mins[end] <= budget {
+            used += mins[end];
+            end += 1;
+            progressed = true;
+        }
+        if start > 0 && used + mins[start - 1] <= budget {
+            used += mins[start - 1];
+            start -= 1;
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+    }
+    let mut visible: Vec<(usize, f32)> = (start..end).map(|index| (index, mins[index])).collect();
+    let leftover = (budget - used).max(0.0);
+    if leftover > 0.0 {
+        let slack: f32 = visible
+            .iter()
+            .map(|(index, width)| (widths[*index] - *width).max(0.0))
+            .sum();
+        if slack > 0.0 {
+            let factor = (leftover / slack).clamp(0.0, 1.0);
+            for (index, width) in &mut visible {
+                let natural = widths[*index];
+                *width = (*width + (natural - *width).max(0.0) * factor).min(natural);
+            }
+        }
+    }
+    let overflow: Vec<usize> = (0..count)
+        .filter(|index| *index < start || *index >= end)
+        .collect();
+    TabStripPlan { visible, overflow }
+}
+
 fn panel_tabs(
     ui: &mut Ui,
     p: &Palette,
     tabs: &[PanelTab],
     strip: Rect,
-    indicator_id: Id,
+    plan: &TabStripPlan,
     result: &mut PanelHeader,
 ) {
-    let mut rects = Vec::with_capacity(tabs.len());
-    let mut hits = Vec::with_capacity(tabs.len());
-    for (index, tab) in tabs.iter().enumerate() {
-        let width = measure_tab(ui, p, tab);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, TAB_HEIGHT), Sense::hover());
+    let mut rects: Vec<Rect> = vec![Rect::NOTHING; tabs.len()];
+    let mut hits: Vec<Option<Response>> = vec![None; tabs.len()];
+    for (index, width) in &plan.visible {
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new((*width).max(1.0), TAB_HEIGHT), Sense::hover());
         let hit = ui.interact(
             rect,
-            Id::unique(("panel-tab", ui.scope_id(), index)),
+            Id::unique(("panel-tab", ui.scope_id(), *index)),
             Sense::click_and_drag(),
         );
-        if tab.active
-            && !strip.contains_rect(rect)
-            && !ui.ctx().input(|input| input.pointer.any_down())
-        {
-            ui.scroll_to_rect(rect, Some(Align::Center));
-        }
-        rects.push(rect);
-        hits.push(hit);
+        rects[*index] = rect;
+        hits[*index] = Some(hit);
     }
+    let visible_indices: Vec<usize> = plan.visible.iter().map(|(index, _)| *index).collect();
+    let visible_rects: Vec<Rect> = visible_indices.iter().map(|index| rects[*index]).collect();
 
     let pointer = ui.ctx().input(|input| input.pointer.interact_pos());
     let mut dragged: Option<usize> = None;
-    for (index, hit) in hits.iter().enumerate() {
-        if hit.dragged_by(egui::PointerButton::Primary) {
-            dragged = Some(index);
+    for index in &visible_indices {
+        if let Some(hit) = &hits[*index]
+            && hit.dragged_by(egui::PointerButton::Primary)
+        {
+            dragged = Some(*index);
         }
     }
     let drag_offset = dragged
-        .and_then(|index| hits[index].total_drag_delta())
+        .and_then(|index| hits[index].as_ref().and_then(|hit| hit.total_drag_delta()))
         .unwrap_or_default();
     let strip_hit = Rect::from_min_max(
         Pos2::new(strip.left(), strip.top() - 16.0),
@@ -420,7 +534,7 @@ fn panel_tabs(
     );
     let slot = match (dragged, pointer) {
         (Some(_), Some(pos)) if strip_hit.contains(pos) => Some(
-            rects
+            visible_rects
                 .iter()
                 .take_while(|rect| pos.x > rect.center().x)
                 .count(),
@@ -433,27 +547,21 @@ fn panel_tabs(
         .iter()
         .enumerate()
         .map(|(index, tab)| {
-            if !tab.closable {
+            if !tab.closable || !visible_indices.contains(&index) {
                 return false;
             }
             pointer_pos.is_some_and(|pos| tab_close_rect(rects[index]).contains(pos))
         })
         .collect();
 
-    if let Some(active) = tabs.iter().position(|tab| tab.active) {
+    if let Some(active) = tabs.iter().position(|tab| tab.active)
+        && visible_indices.contains(&active)
+    {
         let target = rects[active];
-        let x = motion::Motion::from_id(indicator_id.with("x"))
-            .with_duration(motion::TAB)
-            .with_easing(motion::Easing::Decelerate)
-            .value(ui.ctx(), target.left());
-        let width = motion::Motion::from_id(indicator_id.with("w"))
-            .with_duration(motion::TAB_SIZE)
-            .with_easing(motion::Easing::Decelerate)
-            .value(ui.ctx(), target.width());
         ui.painter().rect_filled(
             Rect::from_min_size(
-                Pos2::new(x, strip.bottom() - widgets::TAB_UNDERLINE),
-                Vec2::new(width, widgets::TAB_UNDERLINE),
+                Pos2::new(target.left(), strip.bottom() - widgets::TAB_UNDERLINE),
+                Vec2::new(target.width(), widgets::TAB_UNDERLINE),
             ),
             CornerRadius {
                 nw: 2,
@@ -465,16 +573,19 @@ fn panel_tabs(
         );
     }
 
-    for (index, tab) in tabs.iter().enumerate() {
-        if dragged == Some(index) {
+    for index in &visible_indices {
+        if dragged == Some(*index) {
             continue;
         }
+        let Some(hit) = &hits[*index] else {
+            continue;
+        };
         let hover = motion::hover_fade(
             ui,
-            hits[index].id.with("hover"),
-            (hits[index].hovered() || close_hovers[index]) && !tab.active,
+            hit.id.with("hover"),
+            (hit.hovered() || close_hovers[*index]) && !tabs[*index].active,
         );
-        paint_panel_tab(ui, p, tab, rects[index], hover, 1.0);
+        paint_panel_tab(ui, p, &tabs[*index], rects[*index], hover, 1.0);
     }
     if let Some(index) = dragged {
         paint_panel_tab(
@@ -487,19 +598,102 @@ fn panel_tabs(
         );
     }
 
-    if let (Some(_), Some(slot)) = (dragged, slot) {
-        let center_y = rects
+    if let (Some(from), Some(slot)) = (dragged, slot) {
+        let center_y = visible_rects
             .first()
             .map_or(strip.center().y, |rect| rect.center().y);
-        let x = match rects.get(slot) {
+        let x = match visible_rects.get(slot) {
             Some(rect) => rect.left() - 1.0,
-            None => rects.last().map_or(strip.left(), |rect| rect.right() + 1.0),
+            None => visible_rects
+                .last()
+                .map_or(strip.left(), |rect| rect.right() + 1.0),
         };
         ui.painter().rect_filled(
             Rect::from_min_size(Pos2::new(x - 1.0, center_y - 9.0), Vec2::new(2.0, 18.0)),
             CornerRadius::same(1),
             p.primary,
         );
+        let target = match visible_indices.get(slot) {
+            Some(index) => *index,
+            None => *visible_indices.last().unwrap_or(&from),
+        };
+        if target != from {
+            result.reorder = Some((from, target));
+        }
+    }
+
+    // Overflow menu for tabs that do not fit at the minimum readable width.
+    if !plan.overflow.is_empty() {
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(TAB_OVERFLOW_WIDTH, TAB_HEIGHT), Sense::click());
+        let response = ui.interact(
+            rect,
+            Id::unique(("panel-tab-overflow", ui.scope_id())),
+            Sense::click(),
+        );
+        widgets::pointer(ui, &response);
+        let popup_id = ui.scope_id().with("panel-tab-overflow-popup");
+        let open_id = ui.scope_id().with("panel-tab-overflow-open");
+        let mut open = ui
+            .ctx()
+            .data(|data| data.get_temp::<bool>(open_id))
+            .unwrap_or(false);
+        if response.clicked() {
+            open = !open;
+        }
+        let hovered = response.hovered() || open;
+        if hovered {
+            ui.painter().rect_filled(
+                rect.shrink2(Vec2::new(2.0, 8.0)),
+                CornerRadius::same(theme::radius::SM),
+                p.hover,
+            );
+        }
+        icons::paint(
+            ui,
+            Icon::More,
+            Rect::from_center_size(rect.center(), Vec2::splat(15.0)),
+            if hovered { p.fg } else { p.fg_muted },
+        );
+        let hidden = plan.overflow.len();
+        let label = format!("More tabs ({hidden} hidden)");
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.clone()));
+        let response = response.on_hover_text(format!("{hidden} more tab(s)"));
+        let mut held = open;
+        let shown = egui::Popup::from_response(&response)
+            .id(popup_id)
+            .open_bool(&mut held)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+            .frame(crate::theme::popover_frame(p))
+            .gap(4.0)
+            .show(|ui| {
+                ui.set_min_width(210.0);
+                for (index, tab) in tabs.iter().enumerate() {
+                    let label = if tab.active {
+                        format!("{}  ·  current", tab.label)
+                    } else {
+                        tab.label.clone()
+                    };
+                    if widgets::menu_item(ui, &label, Some(tab.icon), None, p).clicked() {
+                        result.select = Some(index);
+                        ui.close();
+                    }
+                }
+                if let Some(active) = tabs.iter().position(|tab| tab.active)
+                    && tabs[active].closable
+                {
+                    widgets::menu_separator(ui, p);
+                    if widgets::menu_item(ui, "Close current tab", Some(Icon::Close), None, p)
+                        .clicked()
+                    {
+                        result.close = Some(active);
+                        ui.close();
+                    }
+                }
+            });
+        let still_open = shown.is_some() && held;
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(open_id, still_open));
     }
 
     let mut close_clicked: Option<usize> = None;
@@ -508,11 +702,16 @@ fn panel_tabs(
     let mut menu_close_panel = false;
     let zone = panel_zone(ui.ctx());
 
-    for (index, tab) in tabs.iter().enumerate() {
-        if tab.closable && dragged.is_none() {
+    for index in &visible_indices {
+        let index = *index;
+        let tab = &tabs[index];
+        let Some(hit) = hits[index].clone() else {
+            continue;
+        };
+        if tab.closable && dragged.is_none() && rects[index].width() >= TAB_CLOSE_VISIBLE_WIDTH {
             let rect = rects[index];
             let close_rect = tab_close_rect(rect);
-            let visible = tab.active || hits[index].hovered() || close_hovers[index];
+            let visible = tab.active || hit.hovered() || close_hovers[index];
             if visible {
                 let close_response = ui.interact(
                     close_rect,
@@ -542,7 +741,6 @@ fn panel_tabs(
             }
         }
 
-        let hit = hits[index].clone();
         if hit.clicked() && close_clicked != Some(index) {
             result.select = Some(index);
         }
@@ -580,12 +778,6 @@ fn panel_tabs(
                 }),
             );
         } else if hit.drag_stopped_by(egui::PointerButton::Primary) {
-            if let Some(pos) = pointer
-                && strip_hit.contains(pos)
-                && let Some(target) = tab_drop_target(&rects, pos.x, index)
-            {
-                result.reorder = Some((index, target));
-            }
             set_tab_drag(
                 ui.ctx(),
                 Some(TabDrag {
@@ -643,7 +835,7 @@ fn tab_close_rect(tab_rect: Rect) -> Rect {
 }
 
 fn paint_panel_tab(ui: &Ui, p: &Palette, tab: &PanelTab, rect: Rect, hover: f32, opacity: f32) {
-    let close_reserve = if tab.closable {
+    let close_reserve = if tab.closable && rect.width() >= TAB_CLOSE_VISIBLE_WIDTH {
         TAB_CLOSE + TAB_CLOSE_GAP
     } else {
         0.0
@@ -1504,5 +1696,61 @@ mod tests {
 
         assert_eq!(selected, Some(0));
         assert_eq!(closed, Some(0));
+    }
+
+    #[test]
+    fn tab_strip_keeps_natural_widths_when_everything_fits() {
+        let plan = plan_tab_strip(&[110.0, 140.0], &[64.0, 64.0], 320.0, 0);
+        assert_eq!(plan.overflow, Vec::<usize>::new());
+        assert_eq!(plan.visible, vec![(0, 110.0), (1, 140.0)]);
+    }
+
+    #[test]
+    fn tab_strip_shrinks_every_tab_before_hiding_any() {
+        let plan = plan_tab_strip(&[150.0, 150.0, 150.0], &[80.0, 80.0, 80.0], 300.0, 1);
+        assert_eq!(plan.overflow, Vec::<usize>::new());
+        assert_eq!(plan.visible.len(), 3);
+        let total: f32 = plan.visible.iter().map(|(_, width)| width).sum();
+        assert!(total <= 300.01, "total {total}");
+        for (_, width) in &plan.visible {
+            assert!(*width >= 80.0 && *width <= 150.0, "width {width}");
+        }
+    }
+
+    #[test]
+    fn tab_strip_overflows_around_the_active_tab_with_room_for_the_menu() {
+        let widths = [110.0; 6];
+        let mins = [70.0; 6];
+        let plan = plan_tab_strip(&widths, &mins, 220.0, 3);
+        assert!(!plan.overflow.is_empty());
+        assert!(plan.visible.iter().any(|(index, _)| *index == 3));
+        let total: f32 =
+            plan.visible.iter().map(|(_, width)| width).sum::<f32>() + TAB_OVERFLOW_WIDTH;
+        assert!(total <= 220.01, "total {total}");
+        assert_eq!(
+            plan.visible.len() + plan.overflow.len(),
+            widths.len(),
+            "every tab is either visible or in the overflow menu"
+        );
+        for (_, width) in &plan.visible {
+            assert!(*width >= 60.0, "width {width}");
+        }
+    }
+
+    #[test]
+    fn tab_strip_always_keeps_the_active_tab_reachable() {
+        let widths = [140.0; 5];
+        let mins = [70.0; 5];
+        for active in 0..5 {
+            let plan = plan_tab_strip(&widths, &mins, 160.0, active);
+            assert!(plan.visible.iter().any(|(index, _)| *index == active));
+            let total: f32 = plan.visible.iter().map(|(_, width)| width).sum::<f32>()
+                + if plan.overflow.is_empty() {
+                    0.0
+                } else {
+                    TAB_OVERFLOW_WIDTH
+                };
+            assert!(total <= 160.01, "active {active} total {total}");
+        }
     }
 }

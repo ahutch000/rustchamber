@@ -5,7 +5,7 @@ use eframe::egui::{
     self, Align, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense, Stroke, TextStyle, Ui,
     Vec2, WidgetText,
 };
-use rchamber_api::models::{Message, Outcome, Part, Session};
+use rchamber_api::models::{Outcome, Session};
 use rchamber_app::format::{compact_number, money, relative_time};
 use rchamber_app::workspace::{SessionFolder, paths_match};
 use rchamber_app::{Action, Connection, ProjectEntry, ProjectSort, SessionGrouping, ToastKind};
@@ -120,6 +120,20 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         .filter(|session| session.parent_id.is_none())
         .cloned()
         .collect();
+    let pinned_lists: Vec<(rchamber_app::PinnedList, Vec<String>)> = {
+        let known: HashSet<String> = roots.iter().map(|session| session.id.clone()).collect();
+        app.model
+            .workspace_store
+            .visible_pinned_lists(&known)
+            .into_iter()
+            .map(|(list, ids)| {
+                (
+                    list.clone(),
+                    ids.into_iter().map(str::to_string).collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+    };
 
     let in_progress: Vec<Session> = if show_in_progress {
         roots
@@ -213,6 +227,16 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     } else {
         sessions.to_vec()
     };
+    let run_groups: Vec<crate::runs::RunGroup> = app
+        .ui
+        .runs
+        .state
+        .groups
+        .iter()
+        .rev()
+        .filter(|group| group.has_active_sessions() || !group.launch_done)
+        .cloned()
+        .collect();
 
     let duration = motion_time(&ctx, DISCLOSURE_SECONDS);
     let detailed = display.detailed_rows;
@@ -230,6 +254,70 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         .auto_shrink([false, false])
         .max_height(body_height)
         .show(ui, |ui| {
+            crate::schedule::sidebar_entry(ui, app, &p);
+            if quiz.is_empty() && !run_groups.is_empty() {
+                caption(ui, &p, "Parallel runs");
+                for group in &run_groups {
+                    let title = if group.title.trim().is_empty() {
+                        "Parallel run"
+                    } else {
+                        group.title.trim()
+                    };
+                    let label = format!("{title}  ·  {}", group.progress_label());
+                    let (row, response) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), ROW_HEIGHT),
+                        Sense::click(),
+                    );
+                    widgets::pointer(ui, &response);
+                    if response.hovered() {
+                        ui.painter().rect_filled(
+                            row.shrink2(Vec2::new(ROW_PAD_END, 2.0)),
+                            CornerRadius::same(theme::radius::SM),
+                            p.hover,
+                        );
+                    }
+                    icons::paint(
+                        ui,
+                        Icon::Layers,
+                        Rect::from_center_size(
+                            egui::Pos2::new(row.left() + ROW_STATE_CENTER, row.center().y),
+                            Vec2::splat(MARK),
+                        ),
+                        p.fg_muted,
+                    );
+                    let galley = WidgetText::from(
+                        RichText::new(label)
+                            .font(theme::font(theme::TEXT_UI_LABEL))
+                            .color(p.fg),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        (row.width() - ROW_TEXT_INSET - ROW_END_INSET).max(40.0),
+                        TextStyle::Body,
+                    );
+                    ui.painter().galley(
+                        egui::Pos2::new(
+                            row.left() + ROW_TEXT_INSET,
+                            row.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        p.fg,
+                    );
+                    let accessible = format!(
+                        "Parallel runs {title}, {} of {} finished. Open the run overview.",
+                        group.done_count(),
+                        group.total_count()
+                    );
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, accessible.clone())
+                    });
+                    if response.clicked() {
+                        crate::runs::open_overview(app);
+                    }
+                }
+                ui.add_space(SECTION_GAP);
+            }
             if !quiz.is_empty() {
                 caption(ui, &p, "Search results");
                 if search_results.is_empty() {
@@ -269,7 +357,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                     empty_state(ui, &p, false);
                 } else {
                     let show_all = app.ui.timeline_show_all;
-                    let height = roots_height(&sessions, &roots, detailed, show_all, &ctx);
+                    let height = roots_height(app, &sessions, &roots, detailed, show_all, &ctx);
                     let reveal = motion::Animated::new("sidebar/timeline")
                         .with_duration(duration)
                         .with_easing(motion::Easing::EaseOut)
@@ -288,6 +376,47 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                     });
                 }
             } else {
+                for (list, ids) in &pinned_lists {
+                    let rows: Vec<Session> = ids
+                        .iter()
+                        .filter_map(|id| roots.iter().find(|session| &session.id == id).cloned())
+                        .collect();
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let collapsed_key = format!("pinned:{}", list.id);
+                    let collapsed = app
+                        .model
+                        .workspace_store
+                        .collapsed_sections
+                        .contains(&collapsed_key);
+                    let event = pinned_list_header(ui, app, &p, list, rows.len(), collapsed);
+                    if event.toggle {
+                        toggle_section(app, &collapsed_key);
+                    }
+                    let collapsed = app
+                        .model
+                        .workspace_store
+                        .collapsed_sections
+                        .contains(&collapsed_key);
+                    let height = flat_height(rows.len(), detailed, true);
+                    let reveal = motion::Animated::new(("sidebar/pinned", list.id.as_str()))
+                        .with_duration(duration)
+                        .with_easing(motion::Easing::EaseOut)
+                        .bool(&ctx, !collapsed);
+                    disclosure(ui, height, reveal, |ui| {
+                        for session in &rows {
+                            let event = session_row(
+                                ui, app, &p, &sessions, session, 0, detailed, false, false, false,
+                                false,
+                            );
+                            if event.open {
+                                select = Some(session.id.clone());
+                            }
+                        }
+                    });
+                }
+
                 if !in_progress.is_empty() {
                     let collapsed = app
                         .model
@@ -306,7 +435,8 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                         .collapsed_sections
                         .contains("in_progress");
                     let show_all = app.ui.in_progress_show_all;
-                    let height = roots_height(&sessions, &in_progress, detailed, show_all, &ctx);
+                    let height =
+                        roots_height(app, &sessions, &in_progress, detailed, show_all, &ctx);
                     let reveal = motion::Animated::new("sidebar/in-progress")
                         .with_duration(duration)
                         .with_easing(motion::Easing::EaseOut)
@@ -380,6 +510,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                             show_all,
                             &app.ui.show_all_folders,
                             &ctx,
+                            &app.leads,
                         );
                         let reveal = motion::Animated::new("sidebar/chats")
                             .with_duration(duration)
@@ -455,6 +586,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                             show_all,
                             &app.ui.show_all_folders,
                             &ctx,
+                            &app.leads,
                         )
                     };
                     let reveal = motion::Animated::new(("sidebar/project", &project.id))
@@ -563,6 +695,17 @@ fn header(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             Stroke::new(theme::BORDER, p.border),
         );
         let mut right = rect.right() - HEADER_PAD_X;
+        let scheduled = header_action(
+            ui,
+            p,
+            rect.center().y,
+            &mut right,
+            Icon::CalendarClock,
+            "scheduled-tasks",
+        );
+        if scheduled.on_hover_text("Scheduled tasks").clicked() {
+            crate::schedule::open_list(app);
+        }
         let plus = header_action(
             ui,
             p,
@@ -1173,6 +1316,7 @@ fn layout_height(
     loose_show_all: bool,
     show_all_folders: &HashSet<String>,
     ctx: &egui::Context,
+    leads: &rchamber_app::LeadStore,
 ) -> f32 {
     let mut height = 0.0;
     for group in &layout.folders {
@@ -1184,11 +1328,11 @@ fn layout_height(
             height += EMPTY_ROW_HEIGHT + BOTTOM_GAP;
         } else {
             let show_all = show_all_folders.contains(&group.folder.id);
-            height += roots_height(all, &group.sessions, detailed, show_all, ctx);
+            height += roots_height_ids(all, &group.sessions, detailed, show_all, ctx, leads);
         }
     }
     if !layout.loose.is_empty() {
-        height += roots_height(all, &layout.loose, detailed, loose_show_all, ctx);
+        height += roots_height_ids(all, &layout.loose, detailed, loose_show_all, ctx, leads);
     }
     height
 }
@@ -1259,7 +1403,7 @@ fn folder_section(
     let height = if group.sessions.is_empty() {
         EMPTY_ROW_HEIGHT + BOTTOM_GAP
     } else {
-        roots_height(all, &group.sessions, detailed, show_all, ctx)
+        roots_height(app, all, &group.sessions, detailed, show_all, ctx)
     };
     let reveal = if collapsed { 0.0 } else { 1.0 };
     let mut select = None;
@@ -1873,6 +2017,157 @@ fn section_header(
     )
 }
 
+struct PinnedListEvent {
+    toggle: bool,
+}
+
+fn pinned_list_header(
+    ui: &mut Ui,
+    app: &mut RustChamber,
+    p: &Palette,
+    list: &rchamber_app::PinnedList,
+    count: usize,
+    collapsed: bool,
+) -> PinnedListEvent {
+    let (slot, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), SECTION_HEIGHT),
+        Sense::hover(),
+    );
+    let menu_open = app.ui.pinned_list_menu.as_deref() == Some(list.id.as_str());
+    let trigger_rect = Rect::from_center_size(
+        egui::Pos2::new(
+            slot.right() - GRID_INSET - MENU_TRIGGER * 0.5,
+            slot.center().y,
+        ),
+        Vec2::splat(MENU_TRIGGER),
+    );
+    let trigger = ui.interact(
+        trigger_rect,
+        egui::Id::unique(("pinned-list-menu-trigger", list.id.as_str())),
+        Sense::click(),
+    );
+    crate::widgets::pointer(ui, &trigger);
+    let label_rect = Rect::from_min_max(
+        slot.min,
+        egui::Pos2::new(trigger_rect.left() - 2.0, slot.bottom()),
+    );
+    let response = ui.interact(
+        label_rect,
+        egui::Id::unique(("pinned-list-header", list.id.as_str())),
+        Sense::click(),
+    );
+    crate::widgets::pointer(ui, &response);
+    let hovered = hover_amount(ui.ctx(), response.id.with("hover"), response.hovered());
+    if hovered > 0.01 {
+        ui.painter().rect_filled(
+            label_rect,
+            CornerRadius::same(theme::radius::SM),
+            p.fade(p.hover, hovered),
+        );
+    }
+    let left = slot.left() + SECTION_LABEL_INSET;
+    let chevron_center = egui::Pos2::new(left + SECTION_CHEVRON * 0.5, slot.center().y);
+    icons::paint(
+        ui,
+        if collapsed {
+            Icon::ChevronRight
+        } else {
+            Icon::ChevronDown
+        },
+        Rect::from_center_size(chevron_center, Vec2::splat(SECTION_CHEVRON)),
+        p.fg_muted,
+    );
+    let text_left = chevron_center.x + SECTION_CHEVRON * 0.5 + 6.0;
+    let menu_visible = menu_open
+        || motion::popup(
+            ui.ctx(),
+            egui::Id::unique(("pinned-list-menu", list.id.as_str())).with("popup"),
+            false,
+        )
+        .is_some();
+    let color = if response.hovered() || trigger.hovered() || menu_visible || menu_open {
+        p.fg
+    } else {
+        p.fg_muted
+    };
+    let text = format!("{} ({})", list.name, count);
+    let galley = WidgetText::from(
+        RichText::new(text)
+            .font(theme::font_medium(theme::TEXT_META))
+            .color(color),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (trigger_rect.left() - text_left - 8.0).max(20.0),
+        TextStyle::Body,
+    );
+    ui.painter().galley(
+        egui::Pos2::new(text_left, slot.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    if response.hovered() || trigger.hovered() || menu_visible || menu_open {
+        menu_trigger_paint(ui, p, menu_open, trigger.hovered(), trigger_rect);
+    }
+    let menu_id = egui::Id::unique(("pinned-list-menu", list.id.as_str()));
+    let mut open = menu_open;
+    let mut items: Vec<egui::Response> = Vec::new();
+    let session_id = list.id.clone();
+    let list_name = list.name.clone();
+    menu_popup(ui.ctx(), &trigger, menu_id, &mut open, p, 4.0, |ui, _| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.set_width(200.0);
+        let up = crate::widgets::menu_item(ui, "Move up", Some(Icon::ArrowUp), None, p);
+        if up.clicked() {
+            app.model.move_pinned_list(&session_id, -1);
+            app.ui.pinned_list_menu = None;
+        }
+        items.push(up);
+        let down = crate::widgets::menu_item(ui, "Move down", Some(Icon::ArrowDown), None, p);
+        if down.clicked() {
+            app.model.move_pinned_list(&session_id, 1);
+            app.ui.pinned_list_menu = None;
+        }
+        items.push(down);
+        ui.add_space(2.0);
+        crate::widgets::hline(ui, p, 0.0);
+        ui.add_space(2.0);
+        let rename = crate::widgets::menu_item(ui, "Rename", Some(Icon::Pencil), None, p);
+        if rename.clicked() {
+            app.ui.pinned_list_rename = Some((session_id.clone(), list_name.clone()));
+            app.ui.pinned_list_menu = None;
+        }
+        items.push(rename);
+        let remove = crate::widgets::menu_item_destructive(
+            ui,
+            "Remove list",
+            Some(Icon::Trash),
+            None,
+            true,
+            p,
+        );
+        if remove.clicked() {
+            app.model.remove_pinned_list(&session_id);
+            app.ui.pinned_list_menu = None;
+        }
+        items.push(remove);
+    });
+    menu_nav_focus(ui.ctx(), menu_id, open, &items);
+    if trigger.clicked() {
+        app.ui.pinned_list_menu = if menu_open {
+            None
+        } else {
+            Some(list.id.clone())
+        };
+    } else if !open && app.ui.pinned_list_menu.as_deref() == Some(list.id.as_str()) {
+        app.ui.pinned_list_menu = None;
+    }
+    PinnedListEvent {
+        toggle: response.clicked() && !trigger.clicked(),
+    }
+}
+
 fn menu_shown(row_hovered: bool, trigger_hovered: bool, menu_visible: bool) -> bool {
     row_hovered || trigger_hovered || menu_visible
 }
@@ -2079,8 +2374,69 @@ fn session_row(
     let running = running_since.is_some();
     let pending = permission_pending(app, &session.id);
     let unread = app.model.is_unread(session);
+    let marked_unread = app.model.workspace_store.is_marked_unread(&session.id);
     let pinned = app.model.is_pinned(session);
     let work = app.model.is_work(session);
+    let worktree_tag = session
+        .directory()
+        .and_then(|directory| app.model.workspace_store.worktree_for_path(directory))
+        .map(|record| format!("{} · {}", record.name, record.branch));
+    let lead_tag = if app.leads.is_lead(&session.id) {
+        Some(if app.leads.is_active_lead(&session.id) {
+            "Lead".to_string()
+        } else {
+            "Lead (stopped)".to_string()
+        })
+    } else if app.leads.lead_for_child(&session.id).is_some() {
+        Some("Lead child".to_string())
+    } else {
+        None
+    };
+    let tag_text = worktree_tag.clone().or_else(|| lead_tag.clone());
+    let tag_galley = tag_text.as_ref().map(|text| {
+        ui.painter()
+            .layout_no_wrap(text.clone(), theme::font_mono(10.0), p.fg_muted)
+    });
+    let tag_width = tag_galley
+        .as_ref()
+        .map(|galley| galley.size().x + 8.0 + 6.0)
+        .unwrap_or(0.0);
+    let state_note = if pending {
+        "needs permission"
+    } else if running {
+        "running"
+    } else if unread {
+        "unread"
+    } else if pinned {
+        "pinned"
+    } else {
+        ""
+    };
+    let mut accessible = session.title().to_string();
+    if !state_note.is_empty() {
+        accessible.push_str(", ");
+        accessible.push_str(state_note);
+    }
+    if let Some(tag) = &worktree_tag {
+        accessible.push_str(", worktree ");
+        accessible.push_str(tag);
+    }
+    if let Some(tag) = &lead_tag {
+        accessible.push_str(", ");
+        accessible.push_str(tag);
+    }
+    if let Some(meta) = rchamber_app::multirun::meta_from_session(session)
+        && !meta.is_fused()
+    {
+        accessible.push_str(&format!(
+            ", parallel run {} of {}",
+            meta.index + 1,
+            meta.total.max(1)
+        ));
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, active, accessible.clone())
+    });
     let title_color = if active || selected {
         p.fg
     } else if depth > 0 {
@@ -2117,7 +2473,15 @@ fn session_row(
     } else if session.outcome == Some(Outcome::Failed) {
         ui.painter().circle_filled(state_center, 3.0, p.red);
     } else if unread {
-        ui.painter().circle_filled(state_center, 2.5, p.primary);
+        ui.painter().circle_filled(
+            state_center,
+            if marked_unread { 3.0 } else { 2.5 },
+            p.primary,
+        );
+        if marked_unread {
+            ui.painter()
+                .circle_stroke(state_center, 5.0, Stroke::new(1.5, p.primary));
+        }
     } else {
         ui.painter().circle_filled(state_center, 2.0, p.fg_muted);
     }
@@ -2166,7 +2530,7 @@ fn session_row(
                 .map(|galley| galley.size().x + 4.0)
                 .unwrap_or(0.0)
         };
-        ROW_END_INSET + meta_width + marker_width
+        ROW_END_INSET + meta_width + marker_width + tag_width
     };
     let title_left = card.left() + ROW_TEXT_INSET;
     let title_room = (card.right() - title_left - trailing).max(40.0);
@@ -2270,6 +2634,20 @@ fn session_row(
                     egui::Pos2::new(end - MARK * 0.5, mark_y),
                     Vec2::splat(MARK),
                 ),
+                p.fg_muted,
+            );
+            end -= MARK + 4.0;
+        }
+        if let Some(galley) = &tag_galley {
+            let chip = Rect::from_min_size(
+                egui::Pos2::new(end - galley.size().x - 8.0, card.center().y - 8.0),
+                Vec2::new(galley.size().x + 8.0, 16.0),
+            );
+            ui.painter()
+                .rect_filled(chip, CornerRadius::same(4), p.tag_bg);
+            ui.painter().galley(
+                egui::Pos2::new(chip.left() + 4.0, card.center().y - galley.size().y * 0.5),
+                galley.clone(),
                 p.fg_muted,
             );
         }
@@ -2376,6 +2754,17 @@ fn session_row(
             } else {
                 app.ui.selected_sessions.insert(session.id.clone());
             }
+        } else if ui.input(|input| input.modifiers.shift) && !active {
+            let next = !app.model.workspace_store.is_marked_unread(&session.id);
+            app.model.set_session_unread_local(&session.id, next);
+            app.model.toast(
+                ToastKind::Info,
+                if next {
+                    "Marked as unread"
+                } else {
+                    "Marked as read"
+                },
+            );
         } else {
             open = true;
         }
@@ -2493,9 +2882,7 @@ fn root_list(
         roots.len().min(MAX_VISIBLE_ROOTS)
     };
     for root in roots.iter().take(shown) {
-        let has_children = all
-            .iter()
-            .any(|session| session.parent_id.as_deref() == Some(root.id.as_str()));
+        let has_children = !child_sessions(app, all, &root.id).is_empty();
         let expanded = tree_expanded(ctx, &root.id);
         let event = session_row(
             ui,
@@ -2530,6 +2917,31 @@ fn root_list(
     ListOutcome { select, show_all }
 }
 
+/// Ids of the sessions shown under `parent_id`: server-reported child
+/// sessions first, then sessions handed to it as a lead (local mapping),
+/// without duplicates.
+fn child_ids(leads: &rchamber_app::LeadStore, all: &[Session], parent_id: &str) -> Vec<String> {
+    let mut out: Vec<String> = all
+        .iter()
+        .filter(|session| session.parent_id.as_deref() == Some(parent_id))
+        .map(|session| session.id.clone())
+        .collect();
+    for child in leads.children_sessions(parent_id, all) {
+        if !out.iter().any(|existing| existing == &child.id) {
+            out.push(child.id.clone());
+        }
+    }
+    out
+}
+
+/// Sessions shown under `parent_id` (see [`child_ids`]).
+fn child_sessions<'a>(app: &RustChamber, all: &'a [Session], parent_id: &str) -> Vec<&'a Session> {
+    child_ids(&app.leads, all, parent_id)
+        .into_iter()
+        .filter_map(|id| all.iter().find(|session| session.id == id))
+        .collect()
+}
+
 fn render_children(
     ui: &mut Ui,
     app: &mut RustChamber,
@@ -2541,13 +2953,15 @@ fn render_children(
     show_project: bool,
     select: &mut Option<String>,
 ) {
-    for child in all
-        .iter()
-        .filter(|session| session.parent_id.as_deref() == Some(parent_id))
-    {
-        let has_children = all
-            .iter()
-            .any(|session| session.parent_id.as_deref() == Some(child.id.as_str()));
+    let child_ids: Vec<String> = child_sessions(app, all, parent_id)
+        .into_iter()
+        .map(|session| session.id.clone())
+        .collect();
+    for child_id in child_ids {
+        let Some(child) = all.iter().find(|session| session.id == child_id) else {
+            continue;
+        };
+        let has_children = !child_sessions(app, all, &child.id).is_empty();
         let expanded = tree_expanded(ctx, &child.id);
         let event = session_row(
             ui,
@@ -2595,11 +3009,23 @@ fn row_height(depth: usize, detailed: bool) -> f32 {
 }
 
 fn roots_height(
+    app: &RustChamber,
     all: &[Session],
     roots: &[Session],
     detailed: bool,
     show_all: bool,
     ctx: &egui::Context,
+) -> f32 {
+    roots_height_ids(all, roots, detailed, show_all, ctx, &app.leads)
+}
+
+fn roots_height_ids(
+    all: &[Session],
+    roots: &[Session],
+    detailed: bool,
+    show_all: bool,
+    ctx: &egui::Context,
+    leads: &rchamber_app::LeadStore,
 ) -> f32 {
     let shown = if show_all {
         roots.len()
@@ -2610,7 +3036,7 @@ fn roots_height(
     for root in roots.iter().take(shown) {
         height += row_height(0, detailed);
         if tree_expanded(ctx, &root.id) {
-            height += subtree_height(all, ctx, &root.id);
+            height += subtree_height_ids(all, ctx, &root.id, leads);
         }
     }
     if roots.len() > MAX_VISIBLE_ROOTS {
@@ -2632,15 +3058,17 @@ fn flat_height(count: usize, detailed: bool, show_all: bool) -> f32 {
     height + BOTTOM_GAP
 }
 
-fn subtree_height(all: &[Session], ctx: &egui::Context, parent_id: &str) -> f32 {
+fn subtree_height_ids(
+    all: &[Session],
+    ctx: &egui::Context,
+    parent_id: &str,
+    leads: &rchamber_app::LeadStore,
+) -> f32 {
     let mut height = 0.0;
-    for child in all
-        .iter()
-        .filter(|session| session.parent_id.as_deref() == Some(parent_id))
-    {
+    for child in child_ids(leads, all, parent_id) {
         height += CHILD_ROW_HEIGHT;
-        if tree_expanded(ctx, &child.id) {
-            height += subtree_height(all, ctx, &child.id);
+        if tree_expanded(ctx, &child) {
+            height += subtree_height_ids(all, ctx, &child, leads);
         }
     }
     height
@@ -2778,6 +3206,20 @@ fn menu_trigger_paint(ui: &Ui, p: &Palette, active: bool, hovered: bool, rect: R
     );
 }
 
+/// Display title of a lead session for menus and toasts.
+fn lead_title(app: &RustChamber, lead_id: &str) -> String {
+    app.model
+        .sessions
+        .iter()
+        .find(|session| session.id == lead_id)
+        .map(|session| session.title().to_string())
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| {
+            let short: String = lead_id.chars().take(8).collect();
+            format!("Lead {short}")
+        })
+}
+
 fn session_menu(
     ui: &mut Ui,
     app: &mut RustChamber,
@@ -2791,6 +3233,11 @@ fn session_menu(
     let mut items: Vec<egui::Response> = Vec::new();
     let pinned = app.model.is_pinned(session);
     let work = app.model.is_work(session);
+    let marked_unread = app.model.workspace_store.is_marked_unread(&session.id);
+    let pinned_lists = app.model.workspace_store.pinned_lists.clone();
+    let exportable = app.model.active.as_ref().is_some_and(|chat| {
+        chat.session.id == session.id && crate::export::has_exportable_content(&chat.messages)
+    });
     menu_popup(ui.ctx(), trigger, id, &mut open, p, 4.0, |ui, _| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.set_width(236.0);
@@ -2847,6 +3294,73 @@ fn session_menu(
         items.push(response);
         let response = crate::widgets::menu_item(
             ui,
+            if marked_unread {
+                "Mark as read"
+            } else {
+                "Mark as unread"
+            },
+            Some(Icon::CircleDot),
+            None,
+            p,
+        );
+        if response.clicked() {
+            let next = !marked_unread;
+            app.model.set_session_unread_local(&session.id, next);
+            app.model.toast(
+                ToastKind::Info,
+                if next {
+                    "Marked as unread"
+                } else {
+                    "Marked as read"
+                },
+            );
+            app.ui.session_menu = None;
+        }
+        items.push(response);
+        ui.add_space(2.0);
+        crate::widgets::hline(ui, p, 0.0);
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            crate::widgets::section_label(ui, "Pin to", p);
+        });
+        for list in &pinned_lists {
+            let included = app.model.is_session_in_list(&list.id, &session.id);
+            let response = crate::widgets::menu_item_ex(
+                ui,
+                &list.name,
+                Some(Icon::Pin),
+                None,
+                included,
+                true,
+                p,
+            );
+            if response.clicked() {
+                if included {
+                    app.model.unpin_session_from_list(&list.id, &session.id);
+                    app.model
+                        .toast(ToastKind::Info, format!("Removed from {}", list.name));
+                } else {
+                    app.model.pin_session_to_list(&list.id, &session.id);
+                    app.model
+                        .toast(ToastKind::Success, format!("Pinned to {}", list.name));
+                }
+                app.ui.session_menu = None;
+            }
+            items.push(response);
+        }
+        let response = crate::widgets::menu_item(ui, "New list…", Some(Icon::Plus), None, p);
+        if response.clicked() {
+            app.ui.new_pinned_list = Some(session.id.clone());
+            app.ui.new_pinned_list_name.clear();
+            app.ui.session_menu = None;
+        }
+        items.push(response);
+        ui.add_space(2.0);
+        crate::widgets::hline(ui, p, 0.0);
+        ui.add_space(2.0);
+        let response = crate::widgets::menu_item(
+            ui,
             if work {
                 "Mark done"
             } else {
@@ -2865,26 +3379,152 @@ fn session_menu(
             app.ui.session_menu = None;
         }
         items.push(response);
+        // Lead-lite: flag as a lead, stop/resume, hand off or detach.
+        let is_lead = app.leads.is_lead(&session.id);
+        let active_lead = app.leads.is_active_lead(&session.id);
+        let response = crate::widgets::menu_item(
+            ui,
+            if !is_lead {
+                "Make this session a lead"
+            } else if active_lead {
+                "Stop leading"
+            } else {
+                "Resume leading"
+            },
+            Some(Icon::Bot),
+            None,
+            p,
+        );
+        if response.clicked() {
+            let now = rchamber_app::now_ms() as i64;
+            if !is_lead {
+                app.leads.make_lead(&session.id, now);
+                app.model.toast(
+                    ToastKind::Success,
+                    "This session is now a lead. Write a brief above the chat.",
+                );
+            } else if active_lead {
+                app.leads.stop_leading(&session.id, now);
+                app.model.toast(
+                    ToastKind::Info,
+                    "Stopped leading. The brief and child sessions are kept.",
+                );
+            } else {
+                app.leads.resume_leading(&session.id, now);
+                app.model.toast(ToastKind::Success, "Leading resumed.");
+            }
+            app.leads.save();
+            app.ui.session_menu = None;
+        }
+        items.push(response);
+        if let Some(parent) = app
+            .leads
+            .lead_for_child(&session.id)
+            .map(|lead| lead.session_id.clone())
+        {
+            let title = lead_title(app, &parent);
+            let response = crate::widgets::menu_item(
+                ui,
+                &format!("Detach from lead: {title}"),
+                Some(Icon::Close),
+                None,
+                p,
+            );
+            if response.clicked() {
+                app.leads.detach_child(&session.id);
+                app.leads.save();
+                app.model
+                    .toast(ToastKind::Info, "Session detached from its lead.");
+                app.ui.session_menu = None;
+            }
+            items.push(response);
+        } else if !is_lead {
+            let leads: Vec<(String, String)> = app
+                .leads
+                .leads
+                .values()
+                .filter(|lead| lead.session_id != session.id)
+                .map(|lead| (lead.session_id.clone(), lead_title(app, &lead.session_id)))
+                .collect();
+            if !leads.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    crate::widgets::section_label(ui, "Hand to lead", p);
+                });
+                for (lead_id, title) in leads {
+                    let response = crate::widgets::menu_item(
+                        ui,
+                        &format!("Hand to: {title}"),
+                        Some(Icon::Bot),
+                        None,
+                        p,
+                    );
+                    if response.clicked() {
+                        let now = rchamber_app::now_ms() as i64;
+                        match app.leads.handoff(&session.id, &lead_id, now) {
+                            Ok(()) => {
+                                app.leads.save();
+                                app.model.toast(
+                                    ToastKind::Success,
+                                    format!("Handed to {title}. The child session stays a normal session."),
+                                );
+                            }
+                            Err(error) => {
+                                app.model.toast(ToastKind::Warning, error);
+                            }
+                        }
+                        app.ui.session_menu = None;
+                    }
+                    items.push(response);
+                }
+            }
+        }
         ui.add_space(2.0);
         crate::widgets::hline(ui, p, 0.0);
         ui.add_space(2.0);
-        let response =
-            crate::widgets::menu_item(ui, "Export Markdown", Some(Icon::Download), None, p);
+        let response = crate::widgets::menu_item_ex(
+            ui,
+            "Export Markdown",
+            Some(Icon::Download),
+            None,
+            false,
+            exportable,
+            p,
+        );
+        let response = if exportable {
+            response
+        } else {
+            response.on_hover_text("Open the session and exchange a message to export")
+        };
         if response.clicked() {
             export_markdown(app, session);
             app.ui.session_menu = None;
         }
         items.push(response);
+        let worktree_local = crate::worktrees::project_for_session(app, session).is_some();
+        let worktree_busy =
+            crate::worktrees::session_is_busy(app, &session.id) || running(app, session);
+        let worktree_enabled = worktree_local && !worktree_busy;
         let response = crate::widgets::menu_item_ex(
             ui,
             "Move to worktree",
             Some(Icon::Branch),
             None,
             false,
-            false,
+            worktree_enabled,
             p,
         );
-        let response = response.on_hover_text("Worktree support is coming next");
+        let response = if worktree_enabled {
+            response.on_hover_text("Create a worktree and move this idle session into it")
+        } else if worktree_busy {
+            response.on_hover_text("Wait for this session to finish before moving it")
+        } else {
+            response.on_hover_text("Worktrees are only available for local Git projects")
+        };
+        if response.clicked() {
+            crate::worktrees::open_for_session(app, &session.id);
+            app.ui.session_menu = None;
+        }
         items.push(response);
         let response =
             crate::widgets::menu_item(ui, "Move session…", Some(Icon::FolderInput), None, p);
@@ -3489,7 +4129,7 @@ fn expand_all(app: &mut RustChamber) {
     store.save();
 }
 
-fn mark_all_read(app: &mut RustChamber) {
+pub(crate) fn mark_all_read(app: &mut RustChamber) {
     let ids: Vec<String> = app
         .model
         .sessions
@@ -3497,9 +4137,16 @@ fn mark_all_read(app: &mut RustChamber) {
         .filter(|session| session.time.archived.is_none() && app.model.is_unread(session))
         .map(|session| session.id.clone())
         .collect();
-    if ids.is_empty() {
+    let local_unread = !app.model.workspace_store.unread_sessions.is_empty();
+    if ids.is_empty() && !local_unread {
         app.model
             .toast(ToastKind::Info, "Everything is already read");
+        return;
+    }
+    app.model.mark_all_read_local();
+    if ids.is_empty() {
+        app.model
+            .toast(ToastKind::Success, "Marked all sessions as read");
         return;
     }
     for id in &ids {
@@ -3567,121 +4214,7 @@ fn move_session(app: &mut RustChamber, session: &Session) {
 }
 
 pub(crate) fn export_markdown(app: &mut RustChamber, session: &Session) {
-    let markdown = match app
-        .model
-        .active
-        .as_ref()
-        .filter(|chat| chat.session.id == session.id)
-    {
-        Some(chat) => session_markdown(session, &chat.messages),
-        None => {
-            app.model
-                .toast(ToastKind::Info, "Open the session to export");
-            return;
-        }
-    };
-    let name = file_name(session.title());
-    let Some(path) = rfd::FileDialog::new()
-        .set_file_name(format!("{name}.md"))
-        .save_file()
-    else {
-        return;
-    };
-    match std::fs::write(&path, markdown) {
-        Ok(()) => app.model.toast(
-            ToastKind::Success,
-            format!("Exported to {}", path.display()),
-        ),
-        Err(error) => app
-            .model
-            .toast(ToastKind::Error, format!("Could not export: {error}")),
-    }
-}
-
-fn file_name(title: &str) -> String {
-    let name: String = title
-        .chars()
-        .map(|character| {
-            if character.is_alphanumeric() || character == '-' || character == '_' {
-                character
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = name.trim_matches('-');
-    if trimmed.is_empty() {
-        "session".into()
-    } else {
-        trimmed.chars().take(60).collect()
-    }
-}
-
-fn session_markdown(session: &Session, messages: &[Message]) -> String {
-    let mut out = format!("# {}\n\n", session.title());
-    out.push_str(&format!("- Session: `{}`\n", session.id));
-    if let Some(directory) = session.directory() {
-        out.push_str(&format!("- Directory: `{directory}`\n"));
-    }
-    let created = timestamp_label(session.time.created);
-    if !created.is_empty() {
-        out.push_str(&format!("- Created: {created}\n"));
-    }
-    out.push_str("\n---\n\n");
-    for message in messages {
-        match message {
-            Message::User(message) if !message.text.trim().is_empty() => {
-                out.push_str("## User\n\n");
-                out.push_str(message.text.trim());
-                out.push_str("\n\n");
-            }
-            Message::Assistant(message) => {
-                let text = message
-                    .content
-                    .iter()
-                    .filter_map(|part| match part {
-                        Part::Text(text) => Some(text.text.trim()),
-                        _ => None,
-                    })
-                    .filter(|text| !text.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                if !text.is_empty() {
-                    out.push_str("## Assistant\n\n");
-                    out.push_str(&text);
-                    out.push_str("\n\n");
-                }
-            }
-            Message::System(message) if !message.text.trim().is_empty() => {
-                out.push_str("## System\n\n");
-                out.push_str(message.text.trim());
-                out.push_str("\n\n");
-            }
-            Message::Compaction(message) => {
-                if let Some(text) = message
-                    .summary
-                    .as_deref()
-                    .or(message.text.as_deref())
-                    .filter(|text| !text.trim().is_empty())
-                {
-                    out.push_str("## Compaction\n\n");
-                    out.push_str(text.trim());
-                    out.push_str("\n\n");
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-fn timestamp_label(ms: f64) -> String {
-    if ms <= 0.0 {
-        return String::new();
-    }
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64)
-        .map(|datetime| datetime.format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_default()
+    crate::export::request_export(app, session);
 }
 
 fn project_color(project: &ProjectEntry, p: &Palette) -> egui::Color32 {
@@ -3707,6 +4240,8 @@ fn dialogs(ctx: &egui::Context, app: &mut RustChamber) {
     new_folder_dialog(ctx, app);
     folder_rename_dialog(ctx, app);
     delete_folder_dialog(ctx, app);
+    new_pinned_list_dialog(ctx, app);
+    pinned_list_rename_dialog(ctx, app);
     move_to_folder_dialog(ctx, app);
     delete_dialog(ctx, app);
     delete_bulk_dialog(ctx, app);
@@ -4037,6 +4572,122 @@ fn project_rename_dialog(ctx: &egui::Context, app: &mut RustChamber) {
         app.model.rename_project(&id, name.trim());
     } else {
         app.ui.project_rename = Some((id, name));
+    }
+}
+
+fn new_pinned_list_dialog(ctx: &egui::Context, app: &mut RustChamber) {
+    let Some(session_id) = app.ui.new_pinned_list.clone() else {
+        return;
+    };
+    let p = app.palette.clone();
+    let mut name = app.ui.new_pinned_list_name.clone();
+    let mut create = false;
+    let mut cancel = false;
+    let modal = egui::Modal::new(egui::Id::unique("new-pinned-list-modal"))
+        .frame(modal_frame(&p))
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(
+                RichText::new("New pinned list")
+                    .font(theme::font_semibold(15.0))
+                    .color(p.fg),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("The session is added to the list.")
+                    .font(theme::font(META_SIZE))
+                    .color(p.fg_muted),
+            );
+            ui.add_space(8.0);
+            let field_id = egui::Id::unique("new-pinned-list-field");
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut name)
+                    .id(field_id)
+                    .font(theme::font(13.0))
+                    .hint_text("List name")
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(8, 7)),
+            );
+            if !response.has_focus() {
+                response.request_focus();
+            }
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                create = true;
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if crate::widgets::primary_button(ui, "Create", Some(Icon::Check), &p).clicked() {
+                    create = true;
+                }
+                if crate::widgets::ghost_button(ui, "Cancel", None, &p).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if modal.backdrop_response.clicked() {
+        cancel = true;
+    }
+    if create && !name.trim().is_empty() {
+        app.model
+            .create_pinned_list_with_session(name.trim(), &session_id);
+        app.ui.new_pinned_list = None;
+        app.ui.new_pinned_list_name.clear();
+    } else if cancel {
+        app.ui.new_pinned_list = None;
+        app.ui.new_pinned_list_name.clear();
+    } else {
+        app.ui.new_pinned_list_name = name;
+    }
+}
+
+fn pinned_list_rename_dialog(ctx: &egui::Context, app: &mut RustChamber) {
+    let Some((id, mut name)) = app.ui.pinned_list_rename.take() else {
+        return;
+    };
+    let p = app.palette.clone();
+    let mut save = false;
+    let mut cancel = false;
+    let modal = egui::Modal::new(egui::Id::unique("pinned-list-rename-modal"))
+        .frame(modal_frame(&p))
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(
+                RichText::new("Rename pinned list")
+                    .font(theme::font_semibold(15.0))
+                    .color(p.fg),
+            );
+            ui.add_space(8.0);
+            let field_id = egui::Id::unique("pinned-list-rename-field");
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut name)
+                    .id(field_id)
+                    .font(theme::font(13.0))
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(8, 7)),
+            );
+            if !response.has_focus() {
+                response.request_focus();
+            }
+            if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                save = true;
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if crate::widgets::primary_button(ui, "Save", Some(Icon::Check), &p).clicked() {
+                    save = true;
+                }
+                if crate::widgets::ghost_button(ui, "Cancel", None, &p).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if modal.backdrop_response.clicked() || cancel {
+        return;
+    }
+    if save && !name.trim().is_empty() {
+        app.model.rename_pinned_list(&id, name.trim());
+    } else {
+        app.ui.pinned_list_rename = Some((id, name));
     }
 }
 
@@ -4627,6 +5278,8 @@ fn close_project_dialog(ctx: &egui::Context, app: &mut RustChamber) {
 mod tests {
     use std::collections::{HashMap, HashSet};
 
+    use rchamber_api::models::Message;
+
     use super::*;
 
     #[test]
@@ -4902,7 +5555,15 @@ mod tests {
         };
         egui::__run_test_ui(|ui| {
             let ctx = ui.ctx();
-            let height = layout_height(&all, &layout, false, false, &HashSet::new(), ctx);
+            let height = layout_height(
+                &all,
+                &layout,
+                false,
+                false,
+                &HashSet::new(),
+                ctx,
+                &rchamber_app::LeadStore::default(),
+            );
             let expected =
                 FOLDER_SLOT + EMPTY_ROW_HEIGHT + BOTTOM_GAP + FOLDER_SLOT + ROW_HEIGHT + BOTTOM_GAP;
             assert!((height - expected).abs() < 0.01);
@@ -4918,8 +5579,43 @@ mod tests {
         let roots = vec![all[0].clone()];
         egui::__run_test_ui(|ui| {
             let ctx = ui.ctx();
-            let height = roots_height(&all, &roots, false, false, ctx);
+            let height = roots_height_ids(
+                &all,
+                &roots,
+                false,
+                false,
+                ctx,
+                &rchamber_app::LeadStore::default(),
+            );
             let expected = ROW_HEIGHT + CHILD_ROW_HEIGHT + BOTTOM_GAP;
+            assert!((height - expected).abs() < 0.01);
+        });
+    }
+
+    #[test]
+    fn lead_children_are_grouped_under_their_lead_without_duplicates() {
+        let all = vec![
+            mk_session("lead", None, false),
+            mk_session("handed", None, false),
+            mk_session("server-child", Some("lead"), false),
+        ];
+        let mut leads = rchamber_app::LeadStore::default();
+        leads.make_lead("lead", 1);
+        leads.handoff("handed", "lead", 2).unwrap();
+        // A server-reported child handed to the same lead must appear once.
+        leads.handoff("server-child", "lead", 3).unwrap();
+        assert_eq!(
+            child_ids(&leads, &all, "lead"),
+            vec!["server-child".to_string(), "handed".to_string()]
+        );
+        // Stopping the lead keeps the grouping.
+        leads.stop_leading("lead", 4);
+        assert_eq!(child_ids(&leads, &all, "lead").len(), 2);
+        egui::__run_test_ui(|ui| {
+            let ctx = ui.ctx();
+            let roots = vec![all[0].clone()];
+            let height = roots_height_ids(&all, &roots, false, false, ctx, &leads);
+            let expected = ROW_HEIGHT + CHILD_ROW_HEIGHT * 2.0 + BOTTOM_GAP;
             assert!((height - expected).abs() < 0.01);
         });
     }
@@ -4931,9 +5627,10 @@ mod tests {
             .collect();
         egui::__run_test_ui(|ui| {
             let ctx = ui.ctx();
-            let collapsed = roots_height(&roots, &roots, false, false, ctx);
+            let leads = rchamber_app::LeadStore::default();
+            let collapsed = roots_height_ids(&roots, &roots, false, false, ctx, &leads);
             assert!((collapsed - (7.0 * ROW_HEIGHT + SHOW_MORE_HEIGHT + BOTTOM_GAP)).abs() < 0.01);
-            let expanded = roots_height(&roots, &roots, false, true, ctx);
+            let expanded = roots_height_ids(&roots, &roots, false, true, ctx, &leads);
             assert!((expanded - (10.0 * ROW_HEIGHT + SHOW_MORE_HEIGHT + BOTTOM_GAP)).abs() < 0.01);
         });
     }
@@ -4969,7 +5666,7 @@ mod tests {
             skills: Vec::new(),
             metadata: None,
         }))];
-        let markdown = session_markdown(&session, &messages);
+        let markdown = crate::export::session_markdown(&session, &messages, false);
         assert!(markdown.contains("# Untitled session"));
         assert!(markdown.contains("## User"));
         assert!(markdown.contains("Hello there"));
@@ -4977,7 +5674,10 @@ mod tests {
 
     #[test]
     fn file_names_are_safe() {
-        assert_eq!(file_name("Hello / world: test"), "Hello---world--test");
-        assert_eq!(file_name("   "), "session");
+        assert_eq!(
+            crate::export::export_file_name("Hello / world: test"),
+            "Hello---world--test"
+        );
+        assert_eq!(crate::export::export_file_name("   "), "session");
     }
 }

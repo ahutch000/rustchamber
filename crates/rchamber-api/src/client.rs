@@ -473,6 +473,63 @@ impl Client {
         self.delete(&format!("/api/session/{id}")).await
     }
 
+    /// Creates a child session carrying this session's history up to (but not
+    /// including) the message `before`. Passing `None` copies the full history.
+    pub async fn fork_session(
+        &self,
+        session: &str,
+        before: Option<&str>,
+    ) -> Result<Session, ApiError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            before: Option<&'a str>,
+        }
+        let envelope: Data<Session> = self
+            .post(&format!("/api/session/{session}/fork"), &Body { before })
+            .await?;
+        Ok(envelope.data)
+    }
+
+    /// Stages a reversible revert boundary before `message_id`. When `files`
+    /// is true the server also applies the file snapshot at that boundary.
+    pub async fn revert_stage(
+        &self,
+        session: &str,
+        message_id: &str,
+        files: bool,
+    ) -> Result<Value, ApiError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(rename = "messageID")]
+            message_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            files: Option<bool>,
+        }
+        let envelope: Data<Value> = self
+            .post(
+                &format!("/api/session/{session}/revert/stage"),
+                &Body {
+                    message_id,
+                    files: files.then_some(true),
+                },
+            )
+            .await?;
+        Ok(envelope.data)
+    }
+
+    pub async fn revert_commit(&self, session: &str) -> Result<(), ApiError> {
+        self.send_optional(self.request(
+            reqwest::Method::POST,
+            &format!("/api/session/{session}/revert/commit"),
+        ))
+        .await?;
+        Ok(())
+    }
+
+    pub async fn revert_clear(&self, session: &str) -> Result<(), ApiError> {
+        self.delete(&format!("/api/session/{session}/revert")).await
+    }
+
     pub async fn list_messages(&self, session: &str, limit: u32) -> Result<Vec<Message>, ApiError> {
         Ok(self.messages_page(session, limit).await?.data)
     }
@@ -1169,5 +1226,143 @@ mod tests {
         assert!(uri.contains("rchamber%20prompt%20a%20b.md"));
         let parsed = url::Url::parse(uri).unwrap();
         assert_eq!(parsed.to_file_path().unwrap(), path);
+    }
+
+    /// Minimal one-shot HTTP server: captures the raw request and answers with
+    /// the given status and JSON body. Returns the base URL and a handle that
+    /// yields the captured request line, headers and body.
+    async fn mock_server(
+        status: u16,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break buffer.len();
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(index) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buffer.len() < header_end + length {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let request = String::from_utf8_lossy(&buffer).to_string();
+            let reason = if status == 200 { "OK" } else { "Status" };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            request
+        });
+        (format!("http://{}", address), handle)
+    }
+
+    fn client_for(base: &str) -> Client {
+        Client::new(ClientConfig::new(base).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reply_permission_sends_decision_and_optional_message() {
+        let (base, server) = mock_server(204, "").await;
+        let client = client_for(&base);
+        client
+            .reply_permission("ses_1", "perm_2", "reject", Some("Use the formatter first"))
+            .await
+            .unwrap();
+        let request = server.await.unwrap();
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /api/session/ses_1/permission/perm_2/reply "));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["decision"], "reject");
+        assert_eq!(body["message"], "Use the formatter first");
+    }
+
+    #[tokio::test]
+    async fn fork_session_posts_boundary_and_decodes_child_session() {
+        let (base, server) = mock_server(
+            200,
+            r#"{"data":{"id":"ses_child","parentID":"ses_1","projectID":"p1","time":{"created":5,"updated":6}}}"#,
+        )
+        .await;
+        let client = client_for(&base);
+        let child = client.fork_session("ses_1", Some("msg_7")).await.unwrap();
+        assert_eq!(child.id, "ses_child");
+        assert_eq!(child.parent_id.as_deref(), Some("ses_1"));
+        let request = server.await.unwrap();
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /api/session/ses_1/fork "));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["before"], "msg_7");
+    }
+
+    #[tokio::test]
+    async fn fork_session_omits_before_when_copying_full_history() {
+        let (base, server) = mock_server(
+            200,
+            r#"{"data":{"id":"ses_child","projectID":"p1","time":{"created":5,"updated":6}}}"#,
+        )
+        .await;
+        let client = client_for(&base);
+        let child = client.fork_session("ses_1", None).await.unwrap();
+        assert_eq!(child.id, "ses_child");
+        let request = server.await.unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert!(body["before"].is_null());
+    }
+
+    #[tokio::test]
+    async fn revert_stage_posts_message_and_files_flag() {
+        let (base, server) = mock_server(200, r#"{"data":{"messageID":"msg_3","files":[]}}"#).await;
+        let client = client_for(&base);
+        let staged = client.revert_stage("ses_1", "msg_3", true).await.unwrap();
+        assert_eq!(staged["messageID"], "msg_3");
+        let request = server.await.unwrap();
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /api/session/ses_1/revert/stage "));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["messageID"], "msg_3");
+        assert_eq!(body["files"], true);
+    }
+
+    #[tokio::test]
+    async fn revert_commit_and_clear_use_expected_routes() {
+        let (base, server) = mock_server(204, "").await;
+        let client = client_for(&base);
+        client.revert_commit("ses_1").await.unwrap();
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /api/session/ses_1/revert/commit "));
+
+        let (base, server) = mock_server(204, "").await;
+        let client = client_for(&base);
+        client.revert_clear("ses_1").await.unwrap();
+        let request = server.await.unwrap();
+        assert!(request.starts_with("DELETE /api/session/ses_1/revert "));
     }
 }

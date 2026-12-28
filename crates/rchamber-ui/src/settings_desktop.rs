@@ -14,6 +14,8 @@ struct DesktopUi {
     loaded: bool,
     hotkey_draft: String,
     hotkey_error: Option<String>,
+    quake_draft: String,
+    quake_error: Option<String>,
 }
 
 pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
@@ -24,13 +26,16 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     if !state.loaded {
         state.loaded = true;
         state.hotkey_draft = app.settings.summon_hotkey.clone().unwrap_or_default();
+        state.quake_draft = app.settings.quake_hotkey.clone().unwrap_or_default();
     }
+    let ctx = ui.ctx().clone();
 
     let tray_supported = os_integration::tray_supported();
     let hotkey_supported = os_integration::hotkey_supported();
     let tray_active = app.os.tray_active();
     let tray_error = app.os.tray_error();
     let hotkey_status = app.os.hotkey_status();
+    let quake_status = app.os.quake_hotkey_status();
     let notification_error = os_integration::last_notification_error();
     let config_dir = os_integration::config_dir();
 
@@ -223,6 +228,211 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             }
         });
 
+        // ------------------------------------------------- drop-down shortcut
+        card(ui, p, "Drop-down shortcut (Quake style)", |ui| {
+            if hotkey_supported {
+                muted(
+                    ui,
+                    p,
+                    "An opt-in second global shortcut that drops the main window from the top of the current display, centred horizontally, and hides it again on the next press while restoring its previous size and position. Start with Ctrl, Alt, or Cmd plus a key, for example Ctrl+Alt+J. It cannot reuse the summon shortcut.",
+                );
+                ui.add_space(theme::SPACE_3);
+                let mut quake_enabled = app.settings.quake_enabled;
+                if toggle_row(
+                    ui,
+                    p,
+                    "Enable drop-down shortcut",
+                    "Off by default. While off, the shortcut below is saved but not registered with the operating system.",
+                    &mut quake_enabled,
+                    true,
+                ) {
+                    app.settings.quake_enabled = quake_enabled;
+                    app.settings.save();
+                    ctx.request_repaint();
+                }
+                ui.add_space(theme::SPACE_3);
+                let draft_before = state.quake_draft.clone();
+                let row_width = ui.available_width();
+                let field_width = (row_width - 196.0).clamp(150.0, 320.0);
+                let mut save = false;
+                let mut clear = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = theme::SPACE_2;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(field_width, 0.0),
+                        Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_width(field_width);
+                            widgets::text_field_ex(
+                                ui,
+                                &mut state.quake_draft,
+                                "Ctrl+Alt+J",
+                                state.quake_error.is_some()
+                                    || quake_status.error.is_some()
+                                    || (app.settings.quake_enabled
+                                        && app.settings.quake_hotkey.is_none()),
+                                true,
+                                p,
+                                Id::unique("rchamber.settings.desktop.quake-hotkey"),
+                            );
+                        },
+                    );
+                    if widgets::primary_button(ui, "Save shortcut", None, p).clicked() {
+                        save = true;
+                    }
+                    let can_clear =
+                        !state.quake_draft.trim().is_empty() || app.settings.quake_hotkey.is_some();
+                    ui.add_enabled_ui(can_clear, |ui| {
+                        if widgets::ghost_button(ui, "Clear", None, p).clicked() {
+                            clear = true;
+                        }
+                    });
+                });
+                if state.quake_draft != draft_before {
+                    state.quake_error = None;
+                }
+                if save {
+                    let trimmed = state.quake_draft.trim();
+                    if trimmed.is_empty() {
+                        state.quake_draft.clear();
+                        state.quake_error = None;
+                        if app.settings.quake_hotkey.take().is_some() {
+                            app.settings.save();
+                            ctx.request_repaint();
+                        }
+                    } else {
+                        match os_integration::validate_dropdown_chord(
+                            trimmed,
+                            app.settings.summon_hotkey.as_deref(),
+                        ) {
+                            Ok(canonical) => {
+                                state.quake_draft = canonical.clone();
+                                state.quake_error = None;
+                                if app.settings.quake_hotkey.as_deref() != Some(canonical.as_str())
+                                {
+                                    app.settings.quake_hotkey = Some(canonical);
+                                    app.settings.save();
+                                    ctx.request_repaint();
+                                }
+                            }
+                            Err(error) => state.quake_error = Some(error),
+                        }
+                    }
+                }
+                if clear {
+                    state.quake_draft.clear();
+                    state.quake_error = None;
+                    if app.settings.quake_hotkey.take().is_some() {
+                        app.settings.save();
+                    }
+                    ctx.request_repaint();
+                }
+                ui.add_space(theme::SPACE_2);
+                if let Some(error) = state
+                    .quake_error
+                    .as_deref()
+                    .or(quake_status.error.as_deref())
+                {
+                    status_line(ui, p, error, p.error_text);
+                } else if app.settings.quake_enabled
+                    && let Some(chord) = quake_status.chord.as_deref()
+                {
+                    status_line(ui, p, &format!("Registered: {chord}"), p.success_text);
+                } else if app.settings.quake_hotkey.is_some() && !app.settings.quake_enabled {
+                    status_line(
+                        ui,
+                        p,
+                        "Saved. Turn on Enable drop-down shortcut to register it.",
+                        p.fg_muted,
+                    );
+                } else if app.settings.quake_hotkey.is_some() {
+                    status_line(
+                        ui,
+                        p,
+                        "Saved. The shortcut is applied on the next frame. Open or create a session in the main window before dropping it down.",
+                        p.fg_muted,
+                    );
+                } else {
+                    muted(ui, p, "No drop-down shortcut is set.");
+                }
+                ui.add_space(theme::SPACE_2);
+                muted(
+                    ui,
+                    p,
+                    "Drop-down positions the window at the top of the display that currently holds RustChamber. Single-monitor setups are exact; on multi-monitor setups with mixed display sizes the position on a secondary display may be approximate. The window keeps its size and restores its previous position when hidden.",
+                );
+            } else {
+                muted(
+                    ui,
+                    p,
+                    "Linux desktop environments own global shortcuts. Bind the command below in your compositor or keyboard settings (GNOME Settings → Keyboard → Custom Shortcuts, KDE System Settings → Shortcuts, or your Wayland compositor config).",
+                );
+                ui.add_space(theme::SPACE_3);
+                command_row(
+                    ui,
+                    p,
+                    "rchamber --quake",
+                    "Drops the running window from the top of the display. Run it again to hide the window and restore its size and position.",
+                );
+            }
+        });
+
+        // ------------------------------------------------------ quick chat
+        card(ui, p, "Quick Chat window", |ui| {
+            muted(
+                ui,
+                p,
+                "A compact window with the latest messages of the active session, a working composer that sends to that session, a session switcher, and Open in main window. It shares this window's state and live backend, so drafts, replies, and session switches stay in sync. Closing it returns to the main window.",
+            );
+            ui.add_space(theme::SPACE_3);
+            let mut pinned = app.settings.quick_chat_pinned;
+            if toggle_row(
+                ui,
+                p,
+                "Keep Quick Chat on top",
+                "Pins the compact window above other windows (always-on-top). Turn off to let other windows cover it. The choice is saved and applied immediately.",
+                &mut pinned,
+                true,
+            ) {
+                app.settings.quick_chat_pinned = pinned;
+                app.settings.save();
+                ctx.request_repaint();
+            }
+            ui.add_space(theme::SPACE_3);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_2;
+                if widgets::secondary_button(ui, "Open Quick Chat", Some(Icon::MessageSquare), p)
+                    .clicked()
+                {
+                    crate::quick_chat::open(&ctx, app);
+                }
+                if app.quick_chat.open
+                    && widgets::ghost_button(ui, "Close Quick Chat", None, p).clicked()
+                {
+                    crate::quick_chat::close_to_main(&ctx, app);
+                }
+            });
+            ui.add_space(theme::SPACE_3);
+            muted(
+                ui,
+                p,
+                "Open it from the menu bar or tray (Windows and macOS), the command palette, the Open Quick Chat shortcut you bind in Settings → Shortcuts (Ctrl+Alt+Q by default), or the command below. On Windows and macOS the tray menu also has Quick Chat and Switch Session entries.",
+            );
+            ui.add_space(theme::SPACE_2);
+            muted(
+                ui,
+                p,
+                "Platform limits: on Linux and Wayland the compositor may ignore the always-on-top request, and the compact window is an immediate viewport tied to this app's event loop, so it repaints while the main RustChamber process is running and responsive. It is not a separate process and cannot be used after RustChamber quits.",
+            );
+            ui.add_space(theme::SPACE_3);
+            command_row(
+                ui,
+                p,
+                "rchamber --quick-chat",
+                "Open Quick Chat in the running window, or at launch. Bind this command to a key on Linux.",
+            );
+        });
+
         // --------------------------------------------------- notifications
         card(ui, p, "Notifications", |ui| {
             let mut enabled = app.settings.desktop_notifications;
@@ -238,11 +448,129 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
                 app.settings.save();
                 ui.ctx().request_repaint();
             }
+            let events_enabled = app.settings.desktop_notifications;
+            ui.add_space(theme::SPACE_3);
+            divider(ui, p);
+            ui.add_space(theme::SPACE_3);
+            let mut changed = false;
+            let mut settings = app.settings.notifications.clone();
+            if toggle_row(
+                ui,
+                p,
+                "Agent finished",
+                "A running turn ends while RustChamber is in the background.",
+                &mut settings.turns,
+                events_enabled,
+            ) {
+                changed = true;
+            }
+            ui.add_space(theme::SPACE_3);
+            divider(ui, p);
+            ui.add_space(theme::SPACE_3);
+            if toggle_row(
+                ui,
+                p,
+                "Permission needed",
+                "Any session asks for approval. These alerts fire even while the window is focused.",
+                &mut settings.permissions,
+                events_enabled,
+            ) {
+                changed = true;
+            }
+            ui.add_space(theme::SPACE_3);
+            divider(ui, p);
+            ui.add_space(theme::SPACE_3);
+            if toggle_row(
+                ui,
+                p,
+                "Agent error",
+                "A turn ends with an error while RustChamber is in the background.",
+                &mut settings.errors,
+                events_enabled,
+            ) {
+                changed = true;
+            }
+            ui.add_space(theme::SPACE_3);
+            divider(ui, p);
+            ui.add_space(theme::SPACE_3);
+            if toggle_row(
+                ui,
+                p,
+                "Connection lost",
+                "The connection to the OpenCode server fails while RustChamber is in the background.",
+                &mut settings.connection,
+                events_enabled,
+            ) {
+                changed = true;
+            }
+            ui.add_space(theme::SPACE_3);
+            divider(ui, p);
+            ui.add_space(theme::SPACE_3);
+            muted(
+                ui,
+                p,
+                "Title and body templates are optional. Leave them empty for the built-in text. Only {session}, {project}, and {app} are replaced; message content is never available to notifications.",
+            );
+            ui.add_space(theme::SPACE_2);
+            let field_width = (ui.available_width() - 120.0).clamp(160.0, 420.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_2;
+                ui.allocate_ui_with_layout(
+                    egui::Vec2::new(field_width, 0.0),
+                    Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(field_width);
+                        muted_label(ui, p, "Title template");
+                    },
+                );
+                let response = widgets::text_field_ex(
+                    ui,
+                    &mut settings.templates.title,
+                    "e.g. {app}: {session}",
+                    false,
+                    events_enabled,
+                    p,
+                    Id::unique("rchamber.settings.desktop.notify-title"),
+                );
+                if response.changed() {
+                    changed = true;
+                }
+            });
+            ui.add_space(theme::SPACE_2);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_2;
+                ui.allocate_ui_with_layout(
+                    egui::Vec2::new(field_width, 0.0),
+                    Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(field_width);
+                        muted_label(ui, p, "Body template");
+                    },
+                );
+                let response = widgets::text_field_ex(
+                    ui,
+                    &mut settings.templates.body,
+                    "{session} in {project} needs attention",
+                    false,
+                    events_enabled,
+                    p,
+                    Id::unique("rchamber.settings.desktop.notify-body"),
+                );
+                if response.changed() {
+                    changed = true;
+                }
+            });
+            if changed {
+                app.settings.notifications = settings;
+                app.settings.save();
+                ui.ctx().request_repaint();
+            }
             ui.add_space(theme::SPACE_3);
             if widgets::secondary_button(ui, "Send test notification", Some(Icon::MessageSquare), p)
                 .clicked()
             {
-                app.os.send_test_notification();
+                let templates = app.settings.notifications.templates.clone();
+                app.os.send_test_notification(&templates);
                 // Give the worker a moment, then refresh the error line.
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(400));
@@ -287,7 +615,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             muted(
                 ui,
                 p,
-                "Supported links are rchamber://session/<id> and rchamber://extensions/install?path=<folder> or ?url=<https-url>. Extension links always open a review dialog before anything runs. RustChamber never changes the OS scheme registration from this page.",
+                "Supported links are rchamber://session/<id>, rchamber://extensions/install?path=<folder> or ?url=<https-url>, and rchamber://connect?url=<https-url>[&label=<name>][&token=<secret>]. Extension links always open a review dialog before anything runs. Connect links probe the server and show a confirmation sheet listing the origin and whether a token is present; they never auto-connect and only save on confirm. RustChamber never changes the OS scheme registration from this page.",
             );
         });
 
@@ -418,6 +746,14 @@ fn divider(ui: &mut Ui, p: &Palette) {
         rect.left()..=rect.right(),
         rect.center().y,
         Stroke::new(theme::HAIRLINE, p.border_soft),
+    );
+}
+
+fn muted_label(ui: &mut Ui, p: &Palette, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .font(theme::font(theme::TEXT_META))
+            .color(p.fg),
     );
 }
 

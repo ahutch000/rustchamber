@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -47,7 +47,8 @@ quick-xml = "0.42"
 rand = "0.9"
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 rust_xlsxwriter = "0.102"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "blocking", "multipart"] }
+cpal = "0.18"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 portable-pty = "0.9"
 vte = "0.15"

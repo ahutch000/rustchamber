@@ -61,6 +61,9 @@ pub struct TableSelection {
     pub column_range: [usize; 2],
     pub preview_rows: usize,
     pub preview_cap: usize,
+    /// Optional view note such as an active filter or sort on a table viewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// 0-based sheet row where the preview grid starts (non-zero for sheets
     /// whose used range begins below row 1). Omitted from JSON when zero.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -144,6 +147,8 @@ pub struct TableMeta<'a> {
     pub row_offset: usize,
     /// 0-based column where the preview grid starts in the source sheet.
     pub col_offset: usize,
+    /// Optional view note (filter/sort) appended to provenance.
+    pub note: Option<&'a str>,
 }
 
 pub fn source_label(source: &str) -> &str {
@@ -151,6 +156,7 @@ pub fn source_label(source: &str) -> &str {
         "sqlite" => "SQLite",
         "parquet" => "Parquet",
         "spreadsheet" => "Spreadsheet",
+        "csv" => "CSV",
         "docx" => "Word document",
         "pptx" => "PowerPoint",
         "notebook" => "Jupyter notebook",
@@ -260,6 +266,7 @@ pub fn build_table_selection(
         column_range: [bounds.col_start, bounds.col_end],
         preview_rows: rows.len(),
         preview_cap: meta.preview_cap,
+        note: meta.note.map(str::to_string),
         row_offset,
         col_offset,
         range,
@@ -278,7 +285,7 @@ pub fn table_provenance(selection: &TableSelection) -> String {
         selection.preview_rows,
         selection.preview_cap,
     );
-    match selection.source.as_str() {
+    let base = match selection.source.as_str() {
         "sqlite" => format!(
             "{label} · {} · table {} · {rows} · preview rows are positional, not database row ids",
             selection.path,
@@ -287,6 +294,10 @@ pub fn table_provenance(selection: &TableSelection) -> String {
         "spreadsheet" => format!("{label} · {} · {}", selection.path, selection.range),
         "parquet" => format!("{label} · {} · {rows}", selection.path),
         _ => format!("{label} · {} · {}", selection.path, selection.range),
+    };
+    match &selection.note {
+        Some(note) if !note.is_empty() => format!("{base} · {note}"),
+        _ => base,
     }
 }
 
@@ -519,6 +530,7 @@ mod tests {
             preview_cap: 500,
             row_offset: 0,
             col_offset: 0,
+            note: None,
         };
         build_table_selection(
             &meta,
@@ -590,6 +602,7 @@ mod tests {
             preview_cap: 200,
             row_offset: 0,
             col_offset: 0,
+            note: None,
         };
         let selection = build_table_selection(
             &meta,
@@ -642,6 +655,7 @@ mod tests {
             preview_cap: 200,
             row_offset: 4,
             col_offset: 2,
+            note: None,
         };
         let selection = build_table_selection(
             &meta,
@@ -706,6 +720,7 @@ mod tests {
             preview_cap: 200,
             row_offset: 0,
             col_offset: 0,
+            note: None,
         };
         let selection = build_table_selection(
             &meta,
@@ -746,6 +761,7 @@ mod tests {
             preview_cap: 200,
             row_offset: 0,
             col_offset: 0,
+            note: None,
         };
         let selection = build_table_selection(
             &meta,
@@ -791,6 +807,7 @@ mod tests {
             preview_cap: 500,
             row_offset: 0,
             col_offset: 0,
+            note: None,
         };
         let selection = build_table_selection(
             &meta,
@@ -936,6 +953,7 @@ mod tests {
             preview_cap: 200,
             row_offset: 0,
             col_offset: 0,
+            note: None,
         };
         let selection = build_table_selection(
             &meta,
@@ -952,6 +970,68 @@ mod tests {
         let value = serde_json::to_value(ViewerSelection::Table(selection)).unwrap();
         assert!(value.get("table").is_none());
         assert!(value.get("sheet").is_none());
+    }
+
+    #[test]
+    fn csv_table_selection_keeps_note_and_csv_provenance() {
+        let headers = vec![text("name"), text("score")];
+        let rows = vec![vec![text("Ada"), text("9.5")]];
+        let meta = TableMeta {
+            source: "csv",
+            path: "data/report.csv",
+            table: None,
+            sheet: None,
+            preview_cap: 500,
+            row_offset: 0,
+            col_offset: 0,
+            note: Some("filtered by \"Ada\", sorted by score descending"),
+        };
+        let selection = build_table_selection(
+            &meta,
+            &headers,
+            &rows,
+            CellBounds {
+                row_start: 0,
+                row_end: 0,
+                col_start: 0,
+                col_end: 1,
+            },
+            None,
+        );
+        assert_eq!(selection.source, "csv");
+        let first = selection.text.lines().next().unwrap();
+        assert!(
+            first.starts_with("CSV · data/report.csv · rows 1"),
+            "{first}"
+        );
+        assert!(first.contains("filtered by \"Ada\""), "{first}");
+        assert!(selection.text.contains("```csv\nname,score\nAda,9.5\n```"));
+        let value = serde_json::to_value(ViewerSelection::Table(selection.clone())).unwrap();
+        assert_eq!(value["source"], "csv");
+        assert!(
+            value["note"]
+                .as_str()
+                .unwrap()
+                .contains("sorted by score descending")
+        );
+        let restored: ViewerSelection = serde_json::from_value(value).unwrap();
+        assert_eq!(restored, ViewerSelection::Table(selection));
+        assert_eq!(
+            ViewerSelection::Table(build_table_selection(
+                &TableMeta { note: None, ..meta },
+                &headers,
+                &rows,
+                CellBounds {
+                    row_start: 0,
+                    row_end: 0,
+                    col_start: 0,
+                    col_end: 1,
+                },
+                None,
+            ))
+            .attachment_name(),
+            "report rows 1-1.csv"
+        );
     }
 
     #[test]

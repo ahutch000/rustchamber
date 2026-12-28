@@ -302,6 +302,71 @@ fn zone_card_fill(p: &Palette) -> Color32 {
     }
 }
 
+fn connect_link_save_allowed(status: &rchamber_api::ProbeStatus) -> bool {
+    matches!(
+        status,
+        rchamber_api::ProbeStatus::Ok { .. }
+            | rchamber_api::ProbeStatus::UpdateRecommended { .. }
+            | rchamber_api::ProbeStatus::Auth
+    )
+}
+
+fn connect_link_probe_message(status: &rchamber_api::ProbeStatus, has_token: bool) -> String {
+    match status {
+        rchamber_api::ProbeStatus::Ok { latency_ms } => {
+            format!("Server answered as a compatible OpenCode server in {latency_ms} ms.")
+        }
+        rchamber_api::ProbeStatus::UpdateRecommended { version } => format!(
+            "Server answered with OpenCode {version}; RustChamber targets OpenCode 2.0 and recommends updating."
+        ),
+        rchamber_api::ProbeStatus::Auth => {
+            if has_token {
+                "The server still asks for authentication; the token in this link may be wrong or expired.".into()
+            } else {
+                "The server asks for a password or token, but this link does not include one. You can save it and add credentials when editing the connection.".into()
+            }
+        }
+        rchamber_api::ProbeStatus::Incompatible { version } => format!(
+            "The server reports OpenCode {version}, which this app cannot use. Saving is disabled."
+        ),
+        rchamber_api::ProbeStatus::WrongService => {
+            "Something answered, but it is not an OpenCode server. Saving is disabled.".into()
+        }
+        rchamber_api::ProbeStatus::Unreachable { reason } => format!(
+            "Could not reach the server: {reason}. Saving is disabled; check the address and try again."
+        ),
+    }
+}
+
+fn connect_link_field(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [104.0, 18.0],
+            egui::Label::new(
+                RichText::new(label)
+                    .font(theme::font_medium(11.5))
+                    .color(p.fg_muted),
+            ),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(value)
+                    .font(theme::font_mono(11.5))
+                    .color(p.fg),
+            )
+            .wrap(),
+        );
+    });
+}
+
+/// A pending `rchamber://connect` confirmation. The link's token, if any, is
+/// kept only in memory for the probe/save flow and is never displayed.
+#[derive(Clone)]
+pub struct PendingConnectLink {
+    pub link: rchamber_ext::ConnectLink,
+    pub probe_request: u64,
+}
+
 #[derive(Clone)]
 pub struct ConnectionDialogState {
     pub id: Option<String>,
@@ -369,6 +434,9 @@ pub struct UiState {
     pub model_query: String,
     pub expanded_model: Option<String>,
     pub home_model: Option<ModelRef>,
+    /// Explicit model picked in the walkthrough view; falls back to settings
+    /// and the active session when unset.
+    pub walkthrough_model: Option<ModelRef>,
     pub home_agent: Option<String>,
     pub home_draft: String,
     pub home_project: Option<String>,
@@ -413,12 +481,54 @@ pub struct UiState {
     pub extension_widths: HashMap<String, f32>,
     pub extension_user_widths: HashSet<String>,
     pub pending_extension_install: Option<rchamber_ext::InstallLink>,
+    pub pending_connect_link: Option<crate::app::PendingConnectLink>,
+    pub connect_probe_request: u64,
+    pub theme_import_error: Option<String>,
+    pub theme_import_notice: Option<String>,
     pub extension_path: String,
     pub extension_approval: Option<String>,
     pub extension_remove: Option<String>,
     pub extension_logs: HashSet<String>,
     pub extension_store_query: String,
     pub extension_store_requested: bool,
+    pub first_run: crate::first_run::State,
+    pub tour: crate::tour::State,
+    /// Cross-session triage overview and its cleanup confirmation.
+    pub overview_open: bool,
+    pub overview_selected: HashSet<String>,
+    pub overview_confirm: Option<crate::overview::CleanupConfirm>,
+    /// Index into the cross-session pending-ask dock.
+    pub pending_dock_index: usize,
+    /// Message timeline dialog state (open flag and selected row index).
+    pub timeline_open: bool,
+    pub timeline_index: usize,
+    /// Message id the transcript should scroll to on the next frame.
+    pub timeline_target: Option<String>,
+    /// Export dialog: session being exported and the reasoning toggle.
+    pub export_dialog: Option<String>,
+    pub export_include_reasoning: bool,
+    /// Pinned list dialogs: new list for a session, rename, and open menu.
+    pub new_pinned_list: Option<String>,
+    pub new_pinned_list_name: String,
+    pub pinned_list_rename: Option<(String, String)>,
+    pub pinned_list_menu: Option<String>,
+    /// Revert confirmation in the timeline dialog.
+    pub revert_confirm: Option<crate::chat::RevertConfirm>,
+    /// Worktree dialog, archive confirmation and command editor state.
+    pub worktrees: crate::worktrees::WorktreeUi,
+    /// Parallel run launch/overview/fusion state.
+    pub runs: crate::runs::RunsUi,
+    /// Scheduled tasks list/editor and loop approval state.
+    pub schedule: crate::schedule::ScheduleUi,
+    /// Session goal dialog state.
+    pub goals: crate::goals::GoalUi,
+    /// Integrations page filter, consent sheet and trust prompt state.
+    pub integrations: crate::settings_integrations::IntegrationsUi,
+    /// Temporarily show the terminal panel in a worktree directory (setup or
+    /// teardown commands). Cleared when the panel closes or the session changes.
+    pub terminal_cwd_override: Option<String>,
+    /// Sessions that already showed their one-time running cost notice.
+    pub cost_notice_seen: HashSet<String>,
 }
 
 impl UiState {
@@ -440,6 +550,8 @@ pub struct RustChamber {
     pub settings: Settings,
     pub palette: Palette,
     pub ui: UiState,
+    /// Local lead-lite store (lead briefs, child mapping, declined suggestions).
+    pub leads: rchamber_app::LeadStore,
     pub md: Markdown,
     system_theme: crate::system_theme::SystemTheme,
     system_dark: bool,
@@ -455,6 +567,9 @@ pub struct RustChamber {
     last_active_project: Option<String>,
     last_viewer_selection: Option<String>,
     pub os: crate::os_integration::State,
+    pub policy: rchamber_trust::Policy,
+    pub voice: crate::voice::VoiceRuntime,
+    pub quick_chat: crate::quick_chat::State,
 }
 
 /// Returns the action to send when the viewer selection JSON published by the
@@ -479,6 +594,17 @@ impl RustChamber {
         theme::install_fonts(&cc.egui_ctx);
         let mut settings = Settings::load();
         crate::perf::startup_checkpoint("settings_loaded");
+        let policy = rchamber_trust::Policy::load();
+        for line in policy.override_summary() {
+            if policy.error.is_some() {
+                tracing::warn!(target: "rchamber_ui::policy", "{line}");
+            } else {
+                tracing::info!(target: "rchamber_ui::policy", "{line}");
+            }
+        }
+        if let Some(pinned) = &policy.opencode_binary {
+            settings.opencode_binary = Some(pinned.clone());
+        }
         let system_dark = matches!(cc.egui_ctx.system_theme(), Some(egui::Theme::Dark));
         let migrated = settings.theme_migrated;
         settings.resolve_theme_migration(system_dark);
@@ -665,6 +791,9 @@ impl RustChamber {
             ui.search_open = true;
             ui.focus_search = true;
         }
+        if std::env::var("RCHAMBER_OPEN_SCHEDULED").is_ok() {
+            ui.schedule.dialog_open = true;
+        }
         if let Ok(panel) = std::env::var("RCHAMBER_OPEN_ADD_PROJECT") {
             let projects = model
                 .workspace_projects()
@@ -688,28 +817,46 @@ impl RustChamber {
         let (endpoint, password, ssh, ssh_directory) = {
             let keychain = rchamber_app::vault::keychain_store();
             let connection_secrets = rchamber_app::ConnectionSecrets::load();
-            match model.connections.active_connection() {
-                Some(connection) if connection.is_ssh() => (
-                    None,
-                    None,
-                    Some(connection.ssh.clone()),
-                    Some(if connection.remote_directory.trim().is_empty() {
-                        ".".to_string()
-                    } else {
-                        connection.remote_directory.clone()
-                    }),
-                ),
-                Some(connection) => (
-                    Some(connection.endpoint.clone()),
-                    rchamber_app::resolve_connection_password(
-                        connection,
-                        &connection_secrets,
-                        keychain,
+            let blocked = model
+                .connections
+                .active_connection()
+                .filter(|connection| match connection.kind {
+                    rchamber_app::ConnectionKind::Endpoint => !policy.network_allowed(),
+                    rchamber_app::ConnectionKind::Ssh => !policy.ssh_allowed(),
+                })
+                .map(|connection| connection.display_name());
+            if let Some(name) = blocked {
+                model.toast(
+                    ToastKind::Warning,
+                    format!(
+                        "{name} is blocked by managed policy. Starting with the managed local server instead."
                     ),
-                    None,
-                    None,
-                ),
-                None => (None, None, None, None),
+                );
+                (None, None, None, None)
+            } else {
+                match model.connections.active_connection() {
+                    Some(connection) if connection.is_ssh() => (
+                        None,
+                        None,
+                        Some(connection.ssh.clone()),
+                        Some(if connection.remote_directory.trim().is_empty() {
+                            ".".to_string()
+                        } else {
+                            connection.remote_directory.clone()
+                        }),
+                    ),
+                    Some(connection) => (
+                        Some(connection.endpoint.clone()),
+                        rchamber_app::resolve_connection_password(
+                            connection,
+                            &connection_secrets,
+                            keychain,
+                        ),
+                        None,
+                        None,
+                    ),
+                    None => (None, None, None, None),
+                }
             }
         };
         let config = LaunchConfig {
@@ -718,7 +865,10 @@ impl RustChamber {
             password,
             ssh,
             ssh_directory,
+            opencode_binary: settings.opencode_binary.clone(),
             audit_enabled: settings.audit_enabled,
+            housekeeping_model: settings.housekeeping_model.clone(),
+            worktree_root: settings.worktree_root.clone(),
         };
         let backend = Backend::spawn(config, Arc::clone(&wake));
         crate::perf::startup_checkpoint("backend_spawned");
@@ -738,13 +888,14 @@ impl RustChamber {
         let mut os = crate::os_integration::State::default();
         crate::os_integration::init(&cc.egui_ctx, &mut os, &settings);
 
-        let this = Self {
+        let mut this = Self {
             model,
             backend,
             updates,
             settings,
             palette,
             ui,
+            leads: rchamber_app::LeadStore::load(),
             md: Markdown::default(),
             system_theme,
             system_dark,
@@ -760,7 +911,26 @@ impl RustChamber {
             last_active_project: initial_workspace,
             last_viewer_selection: None,
             os,
+            policy,
+            voice: crate::voice::VoiceRuntime::default(),
+            quick_chat: crate::quick_chat::State::default(),
         };
+        if let Some(error) = this.policy.error.clone() {
+            this.model.toast(ToastKind::Warning, error);
+        }
+        // Network Git operations that were still running when the app last
+        // stopped are marked outcome_unknown so the Git panel can show the
+        // banner. Nothing is retried automatically.
+        match rchamber_git::JournalStore::open_default() {
+            Ok(store) => {
+                if let Err(error) = store.mark_interrupted_running() {
+                    tracing::warn!(%error, "could not recover the Git operation journal");
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "Git operation journal unavailable at startup");
+            }
+        }
         crate::perf::startup_end();
         this
     }
@@ -771,6 +941,8 @@ impl RustChamber {
                 &event,
                 BackendEvent::Connection(rchamber_app::Connection::Failed(_))
             );
+            crate::worktrees::on_event(ctx, self, &event);
+            crate::runs::on_event(self, &event);
             self.model.apply(event);
             if connection_failed {
                 self.ui.show_changes = false;
@@ -864,6 +1036,7 @@ impl RustChamber {
         }
         self.save_home_draft();
         self.ui.home_session = false;
+        self.ui.terminal_cwd_override = None;
         let idle = self
             .model
             .sessions
@@ -926,6 +1099,7 @@ impl RustChamber {
             })
             .unwrap_or_else(|| CHATS_TARGET.to_string());
         self.model.clear_active();
+        self.ui.terminal_cwd_override = None;
         self.ui.home_session = true;
         self.ui.home_project = Some(target);
         self.ui.home_draft = self
@@ -1031,10 +1205,15 @@ impl RustChamber {
     }
 
     pub fn set_workspace(&mut self, directory: String) {
+        self.ui.terminal_cwd_override = None;
         let id = self.model.add_project(&directory, None);
         self.sync_tracked_projects();
         self.select_project(&id);
         self.ui.show_settings = false;
+    }
+
+    pub(crate) fn extension_locale(&self) -> &str {
+        &self.extension_locale
     }
 
     pub fn workspace_directory(&self) -> String {
@@ -1049,6 +1228,11 @@ impl RustChamber {
                     .map(|p| p.to_string_lossy().to_string())
             })
             .unwrap_or_else(|| ".".into())
+    }
+
+    /// Seconds since startup; used by UI timers such as the onboarding ticker.
+    pub fn elapsed_seconds(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
     }
 
     pub fn open_settings(&mut self) {
@@ -1167,8 +1351,187 @@ impl RustChamber {
                 self.open_session(id);
                 continue;
             }
+            match rchamber_ext::parse_connect_link(&link) {
+                Ok(connect) => {
+                    if !self.policy.network_allowed() {
+                        self.model.toast(
+                            ToastKind::Warning,
+                            "Server links are disabled by managed policy (allow_network is false).",
+                        );
+                        continue;
+                    }
+                    self.ui.connect_probe_request =
+                        self.ui.connect_probe_request.wrapping_add(1).max(1);
+                    let request_id = self.ui.connect_probe_request;
+                    let draft = rchamber_app::ConnectionDraft {
+                        id: None,
+                        name: connect.label.clone().unwrap_or_default(),
+                        kind: rchamber_app::ConnectionKind::Endpoint,
+                        value: connect.url.clone(),
+                        remote_directory: String::new(),
+                        password: connect.token.clone(),
+                    };
+                    self.ui.pending_connect_link = Some(PendingConnectLink {
+                        link: connect,
+                        probe_request: request_id,
+                    });
+                    self.backend
+                        .send(Action::ProbeConnection { draft, request_id });
+                    continue;
+                }
+                Err(error) if link.to_ascii_lowercase().starts_with("rchamber://connect") => {
+                    self.model.toast(
+                        ToastKind::Warning,
+                        format!("Could not open server link: {error}"),
+                    );
+                    continue;
+                }
+                Err(_) => {}
+            }
             self.model
-                .toast(ToastKind::Warning, format!("Unknown link: {link}"));
+                .toast(ToastKind::Warning, "Unknown link received.");
+        }
+    }
+
+    fn connect_link_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.ui.pending_connect_link.clone() else {
+            return;
+        };
+        let p = self.palette.clone();
+        let status = self
+            .model
+            .boot
+            .probe
+            .as_ref()
+            .filter(|probe| probe.request_id == pending.probe_request)
+            .and_then(|probe| probe.result.clone());
+        let can_confirm = status.as_ref().is_some_and(connect_link_save_allowed);
+        let mut close = false;
+        let mut confirm = false;
+        let link = &pending.link;
+        let id = Id::unique("connect-link-modal");
+        let outcome = crate::overlay::Modal::new(id, "Connect to a server?")
+            .width(520.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Connect to a server?")
+                        .font(theme::font_semibold(16.0))
+                        .color(p.fg),
+                );
+                ui.label(
+                    RichText::new(
+                        "This link asks RustChamber to save a server connection. Nothing connects until you choose it later.",
+                    )
+                    .font(theme::font(theme::TEXT_META))
+                    .color(p.fg_muted),
+                );
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(theme::HAIRLINE, p.border))
+                    .corner_radius(CornerRadius::same(theme::radius::MD))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 24.0).max(160.0));
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        connect_link_field(ui, &p, "Origin", &link.origin());
+                        connect_link_field(ui, &p, "Server URL", &link.url);
+                        connect_link_field(ui, &p, "Name", &link.display_name());
+                        connect_link_field(
+                            ui,
+                            &p,
+                            "Authentication",
+                            if link.has_token() {
+                                "Token included in the link (hidden; stored in the OS keychain when possible)"
+                            } else {
+                                "No token or password in this link"
+                            },
+                        );
+                    });
+                ui.add_space(6.0);
+                let (probe_text, probe_color) = match &status {
+                    None => (
+                        "Checking the server before saving…".to_string(),
+                        p.fg_muted,
+                    ),
+                    Some(status) => (
+                        connect_link_probe_message(status, link.has_token()),
+                        if connect_link_save_allowed(status) {
+                            p.success_text
+                        } else {
+                            p.warning_text
+                        },
+                    ),
+                };
+                ui.label(
+                    RichText::new(probe_text)
+                        .font(theme::font(theme::TEXT_UI_LABEL))
+                        .color(probe_color),
+                );
+                ui.label(
+                    RichText::new(
+                        "Only https URLs and http URLs on loopback or private networks are accepted. Credential headers in links are refused.",
+                    )
+                    .font(theme::font(theme::TEXT_MICRO))
+                    .color(p.fg_faint),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if widgets::button_ex(
+                        ui,
+                        "Save server",
+                        Some(Icon::Check),
+                        widgets::ButtonVariant::Primary,
+                        widgets::ButtonSize::App,
+                        can_confirm,
+                        &p,
+                    )
+                    .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if widgets::ghost_button(ui, "Cancel", None, &p).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if outcome.result.cancel_reason().is_some() || close {
+            close = true;
+        }
+        if confirm && can_confirm {
+            let existing = self
+                .model
+                .connections
+                .connections()
+                .iter()
+                .find(|connection| {
+                    connection.kind == rchamber_app::ConnectionKind::Endpoint
+                        && connection.endpoint.trim().trim_end_matches('/')
+                            == link.url.trim().trim_end_matches('/')
+                })
+                .cloned();
+            let draft = rchamber_app::ConnectionDraft {
+                id: existing.as_ref().map(|connection| connection.id.clone()),
+                name: link
+                    .label
+                    .clone()
+                    .or_else(|| existing.as_ref().map(|connection| connection.name.clone()))
+                    .unwrap_or_default(),
+                kind: rchamber_app::ConnectionKind::Endpoint,
+                value: link.url.clone(),
+                remote_directory: String::new(),
+                password: link.token.clone().or_else(|| {
+                    existing
+                        .as_ref()
+                        .and_then(|connection| connection.password.clone())
+                }),
+            };
+            self.backend.send(Action::SaveConnection { draft });
+            close = true;
+        }
+        if close {
+            self.ui.pending_connect_link = None;
+            crate::overlay::forget(ctx, id);
         }
     }
 
@@ -1285,6 +1648,8 @@ impl RustChamber {
         }
     }
 
+    /// Modal prompt for one per-project capability request. Closing the modal
+    /// with Escape counts as "Not now" (deny).
     /// Modal prompt for one per-project capability request. Closing the modal
     /// with Escape counts as "Not now" (deny).
     fn capability_dialog(&mut self, ctx: &egui::Context) {
@@ -1432,6 +1797,23 @@ impl RustChamber {
             || self.ui.extension_approval.is_some()
             || self.ui.extension_remove.is_some()
             || !self.model.capability_prompts.is_empty()
+            || self.ui.first_run.open
+            || self.ui.tour.open
+            || self.ui.overview_open
+            || self.ui.overview_confirm.is_some()
+            || self.ui.timeline_open
+            || self.ui.revert_confirm.is_some()
+            || self.ui.export_dialog.is_some()
+            || self.ui.new_pinned_list.is_some()
+            || self.ui.pinned_list_rename.is_some()
+            || self.ui.worktrees.dialog.is_some()
+            || self.ui.worktrees.dirty_confirm.is_some()
+            || self.ui.runs.overview_open
+            || self.ui.runs.launch.is_some()
+            || self.ui.runs.fuse.is_some()
+            || self.ui.schedule.dialog_open
+            || self.ui.schedule.editor.is_some()
+            || self.ui.goals.dialog.is_some()
     }
 
     fn open_palette(&mut self, prefix: Option<&str>) {
@@ -1440,7 +1822,11 @@ impl RustChamber {
         self.ui.palette_index = 0;
     }
 
-    pub(crate) fn run_command(&mut self, command: crate::keybindings::Command) {
+    pub(crate) fn run_command(
+        &mut self,
+        ctx: &egui::Context,
+        command: crate::keybindings::Command,
+    ) {
         use crate::keybindings::Command;
         match command {
             Command::NewSession => self.begin_new_session(None),
@@ -1496,14 +1882,75 @@ impl RustChamber {
                 } else {
                     "reject"
                 };
-                if let Some(chat) = &self.model.active
-                    && let Some(request) = chat.pending.first()
-                {
+                let asks = self.model.pending_asks();
+                let target = if asks.is_empty() {
+                    self.model
+                        .active
+                        .as_ref()
+                        .and_then(|chat| chat.pending.first())
+                        .map(|request| (request.session_id.clone(), request.id.clone()))
+                } else {
+                    let index = rchamber_app::state::clamp_dock_index(
+                        self.ui.pending_dock_index,
+                        asks.len(),
+                    );
+                    Some((
+                        asks[index].session_id.clone(),
+                        asks[index].request_id.clone(),
+                    ))
+                };
+                if let Some((session_id, request_id)) = target {
                     self.backend.send(Action::ReplyPermission {
-                        session_id: request.session_id.clone(),
-                        request_id: request.id.clone(),
+                        session_id,
+                        request_id,
                         decision: decision.to_string(),
+                        message: None,
                     });
+                }
+            }
+            Command::PendingNext | Command::PendingPrevious => {
+                let len = self.model.pending_asks().len();
+                let delta = if matches!(command, Command::PendingNext) {
+                    1
+                } else {
+                    -1
+                };
+                self.ui.pending_dock_index =
+                    rchamber_app::state::step_dock_index(self.ui.pending_dock_index, len, delta);
+            }
+            Command::CycleModelForward => crate::composer::cycle_model(self, false),
+            Command::CycleModelBackward => crate::composer::cycle_model(self, true),
+            Command::Timeline => {
+                if self.model.active.is_some() {
+                    self.ui.timeline_open = true;
+                    self.ui.timeline_index = 0;
+                }
+            }
+            Command::Overview => {
+                self.ui.overview_open = true;
+                self.ui.overview_selected.clear();
+            }
+            Command::ReplayTour => {
+                self.ui.show_settings = false;
+                crate::tour::open(self, true);
+            }
+            Command::QuickChat => crate::quick_chat::toggle(ctx, self),
+            Command::Dictation => {
+                let key = self
+                    .model
+                    .active_id()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| crate::voice::HOME_COMPOSER_KEY.to_string());
+                crate::voice::toggle_dictation(self, ctx, &key);
+            }
+            Command::StopSpeaking => {
+                if self.voice.is_speaking() {
+                    crate::voice::stop_speaking(self, ctx);
+                } else {
+                    self.model.toast(
+                        rchamber_app::ToastKind::Info,
+                        "Nothing is being read aloud.",
+                    );
                 }
             }
         }
@@ -1590,11 +2037,13 @@ impl RustChamber {
         }
         ctx.data_mut(|data| data.insert_temp(state_id, state));
         for command in commands {
-            self.run_command(command);
+            self.run_command(ctx, command);
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape))
             && !self.ui.palette_open
             && !self.ui.show_settings
+            && !self.ui.first_run.open
+            && !self.ui.tour.open
             && !focus.terminal
         {
             let dismissed = self.ui.show_changes
@@ -1692,7 +2141,7 @@ impl RustChamber {
         }
     }
 
-    fn cycle_session(&mut self, delta: i32) {
+    pub(crate) fn cycle_session(&mut self, delta: i32) {
         let sessions: Vec<String> = self
             .model
             .sorted_sessions()
@@ -2025,6 +2474,7 @@ impl eframe::App for RustChamber {
     }
 
     fn on_exit(&mut self) {
+        crate::voice::shutdown(self);
         crate::os_integration::shutdown(self);
         self.model.save_draft();
         self.save_home_draft();
@@ -2042,6 +2492,7 @@ impl eframe::App for RustChamber {
         // RustChamber sits minimized or hidden in the tray.
         self.poll_events(ctx);
         crate::os_integration::logic(ctx, self);
+        crate::voice::logic(ctx, self);
     }
 
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -2101,6 +2552,21 @@ impl eframe::App for RustChamber {
             self.backend.send(Action::SetExtensionAppearance {
                 theme: self.extension_theme.clone(),
                 locale: self.extension_locale.clone(),
+            });
+        }
+        crate::first_run::frame(self, &ctx);
+        crate::tour::frame(self, &ctx);
+        let helper_key = format!(
+            "{:?}|{:?}",
+            self.settings.housekeeping_model, self.settings.worktree_root
+        );
+        let helper_id = Id::unique("helper-settings-sent");
+        let last_helper = ctx.data(|data| data.get_temp::<String>(helper_id));
+        if last_helper.as_deref() != Some(helper_key.as_str()) {
+            ctx.data_mut(|data| data.insert_temp(helper_id, helper_key));
+            self.backend.send(Action::SetHelperSettings {
+                housekeeping_model: self.settings.housekeeping_model.clone(),
+                worktree_root: self.settings.worktree_root.clone(),
             });
         }
         self.keyboard(&ctx);
@@ -2512,7 +2978,16 @@ impl eframe::App for RustChamber {
         crate::chrome::titlebar_controls(&ctx, self, &p);
 
         self.extension_install_dialog(&ctx);
+        self.connect_link_dialog(&ctx);
         self.capability_dialog(&ctx);
+        crate::first_run::show(&ctx, self);
+        crate::tour::show(&ctx, self);
+        crate::overview::show(&ctx, self);
+        crate::worktrees::show(&ctx, self);
+        crate::runs::show(&ctx, self);
+        crate::schedule::show(&ctx, self);
+        crate::goals::show(&ctx, self);
+        crate::export::dialog(&ctx, self);
         if self.ui.show_settings {
             settings::show(&ctx, self);
         } else {
@@ -2524,9 +2999,14 @@ impl eframe::App for RustChamber {
             palette::reset(&ctx);
         }
         crate::update::show(&ctx, self);
+        surfaces::git::show_dirty_switch_modal(&ctx, self);
         self.rename_dialog(&ctx);
         crate::add_project::show(&ctx, self);
+        settings::connection_dialogs(&ctx, self);
+        crate::settings_integrations::show_project_trust_prompt(&ctx, self);
         self.toasts(&ctx, layout.rail);
+        crate::voice::overlay(&ctx, self, &p);
+        crate::quick_chat::show(&ctx, self);
         self.sync_viewer_selection(&ctx);
 
         self.frames += 1;

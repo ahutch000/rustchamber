@@ -1,5 +1,6 @@
 pub mod client;
 pub mod models;
+pub mod probe;
 pub mod process;
 pub mod ssh;
 
@@ -8,6 +9,7 @@ pub use client::{
     Subscription, SystemEvent,
 };
 pub use models::{SessionCursor, SessionPage};
+pub use probe::{ProbeStatus, probe};
 pub use process::{LaunchOptions, ServerHandle, launch};
 pub use ssh::{SshError, SshLaunchOptions, SshTarget, parse_target};
 

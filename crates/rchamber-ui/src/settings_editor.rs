@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use eframe::egui::{self, Align, Id, Layout, Margin, RichText, Stroke, Ui, Vec2};
 
+use rchamber_app::Action;
+
 use crate::app::RustChamber;
 use crate::icons::Icon;
 use crate::settings::{page_column, page_header};
@@ -15,6 +17,8 @@ struct EditorSettingsUi {
     drafts: BTreeMap<String, String>,
     errors: BTreeMap<String, String>,
     saved: Option<String>,
+    shell_error: Option<String>,
+    shell_custom: String,
 }
 
 pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
@@ -24,6 +28,8 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
         .unwrap_or_default();
     if !state.loaded {
         state.loaded = true;
+        app.backend.send(Action::RefreshSearchStatus);
+        state.shell_custom = app.settings.terminal_shell.clone().unwrap_or_default();
         for key in editor_format::FORMATTER_LANGUAGES {
             let command = editor_format::configured_formatter(&app.settings.editor_formatters, key)
                 .unwrap_or_default()
@@ -38,7 +44,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             ui,
             p,
             "Editor",
-            "Tree-sitter highlighting, offline diagnostics, go-to-definition, and format on save. No language server is required.",
+            "Tree-sitter highlighting, offline diagnostics, go-to-definition, format on save, and the local search index. No language server is required.",
         );
 
         card(ui, p, "Editing", |ui| {
@@ -70,6 +76,86 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
                 app.settings.save();
             }
         });
+
+        card(ui, p, "Search index", |ui| {
+            muted(
+                ui,
+                p,
+                "Message search and the palette index are stored in search.sqlite in the config folder. It is a local, rebuildable cache with private permissions: never sealed by the vault, never included in export bundles, and safe to clear at any time. Clearing or rebuilding never deletes sessions.",
+            );
+            ui.add_space(theme::SPACE_3);
+            let status = app.model.search_status.clone();
+            let size = if status.size_bytes < 1024 {
+                format!("{} B", status.size_bytes)
+            } else if status.size_bytes < 1024 * 1024 {
+                format!("{:.1} KB", status.size_bytes as f64 / 1024.0)
+            } else {
+                format!("{:.1} MB", status.size_bytes as f64 / (1024.0 * 1024.0))
+            };
+            let state_label = if status.indexing {
+                format!("Indexing {}/{}", status.done, status.total)
+            } else if status.error.is_some() {
+                "Index error".to_string()
+            } else {
+                "Up to date".to_string()
+            };
+            let (pill_fg, pill_bg) = if status.error.is_some() {
+                (p.error_text, p.error_soft)
+            } else if status.indexing {
+                (p.info_text, p.info_soft)
+            } else {
+                (p.success_text, p.success_soft)
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_2;
+                widgets::pill(ui, &state_label, pill_fg, pill_bg, None);
+            });
+            ui.add_space(theme::SPACE_2);
+            muted(
+                ui,
+                p,
+                &format!(
+                    "{} {} · {} {} · {}",
+                    status.sessions,
+                    if status.sessions == 1 {
+                        "session"
+                    } else {
+                        "sessions"
+                    },
+                    status.messages,
+                    if status.messages == 1 {
+                        "message"
+                    } else {
+                        "messages"
+                    },
+                    size
+                ),
+            );
+            if let Some(error) = status.error.as_deref() {
+                ui.add_space(theme::SPACE_2);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(error)
+                            .font(theme::font(theme::TEXT_META))
+                            .color(p.error_text),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(theme::SPACE_3);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_2;
+                if widgets::secondary_button(ui, "Rebuild index", Some(Icon::Refresh), p).clicked()
+                {
+                    app.backend.send(Action::ReindexSearch);
+                }
+                if widgets::ghost_button(ui, "Clear index", Some(Icon::Trash), p).clicked() {
+                    app.backend.send(Action::ClearSearchIndex);
+                }
+            });
+        });
+
+        terminal_card(ui, app, p, &mut state);
 
         card(ui, p, "Built-in editor services", |ui| {
             hint_row(
@@ -141,6 +227,177 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     });
 
     ui.data_mut(|data| data.insert_temp(state_id, state));
+}
+
+fn terminal_card(ui: &mut Ui, app: &mut RustChamber, p: &Palette, state: &mut EditorSettingsUi) {
+    card(ui, p, "Terminal", |ui| {
+        muted(
+            ui,
+            p,
+            "The shell choice applies to new terminal tabs only. Open tabs keep the shell they started with.",
+        );
+        ui.add_space(theme::SPACE_3);
+
+        let catalog = rchamber_term::shell_catalog();
+        let saved = app.settings.terminal_shell.clone();
+        let saved_check = rchamber_term::resolve_shell(saved.as_deref());
+
+        ui.label(
+            RichText::new("Shell for new tabs")
+                .font(theme::font_medium(theme::TEXT_UI_LABEL))
+                .color(p.fg),
+        );
+        ui.add_space(theme::SPACE_2);
+
+        let mut options: Vec<(String, String)> = vec![(
+            String::new(),
+            format!(
+                "Platform default — {} ({})",
+                rchamber_term::label_for(&catalog.default),
+                catalog.default
+            ),
+        )];
+        for shell in &catalog.shells {
+            options.push((
+                shell.path.clone(),
+                format!("{} — {}", shell.label, shell.path),
+            ));
+        }
+        let mut selected = match &saved_check {
+            Ok(Some(path)) => path.clone(),
+            _ => String::new(),
+        };
+        if widgets::select(ui, &mut selected, &options, "Platform default", p) {
+            let requested = if selected.is_empty() {
+                None
+            } else {
+                Some(selected.as_str())
+            };
+            match rchamber_term::resolve_shell(requested) {
+                Ok(resolved) => {
+                    app.settings.terminal_shell = resolved.clone();
+                    state.shell_error = None;
+                    state.shell_custom = resolved.unwrap_or_default();
+                    app.settings.save();
+                }
+                Err(message) => state.shell_error = Some(message),
+            }
+        }
+        if let Err(message) = &saved_check {
+            ui.add_space(theme::SPACE_2);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Saved shell is not available: {message} New tabs use the platform default until you choose another shell."
+                    ))
+                    .font(theme::font(theme::TEXT_META))
+                    .color(p.error_text),
+                )
+                .wrap(),
+            );
+        }
+
+        ui.add_space(theme::SPACE_3);
+        ui.label(
+            RichText::new("Use a specific path")
+                .font(theme::font(theme::TEXT_UI_LABEL))
+                .color(p.fg_muted),
+        );
+        ui.add_space(theme::SPACE_2);
+        let mut apply_custom = false;
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::SPACE_2;
+            let buttons_width = 176.0;
+            let field_width = (ui.available_width() - buttons_width).max(140.0);
+            let response = ui
+                .allocate_ui_with_layout(
+                    Vec2::new(field_width, widgets::INPUT_HEIGHT),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_width(field_width);
+                        let response = widgets::text_field_ex(
+                            ui,
+                            &mut state.shell_custom,
+                            "Full path to a shell executable",
+                            state.shell_error.is_some(),
+                            true,
+                            p,
+                            Id::unique("settings.editor.terminal.shell_path"),
+                        );
+                        widgets::name(&response, "Terminal shell path");
+                        response
+                    },
+                )
+                .inner;
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                apply_custom = true;
+            }
+            if widgets::secondary_button(ui, "Use path", None, p).clicked() {
+                apply_custom = true;
+            }
+            if widgets::ghost_button(ui, "Default", None, p).clicked() {
+                reset = true;
+            }
+        });
+        if apply_custom {
+            let raw = state.shell_custom.trim().to_string();
+            let requested = (!raw.is_empty()).then_some(raw.as_str());
+            match rchamber_term::resolve_shell(requested) {
+                Ok(resolved) => {
+                    app.settings.terminal_shell = resolved.clone();
+                    state.shell_custom = resolved.unwrap_or_default();
+                    state.shell_error = None;
+                    app.settings.save();
+                }
+                Err(message) => state.shell_error = Some(message),
+            }
+        }
+        if reset {
+            state.shell_custom.clear();
+            state.shell_error = None;
+            if app.settings.terminal_shell.is_some() {
+                app.settings.terminal_shell = None;
+                app.settings.save();
+            }
+        }
+        if let Some(message) = &state.shell_error {
+            ui.add_space(theme::SPACE_2);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(message)
+                        .font(theme::font(theme::TEXT_META))
+                        .color(p.error_text),
+                )
+                .wrap(),
+            );
+        }
+        muted(
+            ui,
+            p,
+            &format!("Available on this machine: {}", catalog.shells.len()),
+        );
+
+        ui.add_space(theme::SPACE_3);
+        divider(ui, p);
+        ui.add_space(theme::SPACE_3);
+        let mut login = app.settings.terminal_login_shell;
+        let login_enabled = !cfg!(windows);
+        if toggle_row(
+            ui,
+            p,
+            "Login shell",
+            "Start new shells as login shells (passes -l so profile scripts run). macOS and Linux only; Windows shells ignore it. Existing tabs are not restarted.",
+            &mut login,
+            login_enabled,
+        ) {
+            app.settings.terminal_login_shell = login;
+            app.settings.save();
+        }
+        if !login_enabled {
+            muted(ui, p, "Windows shells do not take a login flag.");
+        }
+    });
 }
 
 fn formatter_row(

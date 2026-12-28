@@ -12,7 +12,7 @@ use rchamber_api::models::{
     RetryInfo, ToolPart, ToolState, UserMessage,
 };
 use rchamber_app::format::{time_label, tool_detail, tool_label};
-use rchamber_app::{Action, now_ms};
+use rchamber_app::{Action, ToastKind, now_ms};
 use rchamber_ext::ToolRenderer;
 
 use crate::app::RustChamber;
@@ -67,6 +67,17 @@ const STATUS_GAP: f32 = 8.0;
 const SESSION_SWITCH_HOLD: f64 = 0.4;
 const TAIL_GAP: f32 = 80.0;
 
+#[derive(Clone, Debug)]
+pub struct RevertConfirm {
+    pub session_id: String,
+    pub message_id: String,
+    /// One-based position of the message in the loaded transcript.
+    pub position: usize,
+    pub total: usize,
+    pub snippet: String,
+    pub files: bool,
+}
+
 pub fn show(ui: &mut Ui, app: &mut RustChamber) {
     let Some(session_id) = app.model.active_id().map(str::to_string) else {
         crate::home::show(ui, app);
@@ -85,12 +96,17 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         .show(ui, |ui| transcript(ui, app, &p, &session_id, area_rect))
         .inner;
 
+    let ctx = ui.ctx().clone();
     composer::floating(ui, app, Some(session_id.clone()), false, area_rect);
+    // Lead-lite strip (brief + digest) and one-time running cost notice.
+    crate::leads_ui::overlay(&ctx, app, &session_id, &p, area_rect);
     app.md.scale = 1.0;
 
     let dock = dock_metrics(ui.ctx(), &session_id, area_rect);
     scroll_pill(ui.ctx(), app, &p, &session_id, dock, outcome.away);
     status_chip(ui.ctx(), app, &p, &session_id, dock, outcome.away);
+    timeline_dialog(ui.ctx(), app);
+    revert_dialog(ui.ctx(), app);
 }
 
 #[derive(Clone)]
@@ -98,6 +114,10 @@ struct MessageActionSlot {
     actions: Vec<(String, String, String)>,
     sender: rchamber_app::ActionSink,
     session_id: Option<String>,
+    /// Whether read-aloud is enabled in Settings → Voice.
+    read_aloud: bool,
+    /// Assistant message id currently being voiced, when started from a footer.
+    speaking: Option<String>,
 }
 
 fn message_actions(app: &RustChamber, session_id: &str) -> MessageActionSlot {
@@ -126,6 +146,8 @@ fn message_actions(app: &RustChamber, session_id: &str) -> MessageActionSlot {
         actions,
         sender: app.backend.sink(),
         session_id: Some(session_id.to_string()),
+        read_aloud: app.settings.voice.read_aloud_enabled,
+        speaking: app.voice.speaking_message().map(str::to_string),
     }
 }
 
@@ -196,6 +218,17 @@ fn paint_background_button(
             .send(rchamber_app::Action::BackgroundSession(session_id.clone()));
     }
     (rect, clicked)
+}
+/// Text and id of the newest assistant answer in `messages` that has text,
+/// used by the palette read-aloud action.
+pub(crate) fn last_assistant_text(messages: &[Message]) -> Option<(String, String)> {
+    messages.iter().rev().find_map(|message| {
+        let Message::Assistant(assistant) = message else {
+            return None;
+        };
+        let text = assistant_text(assistant);
+        (!text.is_empty()).then(|| (assistant.id.clone(), text))
+    })
 }
 
 fn assistant_text(assistant: &AssistantMessage) -> String {
@@ -365,12 +398,116 @@ fn dock_metrics(ctx: &egui::Context, session_id: &str, area: Rect) -> Dock {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ScrollTarget {
+    session_id: String,
+    message_id: String,
+}
+
+fn scroll_target_id() -> Id {
+    Id::unique("chat-scroll-to-message")
+}
+
+/// Opens `session_id` and scrolls its timeline to `message_id` on the next
+/// frame that renders the message.
+pub fn request_scroll_to_message(ctx: &egui::Context, session_id: &str, message_id: &str) {
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            scroll_target_id(),
+            ScrollTarget {
+                session_id: session_id.to_string(),
+                message_id: message_id.to_string(),
+            },
+        );
+    });
+    ctx.request_repaint();
+}
+
+fn scroll_target_for(ctx: &egui::Context, session_id: &str) -> Option<String> {
+    let target = ctx.data(|data| data.get_temp::<ScrollTarget>(scroll_target_id()))?;
+    (target.session_id == session_id).then_some(target.message_id)
+}
+
+fn clear_scroll_target(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        data.remove::<ScrollTarget>(scroll_target_id());
+    });
+}
+
+fn turn_contains_message(turn: &Turn<'_>, message_id: &str) -> bool {
+    turn.key == message_id
+        || turn.user.is_some_and(|user| user.id == message_id)
+        || turn
+            .steps
+            .iter()
+            .any(|assistant| assistant.id == message_id)
+        || turn
+            .notices
+            .iter()
+            .any(|notice| notice.id() == Some(message_id))
+}
+
 fn composer_top(area_bottom: f32, reserved: f32) -> f32 {
     area_bottom - COMPOSER_BOTTOM_PAD - reserved
 }
 
 fn pill_origin(dock: Dock) -> Pos2 {
     Pos2::new(dock.left, dock.top - PILL_HEIGHT)
+}
+
+/// Shows the merged answer stored on an LLM-merged session. The text comes
+/// from the explicit fusion request, so the session is useful before the user
+/// sends a follow-up prompt.
+fn fused_answer_card(
+    ui: &mut Ui,
+    p: &Palette,
+    meta: &rchamber_app::multirun::MultiRunMeta,
+    merged: &str,
+) {
+    egui::Frame::new()
+        .fill(p.bg_soft)
+        .stroke(egui::Stroke::new(theme::HAIRLINE, p.border))
+        .corner_radius(theme::radius::MD)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                crate::icons::icon(ui, Icon::Spark, 14.0, p.primary);
+                ui.label(
+                    RichText::new("LLM-merged answer")
+                        .font(theme::font_semibold(theme::TEXT_UI_LABEL))
+                        .color(p.fg),
+                );
+                if let Some(judge) = &meta.judge {
+                    ui.label(
+                        RichText::new(format!("judge: {judge}"))
+                            .font(theme::font_mono(theme::TEXT_MICRO))
+                            .color(p.fg_muted),
+                    );
+                }
+                if !meta.sources.is_empty() {
+                    ui.label(
+                        RichText::new(format!("merged from {} runs", meta.sources.len()))
+                            .font(theme::font(theme::TEXT_MICRO))
+                            .color(p.fg_muted),
+                    );
+                }
+            });
+            if let Some(note) = &meta.cost_note {
+                ui.label(
+                    RichText::new(note)
+                        .font(theme::font(theme::TEXT_MICRO))
+                        .color(p.fg_muted),
+                );
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(merged)
+                    .font(theme::font(theme::TEXT_UI_LABEL))
+                    .color(p.fg),
+            );
+        });
+    ui.add_space(8.0);
 }
 
 fn transcript(
@@ -410,14 +547,19 @@ fn transcript(
     let follow_id = Id::unique(("chat-follow", session_id));
     let offset_id = Id::unique(("chat-offset", session_id));
 
+    let target = scroll_target_for(ui.ctx(), session_id);
+    let jumping = target.is_some();
     let (has_more, requested, busy) = match &app.model.active {
         Some(chat) => (chat.has_more, chat.scroll_to_bottom, chat.busy),
         None => return Outcome::default(),
     };
-    let pinned =
-        requested || ui.memory(|memory| memory.data.get_temp::<bool>(pin_id).unwrap_or(false));
-    let mut following =
-        pinned || ui.memory(|memory| memory.data.get_temp::<bool>(follow_id).unwrap_or(true));
+    let timeline_pending = app.ui.timeline_target.is_some();
+    let pinned = !jumping
+        && !timeline_pending
+        && (requested || ui.memory(|memory| memory.data.get_temp::<bool>(pin_id).unwrap_or(false)));
+    let mut following = !jumping
+        && !timeline_pending
+        && (pinned || ui.memory(|memory| memory.data.get_temp::<bool>(follow_id).unwrap_or(true)));
     let previous_offset = ui
         .memory(|memory| memory.data.get_temp::<f32>(offset_id))
         .unwrap_or(-1.0);
@@ -425,6 +567,8 @@ fn transcript(
     let mut load_older = false;
     let mut open_file: Option<String> = None;
     let mut approvals: Vec<Action> = Vec::new();
+    let scroll_target = app.ui.timeline_target.clone();
+    let mut target_scrolled = false;
     let mut md = std::mem::take(&mut app.md);
 
     if let Some(timeline) = &held {
@@ -452,6 +596,7 @@ fn transcript(
         ui.ctx().request_repaint();
     }
 
+    let mut target_matched = false;
     let output = {
         let model = &app.model;
         let scroll = ScrollArea::vertical()
@@ -464,17 +609,43 @@ fn transcript(
             }
             centered_column(ui, |ui| {
                 list_header(ui, p, has_more, &mut load_older);
+                if let Some(chat) = &model.active
+                    && let Some(meta) = rchamber_app::multirun::meta_from_session(&chat.session)
+                    && meta.is_fused()
+                    && let Some(merged) = meta.merged.as_deref()
+                {
+                    fused_answer_card(ui, p, &meta, merged);
+                }
                 let Some(chat) = &model.active else {
                     return;
                 };
+                if chat.session.revert.is_some() {
+                    revert_undo_banner(ui, p, &mut approvals, session_id);
+                }
                 let messages = visible_messages(&chat.messages);
+                let mut jump_rect: Option<Rect> = None;
                 if messages.is_empty() {
                     empty_state(ui, p);
                 } else {
                     let turns = build_turns(&messages);
                     let retired = retired_turns(&turns);
                     for (index, turn) in turns.iter().enumerate() {
+                        let is_target = target
+                            .as_deref()
+                            .is_some_and(|id| turn_contains_message(turn, id));
+                        let start = ui.cursor().min;
                         turn_view(ui, p, &mut md, turn, retired[index], &mut open_file);
+                        let end = ui.cursor().min;
+                        if is_target {
+                            target_matched = true;
+                            jump_rect = Some(Rect::from_min_max(
+                                Pos2::new(start.x, (start.y - 16.0).max(start.y)),
+                                Pos2::new(
+                                    start.x + ui.available_width(),
+                                    end.y.max(start.y + 32.0),
+                                ),
+                            ));
+                        }
                     }
                 }
                 if let Some(error) = &chat.error {
@@ -490,9 +661,20 @@ fn transcript(
                 for (index, form) in forms.iter().enumerate() {
                     ui.add_space(12.0);
                     form_card(ui, p, form, index, forms.len(), &mut approvals);
+}
+                if let Some(target) = &scroll_target
+                    && let Some(rect) = ui.ctx().data(|data| {
+                        data.get_temp::<Rect>(Id::unique(("msg-rect", target.as_str())))
+                    })
+                {
+                    ui.scroll_to_rect(rect, Some(Align::Center));
+                    target_scrolled = true;
                 }
                 tail_space(ui, session_id, area_rect, busy);
-                if pinned {
+                if let Some(rect) = jump_rect {
+                    ui.scroll_to_rect(rect, Some(Align::Center));
+                }
+                if pinned && scroll_target.is_none() && jump_rect.is_none() {
                     ui.scroll_to_cursor_animation(
                         Some(Align::BOTTOM),
                         egui::style::ScrollAnimation::none(),
@@ -503,9 +685,40 @@ fn transcript(
     };
 
     app.md = md;
+    if jumping {
+        if let Some(chat) = &mut app.model.active
+            && chat.session.id == session_id
+        {
+            chat.scroll_to_bottom = false;
+        }
+        if target_matched {
+            clear_scroll_target(ui.ctx());
+        } else if !loading
+            && app
+                .model
+                .active
+                .as_ref()
+                .is_some_and(|chat| !chat.loading && !chat.messages.is_empty())
+        {
+            clear_scroll_target(ui.ctx());
+            app.model.toast(
+                ToastKind::Info,
+                "That message is not in the loaded part of this session.",
+            );
+        }
+    }
 
     for action in approvals {
         app.backend.send(action);
+    }
+    if scroll_target.is_some() {
+        app.ui.timeline_target = None;
+        if !target_scrolled {
+            app.model.toast(
+                rchamber_app::ToastKind::Info,
+                "That message is not loaded in this conversation yet",
+            );
+        }
     }
 
     let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
@@ -933,6 +1146,7 @@ fn turn_view(
     retired: bool,
     open_file: &mut Option<String>,
 ) {
+    let turn_start = ui.cursor().min;
     if let Some(user) = turn.user
         && (!user.text.trim().is_empty() || !user.files.is_empty())
     {
@@ -992,6 +1206,34 @@ fn turn_view(
     if turn.steps.is_empty() && turn.user.is_some() {
         ui.add_space(8.0);
     }
+    // Remember where this turn was painted so the timeline dialog can scroll
+    // to any of its messages.
+    let turn_end = ui.cursor().min;
+    let width = ui.available_width().max(1.0);
+    let rect = Rect::from_min_max(
+        turn_start,
+        Pos2::new(
+            turn_start.x + width,
+            (turn_end.y + 8.0).max(turn_start.y + 1.0),
+        ),
+    );
+    let mut ids: Vec<&str> = Vec::new();
+    if let Some(user) = turn.user {
+        ids.push(user.id.as_str());
+    }
+    for notice in &turn.notices {
+        if let Some(id) = notice.id() {
+            ids.push(id);
+        }
+    }
+    for step in &turn.steps {
+        ids.push(step.id.as_str());
+    }
+    ui.ctx().data_mut(|data| {
+        for id in ids {
+            data.insert_temp(Id::unique(("msg-rect", id)), rect);
+        }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -2246,6 +2488,10 @@ fn message_footer(
         .map(|usage| usage.total())
         .filter(|total| *total > 0.0);
 
+    let slot = ui
+        .ctx()
+        .data(|data| data.get_temp::<MessageActionSlot>(egui::Id::unique("message-actions")));
+
     let font = theme::font_mono(theme::TEXT_MICRO);
     let mut x = row.left();
     if let Some(duration) = &duration {
@@ -2385,12 +2631,58 @@ fn message_footer(
                 )
             });
         }
+
+        if slot.as_ref().is_some_and(|slot| slot.read_aloud) {
+            let speaking_this = slot.as_ref().and_then(|slot| slot.speaking.as_deref())
+                == Some(assistant.id.as_str());
+            let read = Rect::from_min_size(
+                Pos2::new(row.right() - ACTION_SIZE * 4.0 - 16.0, row.top()),
+                Vec2::splat(ACTION_SIZE),
+            );
+            let response = ui.interact(read, id.with("read-aloud"), Sense::click());
+            crate::widgets::pointer(ui, &response);
+            if response.hovered() {
+                ui.painter().rect_filled(
+                    read,
+                    CornerRadius::same(theme::radius::SM),
+                    p.hover.gamma_multiply(reveal),
+                );
+            }
+            icons::paint(
+                ui,
+                if speaking_this {
+                    Icon::Stop
+                } else {
+                    Icon::Volume
+                },
+                Rect::from_center_size(read.center(), Vec2::splat(ACTION_ICON)),
+                if response.hovered() || speaking_this {
+                    p.fg.gamma_multiply(reveal)
+                } else {
+                    p.fg_muted.gamma_multiply(reveal)
+                },
+            );
+            if response
+                .on_hover_text(if speaking_this {
+                    "Stop reading aloud"
+                } else {
+                    "Read aloud"
+                })
+                .clicked()
+            {
+                if speaking_this {
+                    crate::voice::request_stop(ui.ctx());
+                } else {
+                    let text = assistant_text(assistant);
+                    if !text.is_empty() {
+                        crate::voice::request_speak(ui.ctx(), &assistant.id, &text);
+                    }
+                }
+            }
+        }
     }
 
-    let slot = ui
-        .ctx()
-        .data(|data| data.get_temp::<MessageActionSlot>(egui::Id::unique("message-actions")));
-    if let Some(slot) = slot
+    if let Some(slot) = slot.as_ref()
         && !slot.actions.is_empty()
         && reveal > 0.001
     {
@@ -4466,7 +4758,12 @@ pub(crate) fn approval_card(
     let command = permission_command(request);
     let cwd = permission_cwd(request);
     let tag = permission_tag(request, command.as_deref());
-    let mut decision: Option<&str> = None;
+    let state_id = Id::unique(("approval-ui", request.id.as_str()));
+    let mut approval = ui
+        .ctx()
+        .data(|data| data.get_temp::<ApprovalUiState>(state_id))
+        .unwrap_or_default();
+    let mut reply: Option<(&'static str, Option<String>)> = None;
     let frame = egui::Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(theme::BORDER, p.warning_border))
@@ -4562,22 +4859,89 @@ pub(crate) fn approval_card(
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-            if approval_button(ui, p, "Allow once", "↵", ApprovalKind::Primary) {
-                decision = Some("once");
+            if approval_button(ui, p, "Allow once", "Alt+↵", ApprovalKind::Primary) {
+                reply = Some(("once", None));
             }
-            if approval_button(
-                ui,
-                p,
-                "Allow in this session",
-                "⌘↵",
-                ApprovalKind::Secondary,
-            ) {
-                decision = Some("always");
+            if !request.save.is_empty()
+                && approval_button(ui, p, "Always allow…", "", ApprovalKind::Secondary)
+            {
+                approval.confirm_always = true;
+                approval.deny_open = false;
             }
-            if approval_button(ui, p, "Deny", "Esc", ApprovalKind::Danger) {
-                decision = Some("reject");
+            if approval_button(ui, p, "Deny…", "", ApprovalKind::Danger) {
+                approval.deny_open = true;
+                approval.confirm_always = false;
             }
         });
+        if approval.confirm_always && !request.save.is_empty() {
+            egui::Frame::new()
+                .fill(p.warning_soft)
+                .stroke(Stroke::new(theme::BORDER, p.warning_border))
+                .corner_radius(CornerRadius::same(theme::radius::SM))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 6.0);
+                    ui.label(
+                        RichText::new("Always allow will save these rules for this project:")
+                            .font(theme::font_medium(theme::TEXT_UI_LABEL))
+                            .color(p.fg),
+                    );
+                    for pattern in &request.save {
+                        ui.label(
+                            RichText::new(format!("  {pattern}"))
+                                .font(theme::font_mono(theme::TEXT_MICRO))
+                                .color(p.fg_muted),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                        if crate::widgets::primary_button(ui, "Always allow", Some(Icon::Check), p)
+                            .clicked()
+                        {
+                            reply = Some(("always", None));
+                        }
+                        if crate::widgets::ghost_button(ui, "Cancel", None, p).clicked() {
+                            approval.confirm_always = false;
+                        }
+                    });
+                });
+        }
+        if approval.deny_open {
+            egui::Frame::new()
+                .fill(p.raised_fill())
+                .stroke(Stroke::new(theme::BORDER, p.border))
+                .corner_radius(CornerRadius::same(theme::radius::SM))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 6.0);
+                    ui.label(
+                        RichText::new("Tell the agent what to do instead (optional)")
+                            .font(theme::font(theme::TEXT_MICRO))
+                            .color(p.fg_muted),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut approval.reason)
+                            .id(Id::unique(("approval-reason", request.id.as_str())))
+                            .hint_text("Reason for denying")
+                            .font(theme::font(theme::TEXT_UI_LABEL))
+                            .desired_width(f32::INFINITY)
+                            .margin(Margin::symmetric(8, 5)),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                        if approval_button(ui, p, "Deny", "", ApprovalKind::Danger) {
+                            let reason = approval.reason.trim();
+                            reply =
+                                Some(("reject", (!reason.is_empty()).then(|| reason.to_string())));
+                        }
+                        if crate::widgets::ghost_button(ui, "Cancel", None, p).clicked() {
+                            approval.deny_open = false;
+                        }
+                    });
+                });
+        }
     });
     let rect = response.response.rect;
     ui.painter().rect_filled(
@@ -4588,12 +4952,18 @@ pub(crate) fn approval_card(
         CornerRadius::same(1),
         p.warning_text,
     );
-    if let Some(decision) = decision {
+    if let Some((decision, message)) = reply {
+        ui.ctx()
+            .data_mut(|data| data.remove_temp::<ApprovalUiState>(state_id));
         actions.push(Action::ReplyPermission {
             session_id: request.session_id.clone(),
             request_id: request.id.clone(),
             decision: decision.into(),
+            message,
         });
+    } else {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(state_id, approval));
     }
 }
 
@@ -4891,6 +5261,12 @@ fn form_answer(ui: &Ui, form: &FormRequest) -> serde_json::Value {
         }
     }
     serde_json::Value::Object(answer)
+}
+#[derive(Clone, Default)]
+struct ApprovalUiState {
+    deny_open: bool,
+    reason: String,
+    confirm_always: bool,
 }
 
 fn scroll_pill(
@@ -5360,6 +5736,419 @@ fn fade_mesh(rect: Rect, from: Color32, to: Color32) -> Option<Mesh> {
     Some(mesh)
 }
 
+fn revert_undo_banner(ui: &mut Ui, p: &Palette, actions: &mut Vec<Action>, session_id: &str) {
+    let frame = egui::Frame::new()
+        .fill(p.warning_soft)
+        .stroke(Stroke::new(theme::BORDER, p.warning_border))
+        .corner_radius(CornerRadius::same(theme::radius::MD))
+        .inner_margin(Margin::symmetric(10, 6));
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            icons::icon(ui, Icon::Restart, 14.0, p.warning_text);
+            ui.label(
+                RichText::new("Conversation reverted")
+                    .font(theme::font_medium(theme::TEXT_UI_LABEL))
+                    .color(p.fg),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if crate::widgets::ghost_button(ui, "Undo", Some(Icon::Refresh), p).clicked() {
+                    actions.push(Action::ClearRevert {
+                        session_id: session_id.to_string(),
+                    });
+                }
+            });
+        });
+    });
+    ui.add_space(8.0);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TimelineEntry {
+    id: String,
+    role: &'static str,
+    snippet: String,
+    time: Option<f64>,
+}
+
+fn timeline_entry(message: &Message) -> Option<TimelineEntry> {
+    let id = message.id()?.to_string();
+    let (role, text, time) = match message {
+        Message::User(user) => {
+            let text = if user.text.trim().is_empty() && !user.files.is_empty() {
+                "(attachments)".to_string()
+            } else {
+                user.text.trim().to_string()
+            };
+            ("You", text, Some(user.time.created))
+        }
+        Message::Assistant(assistant) => {
+            let text = assistant
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    Part::Text(text) => Some(text.text.trim()),
+                    _ => None,
+                })
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = if text.is_empty()
+                && assistant
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, Part::Tool(_)))
+            {
+                "(tool activity)".to_string()
+            } else {
+                text
+            };
+            ("Assistant", text, Some(assistant.time.created))
+        }
+        Message::System(message) => (
+            "System",
+            message.text.trim().to_string(),
+            Some(message.time.created),
+        ),
+        Message::Compaction(message) => (
+            "Compaction",
+            message
+                .summary
+                .as_deref()
+                .or(message.text.as_deref())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            Some(message.time.created),
+        ),
+        Message::Shell(message) => (
+            "Shell",
+            message.command.trim().to_string(),
+            Some(message.time.created),
+        ),
+        _ => return None,
+    };
+    Some(TimelineEntry {
+        id,
+        role,
+        snippet: first_line(&text, 72),
+        time,
+    })
+}
+
+fn timeline_entries(messages: &[Message]) -> Vec<TimelineEntry> {
+    messages.iter().filter_map(timeline_entry).collect()
+}
+
+fn timeline_dialog(ctx: &egui::Context, app: &mut RustChamber) {
+    if !app.ui.timeline_open {
+        return;
+    }
+    let Some(chat) = app.model.active.as_ref() else {
+        app.ui.timeline_open = false;
+        return;
+    };
+    let session_id = chat.session.id.clone();
+    let entries = timeline_entries(&chat.messages);
+    if entries.is_empty() {
+        app.ui.timeline_open = false;
+        app.model.toast(
+            rchamber_app::ToastKind::Info,
+            "No messages in the timeline yet",
+        );
+        return;
+    }
+    let len = entries.len();
+    let mut index = app.ui.timeline_index.min(len - 1);
+    let (down, up, page_down, page_up, home, end, enter) = ctx.input_mut(|input| {
+        (
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+            input.consume_key(egui::Modifiers::NONE, egui::Key::PageDown),
+            input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp),
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Home),
+            input.consume_key(egui::Modifiers::NONE, egui::Key::End),
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+        )
+    });
+    let mut moved = false;
+    if down {
+        index = (index + 1).min(len - 1);
+        moved = true;
+    }
+    if up {
+        index = index.saturating_sub(1);
+        moved = true;
+    }
+    if page_down {
+        index = (index + 10).min(len - 1);
+        moved = true;
+    }
+    if page_up {
+        index = index.saturating_sub(10);
+        moved = true;
+    }
+    if home {
+        index = 0;
+        moved = true;
+    }
+    if end {
+        index = len - 1;
+        moved = true;
+    }
+    app.ui.timeline_index = index;
+
+    let p = app.palette.clone();
+    let id = Id::unique("chat-timeline-modal");
+    let mut jump = enter;
+    let mut fork = false;
+    let mut revert = false;
+    let mut close = false;
+    let mut clicked: Option<usize> = None;
+    let outcome = crate::overlay::Modal::new(id, "Message timeline")
+        .width(640.0)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new("Message timeline")
+                    .font(theme::font_semibold(16.0))
+                    .color(p.fg),
+            );
+            ui.label(
+                RichText::new("Click a message to scroll to it, fork a new session from here, or revert the conversation to before it.")
+                    .font(theme::font(theme::TEXT_META))
+                    .color(p.fg_muted),
+            );
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("chat-timeline-list")
+                .max_height(360.0)
+                .auto_shrink([false, true])
+                .show_rows(ui, 44.0, len, |ui, range| {
+                    for row in range {
+                        let entry = &entries[row];
+                        let (rect, response) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 44.0),
+                            Sense::click(),
+                        );
+                        crate::widgets::pointer(ui, &response);
+                        let current = row == index;
+                        if current || response.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(theme::radius::SM),
+                                if current { p.selection } else { p.hover },
+                            );
+                        }
+                        let marker = Rect::from_center_size(
+                            Pos2::new(rect.left() + 10.0, rect.center().y),
+                            Vec2::splat(8.0),
+                        );
+                        if current {
+                            ui.painter().circle_filled(marker.center(), 3.0, p.primary);
+                        }
+                        ui.painter().text(
+                            Pos2::new(rect.left() + 22.0, rect.top() + 12.0),
+                            Align2::LEFT_CENTER,
+                            format!("#{}  {}", row + 1, entry.role),
+                            theme::font_medium(theme::TEXT_META),
+                            p.fg,
+                        );
+                        let meta = entry
+                            .time
+                            .map(rchamber_app::format::time_label)
+                            .unwrap_or_default();
+                        if !meta.is_empty() {
+                            ui.painter().text(
+                                Pos2::new(rect.right() - 8.0, rect.top() + 12.0),
+                                Align2::RIGHT_CENTER,
+                                meta,
+                                theme::font_mono(10.5),
+                                p.fg_muted,
+                            );
+                        }
+                        let snippet = if entry.snippet.is_empty() {
+                            "(empty)".to_string()
+                        } else {
+                            entry.snippet.clone()
+                        };
+                        ui.painter().text(
+                            Pos2::new(rect.left() + 22.0, rect.top() + 30.0),
+                            Align2::LEFT_CENTER,
+                            shorten(&snippet, 64),
+                            theme::font(theme::TEXT_MICRO),
+                            p.fg_muted,
+                        );
+                        if current {
+                            ui.painter().text(
+                                Pos2::new(rect.right() - 8.0, rect.top() + 30.0),
+                                Align2::RIGHT_CENTER,
+                                "Current",
+                                theme::font_medium(10.5),
+                                p.primary,
+                            );
+                        }
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::Button,
+                                true,
+                                current,
+                                format!("#{} {}: {}", row + 1, entry.role, snippet),
+                            )
+                        });
+                        if response.clicked() {
+                            clicked = Some(row);
+                        }
+                        if moved && current {
+                            ui.scroll_to_rect(rect, Some(Align::Center));
+                        }
+                    }
+                });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if crate::widgets::primary_button(ui, "Jump to message", None, &p).clicked() {
+                    jump = true;
+                }
+                if crate::widgets::outline_button(ui, "Fork from here", Some(Icon::Branch), &p)
+                    .clicked()
+                {
+                    fork = true;
+                }
+                if crate::widgets::ghost_button(
+                    ui,
+                    "Revert from here…",
+                    Some(Icon::Refresh),
+                    &p,
+                )
+                .clicked()
+                {
+                    revert = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if crate::widgets::ghost_button(ui, "Close", None, &p).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new("↑/↓ select · Enter jump · Esc close")
+                    .font(theme::font(theme::TEXT_MICRO))
+                    .color(p.fg_faint),
+            );
+        });
+    if let Some(row) = clicked {
+        app.ui.timeline_index = row;
+        jump = true;
+    }
+    if outcome.result.cancel_reason().is_some() || close {
+        app.ui.timeline_open = false;
+        crate::overlay::forget(ctx, id);
+        return;
+    }
+    let selected = entries
+        .get(app.ui.timeline_index)
+        .unwrap_or(&entries[0])
+        .clone();
+    if jump {
+        app.ui.timeline_target = Some(selected.id);
+        app.ui.timeline_open = false;
+        crate::overlay::forget(ctx, id);
+        return;
+    }
+    if fork {
+        app.backend.send(Action::ForkSession {
+            session_id,
+            before: selected.id,
+        });
+        app.ui.timeline_open = false;
+        crate::overlay::forget(ctx, id);
+        return;
+    }
+    if revert {
+        app.ui.revert_confirm = Some(RevertConfirm {
+            session_id,
+            message_id: selected.id,
+            position: app.ui.timeline_index + 1,
+            total: len,
+            snippet: selected.snippet,
+            files: false,
+        });
+        app.ui.timeline_open = false;
+        crate::overlay::forget(ctx, id);
+    }
+}
+
+fn revert_dialog(ctx: &egui::Context, app: &mut RustChamber) {
+    let Some(confirm) = app.ui.revert_confirm.clone() else {
+        return;
+    };
+    let p = app.palette.clone();
+    let id = Id::unique("chat-revert-confirm");
+    let mut go = false;
+    let mut cancel = false;
+    let mut files = confirm.files;
+    let outcome = crate::overlay::Modal::new(id, "Revert conversation")
+        .width(500.0)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new("Revert conversation?")
+                    .font(theme::font_semibold(15.0))
+                    .color(p.fg),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Scope: message {} of {} — \"{}\". This message and everything after it are reverted in the conversation.",
+                    confirm.position,
+                    confirm.total,
+                    shorten(&confirm.snippet, 56)
+                ))
+                .font(theme::font(theme::TEXT_META))
+                .color(p.fg_muted),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                crate::widgets::checkbox(ui, &mut files, &p);
+                ui.label(
+                    RichText::new("Also revert file changes made after this message")
+                        .font(theme::font(theme::TEXT_UI_LABEL))
+                        .color(p.fg),
+                );
+            });
+            ui.label(
+                RichText::new("You can undo the revert from the banner above the transcript.")
+                    .font(theme::font(theme::TEXT_MICRO))
+                    .color(p.fg_muted),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if crate::widgets::destructive_button(ui, "Revert", Some(Icon::Refresh), &p)
+                    .clicked()
+                {
+                    go = true;
+                }
+                if crate::widgets::ghost_button(ui, "Cancel", None, &p).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if let Some(state) = app.ui.revert_confirm.as_mut() {
+        state.files = files;
+    }
+    if outcome.result.cancel_reason().is_some() || cancel {
+        app.ui.revert_confirm = None;
+        crate::overlay::forget(ctx, id);
+        return;
+    }
+    if go {
+        app.backend.send(Action::RevertSession {
+            session_id: confirm.session_id,
+            message_id: confirm.message_id,
+            files,
+        });
+        app.ui.revert_confirm = None;
+        crate::overlay::forget(ctx, id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5424,6 +6213,20 @@ mod tests {
             skills: Vec::new(),
             metadata: None,
         }
+    }
+
+    #[test]
+    fn last_assistant_text_picks_newest_answer_with_text() {
+        let messages: Vec<Message> = serde_json::from_value(serde_json::json!([
+            { "type": "assistant", "id": "a1", "content": [{ "type": "text", "text": "First answer" }] },
+            { "type": "assistant", "id": "a2", "content": [{ "type": "reasoning", "text": "only thinking" }] },
+            { "type": "user", "id": "u1", "text": "thanks" }
+        ]))
+        .expect("fixture parses");
+        let (id, text) = last_assistant_text(&messages).expect("an answer with text exists");
+        assert_eq!(id, "a1");
+        assert_eq!(text, "First answer");
+        assert!(last_assistant_text(&messages[1..]).is_none());
     }
 
     #[test]
@@ -6251,5 +7054,37 @@ mod tests {
         let renderer = tool_renderer("mcp.deploys.*", "table", &["service", "state"]);
         let table = render_tool_output(Some(&renderer), &tool.state.output_text()).unwrap();
         assert!(table.contains("| api | running |"));
+    }
+
+    #[test]
+    fn timeline_entries_summarise_user_and_assistant_turns() {
+        let assistant = AssistantMessage {
+            id: "a1".into(),
+            time: Default::default(),
+            agent: None,
+            model: None,
+            content: vec![Part::Text(rchamber_api::models::TextPart {
+                text: "Line one\nLine two".into(),
+                native: None,
+            })],
+            snapshot: None,
+            finish: None,
+            raw_finish: None,
+            cost: 0.0,
+            tokens: None,
+            error: None,
+            retry: None,
+        };
+        let messages = vec![
+            Message::User(Box::new(user("Fix the build"))),
+            Message::Assistant(Box::new(assistant)),
+        ];
+        let entries = timeline_entries(&messages);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].role, "You");
+        assert_eq!(entries[0].snippet, "Fix the build");
+        assert_eq!(entries[1].role, "Assistant");
+        assert_eq!(entries[1].snippet, "Line one");
+        assert!(entries[0].id != entries[1].id);
     }
 }

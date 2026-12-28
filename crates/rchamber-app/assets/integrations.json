@@ -1,0 +1,241 @@
+{
+  "version": 1,
+  "snapshot": "2026-12",
+  "source": "Bundled snapshot of publicly documented third-party remote MCP servers. RustChamber is not affiliated with these providers and performs no network refresh.",
+  "license_note": "Metadata is compiled from each provider's public documentation; descriptions are original summaries written for RustChamber. The catalog ships under the RustChamber project licence. Endpoints and auth modes are controlled by their providers: verify the docs link before connecting and review the consent sheet before saving.",
+  "entries": [
+    {
+      "id": "github",
+      "name": "GitHub",
+      "category": "Developer tools",
+      "description": "Official GitHub MCP server for repositories, issues, pull requests, code search and Actions.",
+      "auth": "oauth",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "docs": "https://docs.github.com/en/copilot/how-tos/provide-context/use-mcp/use-the-github-mcp-server",
+      "tags": ["git", "repositories", "issues", "pull requests", "actions"]
+    },
+    {
+      "id": "linear",
+      "name": "Linear",
+      "category": "Project management",
+      "description": "Official Linear MCP server for issues, projects, cycles and team planning.",
+      "auth": "oauth",
+      "url": "https://mcp.linear.app/mcp",
+      "docs": "https://linear.app/docs/mcp",
+      "tags": ["issues", "projects", "cycles", "teams"]
+    },
+    {
+      "id": "notion",
+      "name": "Notion",
+      "category": "Productivity",
+      "description": "Official Notion MCP server for searching pages, reading databases and updating workspace content.",
+      "auth": "oauth",
+      "url": "https://mcp.notion.com/mcp",
+      "docs": "https://developers.notion.com/docs/mcp",
+      "tags": ["docs", "wiki", "databases", "pages"]
+    },
+    {
+      "id": "sentry",
+      "name": "Sentry",
+      "category": "Observability",
+      "description": "Official Sentry MCP server for issues, traces, errors and release health.",
+      "auth": "oauth",
+      "url": "https://mcp.sentry.dev/mcp",
+      "docs": "https://docs.sentry.io/product/sentry-mcp/",
+      "tags": ["errors", "tracing", "monitoring", "releases"]
+    },
+    {
+      "id": "datadog",
+      "name": "Datadog",
+      "category": "Observability",
+      "description": "Official Datadog MCP server for logs, metrics, traces, monitors and incidents (US1 endpoint).",
+      "auth": "oauth",
+      "url": "https://mcp.datadoghq.com/v1/mcp",
+      "docs": "https://docs.datadoghq.com/mcp_server/setup",
+      "tags": ["logs", "metrics", "apm", "incidents", "monitors"]
+    },
+    {
+      "id": "stripe",
+      "name": "Stripe",
+      "category": "Payments",
+      "description": "Official Stripe MCP server for payment links, invoices, customers and subscription data.",
+      "auth": "oauth",
+      "url": "https://mcp.stripe.com",
+      "docs": "https://docs.stripe.com/mcp",
+      "tags": ["payments", "invoices", "subscriptions", "customers"]
+    },
+    {
+      "id": "paypal",
+      "name": "PayPal",
+      "category": "Payments",
+      "description": "Official PayPal MCP server for orders, invoices, payments, disputes and transactions.",
+      "auth": "oauth",
+      "url": "https://mcp.paypal.com/mcp",
+      "docs": "https://developer.paypal.com/ai-tools/mcp-server",
+      "tags": ["orders", "invoices", "payments", "disputes"]
+    },
+    {
+      "id": "figma",
+      "name": "Figma",
+      "category": "Design",
+      "description": "Official Figma MCP server for design context, layers, variables and frame selections.",
+      "auth": "oauth",
+      "url": "https://mcp.figma.com/mcp",
+      "docs": "https://help.figma.com/hc/en-us/articles/32132100833559-Guide-to-the-Figma-MCP-server",
+      "tags": ["design", "frames", "ui", "variables"]
+    },
+    {
+      "id": "canva",
+      "name": "Canva",
+      "category": "Design",
+      "description": "Official Canva MCP server for design creation, asset search, brand kits and exports.",
+      "auth": "oauth",
+      "url": "https://mcp.canva.com/mcp",
+      "docs": "https://www.canva.dev/docs/mcp",
+      "tags": ["design", "assets", "brand", "export"]
+    },
+    {
+      "id": "atlassian",
+      "name": "Atlassian",
+      "category": "Project management",
+      "description": "Official Atlassian Rovo MCP server for Jira, Confluence, Bitbucket and Compass.",
+      "auth": "oauth",
+      "url": "https://mcp.atlassian.com/v2/mcp",
+      "docs": "https://developer.atlassian.com/cloud/rovo-mcp/guides/getting-started",
+      "tags": ["jira", "confluence", "bitbucket", "tickets", "docs"]
+    },
+    {
+      "id": "asana",
+      "name": "Asana",
+      "category": "Project management",
+      "description": "Official Asana MCP server for tasks, projects, goals and team workload.",
+      "auth": "oauth",
+      "url": "https://mcp.asana.com/v2/mcp",
+      "docs": "https://developers.asana.com/docs/using-asanas-mcp-server",
+      "tags": ["tasks", "projects", "workload"]
+    },
+    {
+      "id": "neon",
+      "name": "Neon",
+      "category": "Databases",
+      "description": "Official Neon MCP server for Postgres projects, branches, SQL queries and migrations.",
+      "auth": "oauth",
+      "url": "https://mcp.neon.tech/mcp",
+      "docs": "https://neon.com/docs/ai/neon-mcp-server",
+      "tags": ["postgres", "sql", "branches", "database"]
+    },
+    {
+      "id": "supabase",
+      "name": "Supabase",
+      "category": "Databases",
+      "description": "Official Supabase MCP server for projects, tables, SQL, edge functions and logs.",
+      "auth": "oauth",
+      "url": "https://mcp.supabase.com/mcp",
+      "docs": "https://supabase.com/docs/guides/getting-started/mcp",
+      "tags": ["postgres", "sql", "tables", "functions"]
+    },
+    {
+      "id": "vercel",
+      "name": "Vercel",
+      "category": "Cloud & hosting",
+      "description": "Official Vercel MCP server for projects, deployments, logs and analytics.",
+      "auth": "oauth",
+      "url": "https://mcp.vercel.com",
+      "docs": "https://vercel.com/docs/agent-resources/vercel-mcp",
+      "tags": ["deployments", "hosting", "logs", "analytics"]
+    },
+    {
+      "id": "netlify",
+      "name": "Netlify",
+      "category": "Cloud & hosting",
+      "description": "Official Netlify MCP server for sites, deploys, environment variables and build logs.",
+      "auth": "oauth",
+      "url": "https://mcp.netlify.com/mcp",
+      "docs": "https://docs.netlify.com/build/build-with-ai/agent-setup-guides/agent-setup-overview",
+      "tags": ["deploys", "hosting", "sites", "builds"]
+    },
+    {
+      "id": "huggingface",
+      "name": "Hugging Face",
+      "category": "AI & ML",
+      "description": "Official Hugging Face MCP server for models, datasets, Spaces and hub search.",
+      "auth": "oauth",
+      "url": "https://huggingface.co/mcp",
+      "docs": "https://huggingface.co/docs/hub/hf-mcp-server",
+      "tags": ["models", "datasets", "spaces", "machine learning"]
+    },
+    {
+      "id": "semgrep",
+      "name": "Semgrep",
+      "category": "Security",
+      "description": "Official Semgrep MCP server for findings, scans, triage and AppSec policies.",
+      "auth": "oauth",
+      "url": "https://semgrep.dev/api/mcp",
+      "docs": "https://docs.semgrep.dev/semgrep-appsec-platform/mcp",
+      "tags": ["security", "sast", "findings", "triage"]
+    },
+    {
+      "id": "cloudflare-docs",
+      "name": "Cloudflare Docs",
+      "category": "Documentation & search",
+      "description": "Public Cloudflare documentation MCP server for searching developer docs and reference material.",
+      "auth": "none",
+      "url": "https://docs.mcp.cloudflare.com/mcp",
+      "docs": "https://developers.cloudflare.com/agents/model-context-protocol/",
+      "tags": ["docs", "reference", "cloudflare", "search"]
+    },
+    {
+      "id": "context7",
+      "name": "Context7",
+      "category": "Documentation & search",
+      "description": "Up-to-date library documentation and code examples; works without an account or with an optional API key.",
+      "auth": "none",
+      "url": "https://mcp.context7.com/mcp",
+      "docs": "https://github.com/upstash/context7",
+      "tags": ["docs", "libraries", "api reference", "examples"]
+    },
+    {
+      "id": "deepwiki",
+      "name": "DeepWiki",
+      "category": "Code intelligence",
+      "description": "Public repository explanations and architecture Q&A for GitHub projects.",
+      "auth": "none",
+      "url": "https://mcp.deepwiki.com/mcp",
+      "docs": "https://docs.devin.ai/work-with-devin/deepwiki-mcp",
+      "tags": ["repositories", "documentation", "architecture", "github"]
+    },
+    {
+      "id": "microsoft-learn",
+      "name": "Microsoft Learn",
+      "category": "Documentation & search",
+      "description": "Public Microsoft Learn MCP server for official product documentation and code samples.",
+      "auth": "none",
+      "url": "https://learn.microsoft.com/api/mcp",
+      "docs": "https://learn.microsoft.com/en-us/training/support/mcp",
+      "tags": ["docs", "azure", "dotnet", "samples"]
+    },
+    {
+      "id": "shopify-dev",
+      "name": "Shopify Dev",
+      "category": "Developer tools",
+      "description": "Public Shopify developer documentation and API schema search for app and theme work.",
+      "auth": "none",
+      "url": "https://shopify.dev/mcp",
+      "docs": "https://shopify.dev/docs/apps/build/devmcp",
+      "tags": ["docs", "shopify", "schemas", "graphql"]
+    },
+    {
+      "id": "apify",
+      "name": "Apify",
+      "category": "Automation",
+      "description": "Hosted Apify MCP server for discovering and running thousands of scraping and automation Actors. Uses an API token from the environment.",
+      "auth": "token",
+      "url": "https://mcp.apify.com",
+      "docs": "https://docs.apify.com/platform/integrations/mcp",
+      "tags": ["scraping", "actors", "automation", "data"],
+      "token_env": "APIFY_TOKEN",
+      "token_header": "Authorization",
+      "token_prefix": "Bearer "
+    }
+  ]
+}

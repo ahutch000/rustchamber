@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use eframe::egui::{
@@ -7,7 +8,7 @@ use eframe::egui::{
 };
 use rchamber_api::models::FileEntry;
 use rchamber_app::format::relative_time;
-use rchamber_app::{Action, Connection, ToastKind};
+use rchamber_app::{Action, Connection, ContentHit, SearchHit, SearchScope, ToastKind};
 
 use crate::app::RustChamber;
 use crate::icons::{self, Icon};
@@ -43,8 +44,20 @@ const RESULT_LIMIT: usize = 7;
 const PREFIX_LIMIT: usize = 32;
 const FILE_SEARCH_MIN_CHARS: usize = 2;
 const FILE_SEARCH_DEBOUNCE_SECONDS: f64 = 0.25;
+const MESSAGE_SEARCH_MIN_CHARS: usize = 3;
+const MESSAGE_SEARCH_DEBOUNCE_SECONDS: f64 = 0.22;
+const CONTENT_SEARCH_MIN_CHARS: usize = 2;
+const CONTENT_SEARCH_DEBOUNCE_SECONDS: f64 = 0.3;
+const MESSAGE_RESULT_LIMIT: usize = 10;
+const CONTROL_ROW_HEIGHT: f32 = 36.0;
 const BRANCH_CACHE_SECONDS: f64 = 2.0;
-const HINT: &str = "Search…  > actions  @ sessions  # files  : branches  / settings";
+const HINT: &str = "Search…  > actions  @ sessions  # files  ? messages  : branches  / settings";
+
+static PALETTE_REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_request_id() -> u64 {
+    PALETTE_REQUEST_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug)]
 enum PaletteCommand {
@@ -53,11 +66,35 @@ enum PaletteCommand {
     ToggleTheme,
     OpenFolder,
     Reconnect,
+    MarkAllRead,
     Home,
     OpenSession(String),
     OpenProject(String),
     OpenFile(String),
-    CheckoutBranch { root: PathBuf, branch: String },
+    OpenMessage {
+        session_id: String,
+        message_id: String,
+    },
+    OpenFileAt {
+        path: String,
+        line: usize,
+    },
+    CheckoutBranch {
+        root: PathBuf,
+        branch: String,
+    },
+    NewWorktree,
+    MoveSessionToWorktree,
+    RunOnSeveralModels,
+    OpenRunOverview,
+    OpenScheduledTasks,
+    NewScheduledTask,
+    SetSessionGoal,
+    OpenQuickChat,
+    ToggleDropDown,
+    TranscribeAudioFile,
+    ReadLastAnswer,
+    StopSpeaking,
 }
 
 #[derive(Clone, Debug)]
@@ -78,13 +115,15 @@ struct Group {
 
 /// Prefix modes for the unified palette:
 /// `>` commands and actions, `@` sessions and projects, `#` files,
-/// `:` local git branches, `/` settings pages. No prefix searches everything.
+/// `?` messages, `:` local git branches, `/` settings pages. No prefix
+/// searches everything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     All,
     Actions,
     Sessions,
     Files,
+    Messages,
     Branches,
     Settings,
 }
@@ -95,6 +134,7 @@ enum Source {
     Sessions,
     Projects,
     Files,
+    Messages,
     Branches,
     Settings,
 }
@@ -106,6 +146,7 @@ impl Mode {
             Mode::Actions => source == Source::Commands,
             Mode::Sessions => matches!(source, Source::Sessions | Source::Projects),
             Mode::Files => source == Source::Files,
+            Mode::Messages => source == Source::Messages,
             Mode::Branches => source == Source::Branches,
             Mode::Settings => source == Source::Settings,
         }
@@ -123,11 +164,150 @@ fn parse_query(query: &str) -> (Mode, String) {
         Some('>') => Mode::Actions,
         Some('@') => Mode::Sessions,
         Some('#') => Mode::Files,
+        Some('?') => Mode::Messages,
         Some(':') => Mode::Branches,
         Some('/') => Mode::Settings,
         _ => return (Mode::All, trimmed.trim().to_lowercase()),
     };
     (mode, chars.as_str().trim().to_lowercase())
+}
+
+/// Scope selector for message search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MessageScopeMode {
+    #[default]
+    TitlesAndMessages,
+    TitlesOnly,
+    MyMessages,
+    AgentReplies,
+    Reasoning,
+}
+
+impl MessageScopeMode {
+    const ALL: [MessageScopeMode; 5] = [
+        MessageScopeMode::TitlesAndMessages,
+        MessageScopeMode::TitlesOnly,
+        MessageScopeMode::MyMessages,
+        MessageScopeMode::AgentReplies,
+        MessageScopeMode::Reasoning,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            MessageScopeMode::TitlesAndMessages => "Titles + messages",
+            MessageScopeMode::TitlesOnly => "Titles only",
+            MessageScopeMode::MyMessages => "My messages",
+            MessageScopeMode::AgentReplies => "Agent replies",
+            MessageScopeMode::Reasoning => "Reasoning",
+        }
+    }
+
+    fn short_label(self) -> &'static str {
+        match self {
+            MessageScopeMode::TitlesAndMessages => "Titles + messages",
+            MessageScopeMode::TitlesOnly => "Titles only",
+            MessageScopeMode::MyMessages => "My messages",
+            MessageScopeMode::AgentReplies => "Agent replies",
+            MessageScopeMode::Reasoning => "Reasoning",
+        }
+    }
+
+    fn store_scope(self) -> Option<SearchScope> {
+        match self {
+            MessageScopeMode::TitlesAndMessages => Some(SearchScope::All),
+            MessageScopeMode::TitlesOnly => None,
+            MessageScopeMode::MyMessages => Some(SearchScope::MyMessages),
+            MessageScopeMode::AgentReplies => Some(SearchScope::AgentReplies),
+            MessageScopeMode::Reasoning => Some(SearchScope::Reasoning),
+        }
+    }
+
+    fn includes_titles(self) -> bool {
+        matches!(
+            self,
+            MessageScopeMode::TitlesAndMessages | MessageScopeMode::TitlesOnly
+        )
+    }
+
+    fn includes_messages(self) -> bool {
+        self.store_scope().is_some()
+    }
+
+    fn next(self, delta: i32) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|scope| *scope == self)
+            .unwrap_or(0);
+        let len = Self::ALL.len() as i32;
+        Self::ALL[((index as i32 + delta).rem_euclid(len)) as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FilesMode {
+    #[default]
+    Names,
+    Contents,
+}
+
+/// What the secondary control row under the palette input shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Controls {
+    Messages {
+        scope: MessageScopeMode,
+    },
+    Files {
+        mode: FilesMode,
+        hidden: bool,
+        ignored: bool,
+        local: bool,
+    },
+}
+
+enum DriveState {
+    Idle,
+    Waiting,
+    Streaming,
+    Ready,
+}
+
+struct PaletteModel {
+    groups: Vec<Group>,
+    controls: Option<Controls>,
+    empty_text: Option<String>,
+}
+
+fn message_scope_mode(ctx: &egui::Context) -> MessageScopeMode {
+    ctx.data(|data| data.get_temp::<MessageScopeMode>(Id::unique("palette/message-scope")))
+        .unwrap_or_default()
+}
+
+fn set_message_scope_mode(ctx: &egui::Context, scope: MessageScopeMode) {
+    ctx.data_mut(|data| {
+        data.insert_temp(Id::unique("palette/message-scope"), scope);
+    });
+}
+
+fn files_mode(ctx: &egui::Context) -> FilesMode {
+    ctx.data(|data| data.get_temp::<FilesMode>(Id::unique("palette/files-mode")))
+        .unwrap_or_default()
+}
+
+fn set_files_mode(ctx: &egui::Context, mode: FilesMode) {
+    ctx.data_mut(|data| {
+        data.insert_temp(Id::unique("palette/files-mode"), mode);
+    });
+}
+
+fn files_toggle(ctx: &egui::Context, key: &str) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(Id::unique(("palette/files-toggle", key))))
+        .unwrap_or(false)
+}
+
+fn set_files_toggle(ctx: &egui::Context, key: &str, value: bool) {
+    ctx.data_mut(|data| {
+        data.insert_temp(Id::unique(("palette/files-toggle", key)), value);
+    });
 }
 
 #[derive(Clone)]
@@ -218,7 +398,22 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
     let top = top_offset(screen.height());
 
     let query = app.ui.palette_query.clone();
-    let groups = groups(app, ctx, now, &query);
+    if !closing {
+        let (mode, needle) = parse_query(&query);
+        let messages_active = mode == Mode::Messages
+            || (mode == Mode::All && needle.chars().count() >= MESSAGE_SEARCH_MIN_CHARS);
+        if messages_active {
+            let right = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowRight));
+            let left = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowLeft));
+            if right || left {
+                let current = message_scope_mode(ctx);
+                set_message_scope_mode(ctx, current.next(if right { 1 } else { -1 }));
+                app.ui.palette_index = 0;
+            }
+        }
+    }
+    let model = palette_model(app, ctx, now, &query);
+    let groups = &model.groups;
     let total: usize = groups.iter().map(|group| group.items.len()).sum();
     let list_content: f32 = groups
         .iter()
@@ -230,7 +425,12 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
         ITEM_HEIGHT * 3.0,
         (screen.height() * LIST_HEIGHT_RATIO).min(LIST_MAX_HEIGHT),
     );
-    let height = INPUT_HEIGHT + list_height + FOOTER_HEIGHT;
+    let controls_height = if model.controls.is_some() {
+        CONTROL_ROW_HEIGHT
+    } else {
+        0.0
+    };
+    let height = INPUT_HEIGHT + controls_height + list_height + FOOTER_HEIGHT;
 
     if total == 0 {
         app.ui.palette_index = 0;
@@ -268,7 +468,7 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
             app.ui.palette_index = total - 1;
             moved = true;
         }
-        if enter && let Some(entry) = entry_at(&groups, app.ui.palette_index) {
+        if enter && let Some(entry) = entry_at(groups, app.ui.palette_index) {
             run = Some(entry.command.clone());
         }
     }
@@ -369,6 +569,9 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
                 header.right(),
                 p.border,
             );
+            if let Some(controls) = model.controls {
+                controls_row(&mut body, ctx, &p, width, controls);
+            }
 
             let list_width = body.available_width();
             ScrollArea::vertical()
@@ -381,11 +584,15 @@ pub fn show(ctx: &egui::Context, app: &mut RustChamber) {
                     ui.set_width(list_width);
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     if groups.is_empty() {
-                        empty_state(ui, &p);
+                        empty_state(
+                            ui,
+                            &p,
+                            model.empty_text.as_deref().unwrap_or("No results found."),
+                        );
                     } else {
                         ui.add_space(GROUP_PAD_Y);
                         let mut index = 0;
-                        for group in &groups {
+                        for group in groups {
                             group_heading(ui, &p, group.title);
                             for entry in &group.items {
                                 let selected = index == app.ui.palette_index;
@@ -589,18 +796,111 @@ fn group_heading(ui: &mut Ui, p: &Palette, title: &str) {
     );
 }
 
-fn empty_state(ui: &mut Ui, p: &Palette) {
+fn empty_state(ui: &mut Ui, p: &Palette, text: &str) {
     let (rect, _) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), EMPTY_HEIGHT),
         Sense::hover(),
     );
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "No results found.",
+    let galley = ui.painter().layout(
+        text.to_string(),
         theme::font(theme::TEXT_UI_LABEL),
         p.fg,
+        (rect.width() - 24.0).max(60.0),
     );
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        p.fg,
+    );
+}
+
+fn controls_row(ui: &mut Ui, ctx: &egui::Context, p: &Palette, width: f32, controls: Controls) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, CONTROL_ROW_HEIGHT), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, p.bg_soft);
+    let mut row = ui.new_child(
+        UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                Pos2::new(rect.left() + 12.0, rect.top()),
+                Pos2::new(rect.right() - 12.0, rect.bottom()),
+            ))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = 6.0;
+    match controls {
+        Controls::Messages { scope } => {
+            row.label(
+                RichText::new("Scope")
+                    .font(theme::font(theme::TEXT_MICRO))
+                    .color(p.fg_muted),
+            );
+            for option in MessageScopeMode::ALL {
+                let response = crate::widgets::chip_ex(
+                    &mut row,
+                    option.short_label(),
+                    None,
+                    option == scope,
+                    true,
+                    p,
+                )
+                .on_hover_text(option.label());
+                if response.clicked() && option != scope {
+                    set_message_scope_mode(ctx, option);
+                    ctx.request_repaint();
+                }
+            }
+        }
+        Controls::Files {
+            mode,
+            hidden,
+            ignored,
+            local,
+        } => {
+            row.label(
+                RichText::new("Search")
+                    .font(theme::font(theme::TEXT_MICRO))
+                    .color(p.fg_muted),
+            );
+            for option in [FilesMode::Names, FilesMode::Contents] {
+                let label = match option {
+                    FilesMode::Names => "Names",
+                    FilesMode::Contents => "Contents",
+                };
+                let response =
+                    crate::widgets::chip_ex(&mut row, label, None, option == mode, true, p);
+                if response.clicked() && option != mode {
+                    set_files_mode(ctx, option);
+                    ctx.request_repaint();
+                }
+            }
+            if mode == FilesMode::Contents {
+                let response = crate::widgets::chip_ex(&mut row, "Hidden", None, hidden, true, p)
+                    .on_hover_text("Include dotfiles and dot-folders");
+                if response.clicked() {
+                    set_files_toggle(ctx, "hidden", !hidden);
+                    ctx.request_repaint();
+                }
+                let response = crate::widgets::chip_ex(&mut row, "Ignored", None, ignored, true, p)
+                    .on_hover_text("Include files matched by .gitignore");
+                if response.clicked() {
+                    set_files_toggle(ctx, "ignored", !ignored);
+                    ctx.request_repaint();
+                }
+                if !local {
+                    row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Content search is local-only.")
+                                .font(theme::font(theme::TEXT_MICRO))
+                                .color(p.warning_text),
+                        );
+                    });
+                }
+            }
+        }
+    }
+    painter_hline(ui, rect.bottom(), rect.left(), rect.right(), p.border_soft);
 }
 
 fn entry_row(ui: &mut Ui, p: &Palette, entry: &Entry, selected: bool) -> egui::Response {
@@ -712,7 +1012,10 @@ fn entry_row(ui: &mut Ui, p: &Palette, entry: &Entry, selected: bool) -> egui::R
 }
 
 fn is_secondary(entry: &Entry) -> bool {
-    matches!(entry.label.as_str(), "Home" | "Reconnect")
+    matches!(
+        entry.label.as_str(),
+        "Home" | "Reconnect" | "Mark all as read"
+    )
 }
 
 fn match_score(text: &str, needle: &str) -> Option<u32> {
@@ -744,7 +1047,27 @@ fn active_keymap(app: &RustChamber) -> Keymap {
     Keymap::from_settings(&app.settings.keybindings, &app.settings.key_surfaces).with_scope(scope)
 }
 
-fn groups(app: &RustChamber, ctx: &egui::Context, now: f64, query: &str) -> Vec<Group> {
+/// Content search only works on absolute local folders and never over SSH.
+fn content_search_local(app: &RustChamber) -> bool {
+    if app
+        .model
+        .connections
+        .active_connection()
+        .is_some_and(|connection| connection.is_ssh())
+    {
+        return false;
+    }
+    Path::new(&app.workspace_directory()).is_absolute()
+}
+
+/// True when the palette query should search messages (explicit `?` mode or
+/// three or more typed characters in the default mode).
+fn message_search_active(mode: Mode, needle: &str) -> bool {
+    mode == Mode::Messages
+        || (mode == Mode::All && needle.chars().count() >= MESSAGE_SEARCH_MIN_CHARS)
+}
+
+fn palette_model(app: &RustChamber, ctx: &egui::Context, now: f64, query: &str) -> PaletteModel {
     let (mode, needle) = parse_query(query);
     let has_query = !needle.is_empty();
     let limit = if mode.is_prefixed() {
@@ -754,6 +1077,22 @@ fn groups(app: &RustChamber, ctx: &egui::Context, now: f64, query: &str) -> Vec<
     };
     let keymap = active_keymap(app);
     let mut groups: Vec<Group> = Vec::new();
+    let mut controls = None;
+    let mut empty_text: Option<String> = None;
+
+    let scope = message_scope_mode(ctx);
+    let messages_active = message_search_active(mode, &needle);
+    if messages_active {
+        controls = Some(Controls::Messages { scope });
+    }
+    if mode == Mode::Files {
+        controls = Some(Controls::Files {
+            mode: files_mode(ctx),
+            hidden: files_toggle(ctx, "hidden"),
+            ignored: files_toggle(ctx, "ignored"),
+            local: content_search_local(app),
+        });
+    }
 
     if mode.allows(Source::Commands) {
         let include_secondary = has_query || mode.is_prefixed();
@@ -769,7 +1108,10 @@ fn groups(app: &RustChamber, ctx: &egui::Context, now: f64, query: &str) -> Vec<
     if mode.allows(Source::Settings) && (has_query || mode.is_prefixed()) {
         groups.push(settings_group(&needle, has_query, limit));
     }
-    if mode.allows(Source::Sessions) {
+    // In default mode a message scope other than "Titles + messages"/"Titles
+    // only" hides title matches so the list reflects the chosen scope.
+    let titles_allowed = !(messages_active && mode == Mode::All && !scope.includes_titles());
+    if mode.allows(Source::Sessions) && titles_allowed {
         let session_limit = if !has_query && !mode.is_prefixed() {
             SESSION_LIMIT
         } else {
@@ -781,18 +1123,65 @@ fn groups(app: &RustChamber, ctx: &egui::Context, now: f64, query: &str) -> Vec<
         groups.push(project_entries(app, &needle, has_query, limit));
     }
     if mode.allows(Source::Files) && (has_query || mode.is_prefixed()) {
-        groups.push(file_entries(app, ctx, now, &needle, has_query, limit));
+        let use_contents = mode == Mode::Files && files_mode(ctx) == FilesMode::Contents;
+        let (group, hint) = file_entries(
+            app,
+            ctx,
+            now,
+            &needle,
+            has_query,
+            limit,
+            use_contents,
+            files_toggle(ctx, "hidden"),
+            files_toggle(ctx, "ignored"),
+        );
+        if let Some(hint) = hint {
+            empty_text = Some(hint);
+        }
+        groups.push(group);
+    }
+    if mode.allows(Source::Messages) && messages_active {
+        if !scope.includes_messages() {
+            if has_query && !scope.includes_titles() {
+                empty_text = Some("No matches".into());
+            }
+        } else if !has_query {
+            empty_text = Some("Type to search messages".into());
+        } else {
+            match drive_message_search(app, ctx, &needle, now, scope, mode == Mode::Messages) {
+                DriveState::Waiting => {
+                    let status = &app.model.search_status;
+                    empty_text = Some(if status.indexing && status.total > 0 {
+                        format!("Indexing {}/{}", status.done, status.total)
+                    } else {
+                        "Searching…".into()
+                    });
+                }
+                DriveState::Ready => {
+                    let entries = message_entries_from_hits(
+                        &app.model.message_search.hits,
+                        MESSAGE_RESULT_LIMIT,
+                    );
+                    if entries.is_empty() {
+                        empty_text = Some("No matches".into());
+                    } else {
+                        groups.push(Group {
+                            title: "Messages",
+                            score: 2,
+                            items: entries,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     if mode.allows(Source::Branches) && (has_query || mode.is_prefixed()) {
         groups.push(branch_entries(app, ctx, now, &needle, has_query, limit));
     }
 
     groups.retain(|group| !group.items.is_empty());
-    if mode.is_prefixed() {
-        if has_query {
-            groups.sort_by_key(|group| std::cmp::Reverse(group.score));
-        }
-    } else if has_query {
+    if has_query {
         groups.sort_by_key(|group| std::cmp::Reverse(group.score));
     } else {
         groups.sort_by_key(|group| match group.title {
@@ -801,7 +1190,11 @@ fn groups(app: &RustChamber, ctx: &egui::Context, now: f64, query: &str) -> Vec<
             _ => 2,
         });
     }
-    groups
+    PaletteModel {
+        groups,
+        controls,
+        empty_text,
+    }
 }
 
 fn settings_group(needle: &str, has_query: bool, limit: usize) -> Group {
@@ -809,14 +1202,15 @@ fn settings_group(needle: &str, has_query: bool, limit: usize) -> Group {
     let mut score = 0;
     for (index, page) in settings::PAGES.iter().enumerate() {
         if has_query {
-            let Some(match_score) = match_score(page.label, needle) else {
+            if !settings::matches(page, needle) {
                 continue;
-            };
-            score = score.max(match_score);
+            }
+            let haystack = format!("{} {}", page.label, page.description);
+            score = score.max(match_score(&haystack, needle).unwrap_or(1));
         }
         items.push(Entry {
             label: page.label.to_string(),
-            detail: String::new(),
+            detail: page.description.to_string(),
             icon: Icon::Settings,
             shortcut: None,
             command: PaletteCommand::SettingsPage(index),
@@ -830,6 +1224,189 @@ fn settings_group(needle: &str, has_query: bool, limit: usize) -> Group {
         score,
         items,
     }
+}
+
+fn message_role_prefix(hit: &SearchHit) -> (&'static str, Icon) {
+    if hit.role == "user" {
+        ("You", Icon::MessageSquare)
+    } else if hit.matched_reasoning {
+        ("Reasoning", Icon::Eye)
+    } else if hit.role == "assistant" {
+        ("Agent", Icon::Bot)
+    } else {
+        ("Message", Icon::MessageSquare)
+    }
+}
+
+/// Turns message hits into palette rows: role prefix + session title (with an
+/// archived tag) + snippet.
+fn message_entries_from_hits(hits: &[SearchHit], limit: usize) -> Vec<Entry> {
+    hits.iter()
+        .take(limit)
+        .map(|hit| {
+            let (role, icon) = message_role_prefix(hit);
+            let mut detail = if hit.session_title.trim().is_empty() {
+                "Untitled session".to_string()
+            } else {
+                hit.session_title.clone()
+            };
+            if hit.archived {
+                detail.push_str(" · Archived");
+            }
+            Entry {
+                label: format!("{role} · {}", hit.snippet),
+                detail,
+                icon,
+                shortcut: None,
+                command: PaletteCommand::OpenMessage {
+                    session_id: hit.session_id.clone(),
+                    message_id: hit.message_id.clone(),
+                },
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Default)]
+struct SearchDebounce {
+    query: String,
+    key: String,
+    changed_at: f64,
+    sent: String,
+    request_id: u64,
+}
+
+fn drive_message_search(
+    app: &RustChamber,
+    ctx: &egui::Context,
+    needle: &str,
+    now: f64,
+    scope: MessageScopeMode,
+    explicit: bool,
+) -> DriveState {
+    let id = Id::unique("palette/message-search");
+    let Some(store_scope) = scope.store_scope() else {
+        return DriveState::Idle;
+    };
+    let min_chars = if explicit {
+        1
+    } else {
+        MESSAGE_SEARCH_MIN_CHARS
+    };
+    if needle.chars().count() < min_chars {
+        return DriveState::Idle;
+    }
+    let mut state = ctx
+        .data(|data| data.get_temp::<SearchDebounce>(id))
+        .unwrap_or_default();
+    let key = format!("{store_scope:?}");
+    if state.query != needle || state.key != key {
+        state.query = needle.to_string();
+        state.key = key.clone();
+        state.changed_at = now;
+    }
+    let wanted = format!("{key}|{needle}");
+    let needs_send = state.sent != wanted;
+    if needs_send {
+        if now - state.changed_at >= MESSAGE_SEARCH_DEBOUNCE_SECONDS {
+            state.request_id = next_request_id();
+            app.backend.send(Action::SearchMessages {
+                query: needle.to_string(),
+                scope: store_scope,
+                request_id: state.request_id,
+            });
+            state.sent = wanted;
+            ctx.data_mut(|data| data.insert_temp(id, state.clone()));
+            return DriveState::Waiting;
+        }
+        let wait = (MESSAGE_SEARCH_DEBOUNCE_SECONDS - (now - state.changed_at)).max(0.016);
+        ctx.data_mut(|data| data.insert_temp(id, state));
+        ctx.request_repaint_after(Duration::from_secs_f64(wait));
+        return DriveState::Waiting;
+    }
+    let current = &app.model.message_search;
+    let ready = current.loaded && current.request_id == state.request_id && current.query == needle;
+    ctx.data_mut(|data| data.insert_temp(id, state));
+    if ready {
+        DriveState::Ready
+    } else {
+        DriveState::Waiting
+    }
+}
+
+fn drive_content_search(
+    app: &RustChamber,
+    ctx: &egui::Context,
+    needle: &str,
+    now: f64,
+    hidden: bool,
+    ignored: bool,
+) -> DriveState {
+    if needle.chars().count() < CONTENT_SEARCH_MIN_CHARS {
+        return DriveState::Idle;
+    }
+    let root = app.workspace_directory();
+    let id = Id::unique("palette/content-search");
+    let mut state = ctx
+        .data(|data| data.get_temp::<SearchDebounce>(id))
+        .unwrap_or_default();
+    let key = format!("{root}|{hidden}|{ignored}");
+    if state.query != needle || state.key != key {
+        state.query = needle.to_string();
+        state.key = key.clone();
+        state.changed_at = now;
+    }
+    let wanted = format!("{key}|{needle}");
+    let needs_send = state.sent != wanted;
+    if needs_send {
+        if now - state.changed_at >= CONTENT_SEARCH_DEBOUNCE_SECONDS {
+            state.request_id = next_request_id();
+            app.backend.send(Action::SearchFileContents {
+                root,
+                query: needle.to_string(),
+                include_hidden: hidden,
+                include_ignored: ignored,
+                request_id: state.request_id,
+            });
+            state.sent = wanted;
+            ctx.data_mut(|data| data.insert_temp(id, state));
+            return DriveState::Waiting;
+        }
+        let wait = (CONTENT_SEARCH_DEBOUNCE_SECONDS - (now - state.changed_at)).max(0.016);
+        ctx.data_mut(|data| data.insert_temp(id, state));
+        ctx.request_repaint_after(Duration::from_secs_f64(wait));
+        return DriveState::Waiting;
+    }
+    let current = &app.model.files.content_search;
+    let matching = current.request_id == state.request_id && current.query == needle;
+    ctx.data_mut(|data| data.insert_temp(id, state));
+    if !matching {
+        DriveState::Waiting
+    } else if current.done {
+        DriveState::Ready
+    } else if !current.hits.is_empty() {
+        DriveState::Streaming
+    } else {
+        DriveState::Waiting
+    }
+}
+
+/// Builds palette rows for content-search hits: `relative/path:line` with the
+/// matching line as detail.
+fn content_entries_from_hits(hits: &[ContentHit], root: &str, limit: usize) -> Vec<Entry> {
+    hits.iter()
+        .take(limit)
+        .map(|hit| Entry {
+            label: format!("{}:{}", display_file_path(root, &hit.path), hit.line),
+            detail: hit.preview.clone(),
+            icon: Icon::Search,
+            shortcut: None,
+            command: PaletteCommand::OpenFileAt {
+                path: hit.path.clone(),
+                line: hit.line,
+            },
+        })
+        .collect()
 }
 
 fn is_palette_navigation(command: keybindings::Command) -> bool {
@@ -859,6 +1436,14 @@ fn key_command_icon(command: keybindings::Command) -> Icon {
         Command::SurfaceChanges => Icon::Diff,
         Command::PermissionApprove => Icon::Check,
         Command::PermissionDeny => Icon::Close,
+        Command::PendingNext | Command::PendingPrevious => Icon::Shield,
+        Command::CycleModelForward | Command::CycleModelBackward => Icon::Spark,
+        Command::Timeline => Icon::Clock,
+        Command::Overview => Icon::Layers,
+        Command::ReplayTour => Icon::Spark,
+        Command::QuickChat => Icon::MessageSquare,
+        Command::Dictation => Icon::Mic,
+        Command::StopSpeaking => Icon::Volume,
         Command::Palette | Command::QuickOpen | Command::QuickActions => Icon::Command,
     }
 }
@@ -886,6 +1471,16 @@ fn key_command_detail(command: keybindings::Command) -> &'static str {
         Command::SurfaceChanges => "show the changes panel",
         Command::PermissionApprove => "allow the pending permission once",
         Command::PermissionDeny => "reject the pending permission",
+        Command::PendingNext => "move to the next pending request across sessions",
+        Command::PendingPrevious => "move to the previous pending request",
+        Command::CycleModelForward => "switch to the next favourite model",
+        Command::CycleModelBackward => "switch to the previous favourite model",
+        Command::Timeline => "jump to a message in this conversation",
+        Command::Overview => "sessions that need you, are running, or look done",
+        Command::ReplayTour => "walk through the tour again",
+        Command::QuickChat => "open the compact always-on-top chat window",
+        Command::Dictation => "start or stop dictation in the message composer",
+        Command::StopSpeaking => "stop reading the current answer aloud",
     }
 }
 
@@ -965,6 +1560,13 @@ fn action_entries(
         shortcut: None,
         command: PaletteCommand::Reconnect,
     });
+    entries.push(Entry {
+        label: "Mark all as read".into(),
+        detail: "clear unread sessions".into(),
+        icon: Icon::CheckCheck,
+        shortcut: None,
+        command: PaletteCommand::MarkAllRead,
+    });
     if include_secondary {
         entries.push(Entry {
             label: "Home".into(),
@@ -976,6 +1578,90 @@ fn action_entries(
     } else {
         entries.retain(|entry| !is_secondary(entry));
     }
+    entries.push(Entry {
+        label: "New worktree…".into(),
+        detail: "create a Git worktree in a local repository".into(),
+        icon: Icon::Branch,
+        shortcut: None,
+        command: PaletteCommand::NewWorktree,
+    });
+    entries.push(Entry {
+        label: "Move session to worktree…".into(),
+        detail: "move the open idle session into a new worktree".into(),
+        icon: Icon::Branch,
+        shortcut: None,
+        command: PaletteCommand::MoveSessionToWorktree,
+    });
+    entries.push(Entry {
+        label: "Run on several models…".into(),
+        detail: "start a parallel run group on several models".into(),
+        icon: Icon::Layers,
+        shortcut: None,
+        command: PaletteCommand::RunOnSeveralModels,
+    });
+    entries.push(Entry {
+        label: "Open run overview".into(),
+        detail: "parallel runs: keep one, archive, fuse final answers".into(),
+        icon: Icon::Layers,
+        shortcut: None,
+        command: PaletteCommand::OpenRunOverview,
+    });
+    entries.push(Entry {
+        label: "Scheduled tasks…".into(),
+        detail: "tasks that run while RustChamber is open".into(),
+        icon: Icon::CalendarClock,
+        shortcut: None,
+        command: PaletteCommand::OpenScheduledTasks,
+    });
+    entries.push(Entry {
+        label: "New scheduled task…".into(),
+        detail: "send a saved prompt on a schedule to a new or existing session".into(),
+        icon: Icon::CalendarClock,
+        shortcut: None,
+        command: PaletteCommand::NewScheduledTask,
+    });
+    entries.push(Entry {
+        label: "Set session goal…".into(),
+        detail: "arm a goal with a token budget and evaluator for this session".into(),
+        icon: Icon::Spark,
+        shortcut: None,
+        command: PaletteCommand::SetSessionGoal,
+    });
+    entries.push(Entry {
+        label: "Open Quick Chat".into(),
+        detail: "compact always-on-top window for the active session".into(),
+        icon: Icon::MessageSquare,
+        shortcut: None,
+        command: PaletteCommand::OpenQuickChat,
+    });
+    entries.push(Entry {
+        label: "Toggle drop-down window".into(),
+        detail: "drop the main window from the top of the display (Quake style)".into(),
+        icon: Icon::ArrowDown,
+        shortcut: None,
+        command: PaletteCommand::ToggleDropDown,
+    });
+    entries.push(Entry {
+        label: "Transcribe audio file…".into(),
+        detail: "speech to text into the composer draft".into(),
+        icon: Icon::Mic,
+        shortcut: None,
+        command: PaletteCommand::TranscribeAudioFile,
+    });
+    entries.push(Entry {
+        label: "Read last answer aloud".into(),
+        detail: "speak the newest assistant answer in the active session".into(),
+        icon: Icon::Volume,
+        shortcut: None,
+        command: PaletteCommand::ReadLastAnswer,
+    });
+    entries.push(Entry {
+        label: "Stop reading aloud".into(),
+        detail: "stop the current read-aloud voice".into(),
+        icon: Icon::Volume,
+        shortcut: None,
+        command: PaletteCommand::StopSpeaking,
+    });
     rank_entries(entries, needle, has_query, limit)
 }
 
@@ -1141,6 +1827,7 @@ fn drive_file_search(app: &RustChamber, ctx: &egui::Context, needle: &str, now: 
     sent_for_query
 }
 
+#[allow(clippy::too_many_arguments)]
 fn file_entries(
     app: &RustChamber,
     ctx: &egui::Context,
@@ -1148,9 +1835,58 @@ fn file_entries(
     needle: &str,
     has_query: bool,
     limit: usize,
-) -> Group {
-    let sent_for_query = drive_file_search(app, ctx, needle, now);
+    contents: bool,
+    hidden: bool,
+    ignored: bool,
+) -> (Group, Option<String>) {
     let root = app.workspace_directory();
+    if contents {
+        if !content_search_local(app) {
+            return (
+                Group {
+                    title: "Contents",
+                    score: 0,
+                    items: Vec::new(),
+                },
+                Some(
+                    "Content search is local-only. Switch to Names to search files in remote workspaces."
+                        .into(),
+                ),
+            );
+        }
+        if needle.chars().count() < CONTENT_SEARCH_MIN_CHARS {
+            return (
+                Group {
+                    title: "Contents",
+                    score: 0,
+                    items: Vec::new(),
+                },
+                Some("Type at least 2 characters to search file contents".into()),
+            );
+        }
+        let state = drive_content_search(app, ctx, needle, now, hidden, ignored);
+        let current = &app.model.files.content_search;
+        let entries = content_entries_from_hits(&current.hits, &root, limit);
+        let hint = match state {
+            DriveState::Waiting => Some("Searching…".to_string()),
+            DriveState::Ready if entries.is_empty() => Some(
+                current
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "No matches".to_string()),
+            ),
+            _ => None,
+        };
+        return (
+            Group {
+                title: "Contents",
+                score: if entries.is_empty() { 0 } else { 3 },
+                items: entries,
+            },
+            hint,
+        );
+    }
+    let sent_for_query = drive_file_search(app, ctx, needle, now);
     let mut paths: Vec<String> = Vec::new();
     for entry in &app.model.files.search {
         if is_directory(entry) {
@@ -1206,11 +1942,14 @@ fn file_entries(
             }
         })
         .collect();
-    Group {
-        title: "Files",
-        score,
-        items,
-    }
+    (
+        Group {
+            title: "Files",
+            score,
+            items,
+        },
+        None,
+    )
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1379,6 +2118,10 @@ fn validate_checkout(
     Ok(())
 }
 
+pub(crate) fn invalidate_branch_cache(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove_temp::<BranchCache>(Id::unique("palette/branch-cache")));
+}
+
 fn checkout_branch(app: &mut RustChamber, ctx: &egui::Context, root: &Path, branch: &str) {
     let status = match rchamber_git::status(root) {
         Ok(status) => status,
@@ -1390,23 +2133,25 @@ fn checkout_branch(app: &mut RustChamber, ctx: &egui::Context, root: &Path, bran
     };
     let known = rchamber_git::branches(root).unwrap_or_default();
     match validate_checkout(&status, &known, branch) {
-        Ok(()) => match rchamber_git::checkout(root, branch) {
-            Ok(()) => {
-                ctx.data_mut(|data| {
-                    data.remove_temp::<BranchCache>(Id::unique("palette/branch-cache"))
-                });
-                crate::surfaces::git::mark_hidden(ctx);
+        Ok(()) => match crate::surfaces::git::request_switch(ctx, root, branch, None) {
+            Ok(crate::surfaces::git::SwitchResult::Switched) => {
+                invalidate_branch_cache(ctx);
                 app.model
                     .toast(ToastKind::Success, format!("Checked out {branch}"));
             }
+            Ok(crate::surfaces::git::SwitchResult::NeedsPrompt) => {}
             Err(error) => app.model.toast(ToastKind::Error, format!("Git: {error}")),
         },
         Err(CheckoutBlock::AlreadyCurrent) => app
             .model
             .toast(ToastKind::Info, format!("Already on branch {branch}")),
-        Err(CheckoutBlock::Dirty) => app
-            .model
-            .toast(ToastKind::Warning, CheckoutBlock::Dirty.message()),
+        Err(CheckoutBlock::Dirty) => {
+            // The dirty-switch modal offers Commit and switch / Stash and
+            // switch / Cancel instead of silently refusing.
+            if let Err(error) = crate::surfaces::git::request_switch(ctx, root, branch, None) {
+                app.model.toast(ToastKind::Error, format!("Git: {error}"));
+            }
+        }
         Err(block) => app.model.toast(ToastKind::Error, block.message()),
     }
     ctx.request_repaint();
@@ -1425,7 +2170,7 @@ fn open_file(app: &mut RustChamber, path: &str) {
 
 fn execute(app: &mut RustChamber, command: PaletteCommand, ctx: &egui::Context) {
     match command {
-        PaletteCommand::Key(command) => app.run_command(command),
+        PaletteCommand::Key(command) => app.run_command(ctx, command),
         PaletteCommand::SettingsPage(index) => {
             settings::open_page(ctx, index);
             app.open_settings();
@@ -1445,12 +2190,65 @@ fn execute(app: &mut RustChamber, command: PaletteCommand, ctx: &egui::Context) 
             }
         }
         PaletteCommand::Reconnect => app.backend.send(Action::Reconnect),
+        PaletteCommand::MarkAllRead => crate::sidebar::mark_all_read(app),
         PaletteCommand::Home => app.model.clear_active(),
         PaletteCommand::OpenSession(id) => app.open_session(id),
         PaletteCommand::OpenProject(directory) => app.set_workspace(directory),
         PaletteCommand::OpenFile(path) => open_file(app, &path),
+        PaletteCommand::OpenMessage {
+            session_id,
+            message_id,
+        } => {
+            app.open_session(session_id.clone());
+            crate::chat::request_scroll_to_message(ctx, &session_id, &message_id);
+        }
+        PaletteCommand::OpenFileAt { path, line } => {
+            open_file(app, &path);
+            crate::surfaces::files::request_goto_line(ctx, &path, line.saturating_sub(1));
+        }
         PaletteCommand::CheckoutBranch { root, branch } => {
             checkout_branch(app, ctx, &root, &branch)
+        }
+        PaletteCommand::NewWorktree => crate::worktrees::open_create(app),
+        PaletteCommand::MoveSessionToWorktree => {
+            if let Some(id) = app.model.active_id().map(str::to_string) {
+                crate::worktrees::open_for_session(app, &id);
+            } else {
+                app.model.toast(
+                    rchamber_app::ToastKind::Info,
+                    "Open an idle session first, then move it to a worktree.",
+                );
+            }
+        }
+        PaletteCommand::RunOnSeveralModels => crate::runs::open_launch(app),
+        PaletteCommand::OpenRunOverview => crate::runs::open_overview(app),
+        PaletteCommand::OpenScheduledTasks => crate::schedule::open_list(app),
+        PaletteCommand::NewScheduledTask => crate::schedule::open_new(app),
+        PaletteCommand::SetSessionGoal => crate::goals::open_dialog(app),
+        PaletteCommand::OpenQuickChat => crate::quick_chat::toggle(ctx, app),
+        PaletteCommand::ToggleDropDown => crate::os_integration::toggle_dropdown(ctx, app),
+        PaletteCommand::TranscribeAudioFile => crate::voice::transcribe_file_dialog(app, ctx, None),
+        PaletteCommand::ReadLastAnswer => {
+            let latest = app
+                .model
+                .active
+                .as_ref()
+                .and_then(|chat| crate::chat::last_assistant_text(&chat.messages));
+            match latest {
+                Some((id, text)) => crate::voice::start_speak(app, ctx, &text, Some(&id)),
+                None => app.model.toast(
+                    ToastKind::Info,
+                    "No assistant answer to read aloud yet. Open a session with an answer first.",
+                ),
+            }
+        }
+        PaletteCommand::StopSpeaking => {
+            if app.voice.is_speaking() {
+                crate::voice::stop_speaking(app, ctx);
+            } else {
+                app.model
+                    .toast(ToastKind::Info, "Nothing is being read aloud.");
+            }
         }
     }
 }
@@ -1468,6 +2266,38 @@ mod tests {
             shortcut: None,
             command: PaletteCommand::Home,
         }
+    }
+
+    #[test]
+    fn replay_tour_is_searchable_in_the_palette() {
+        let keymap = Keymap::default();
+        let entries = key_command_catalog(&keymap);
+        assert!(
+            entries.iter().any(|entry| entry.label == "Replay tour"),
+            "palette actions should include replay tour"
+        );
+        assert_eq!(
+            keybindings::Command::from_id("replay-tour"),
+            Some(keybindings::Command::ReplayTour)
+        );
+        assert!(
+            keymap
+                .binding(keybindings::Command::ReplayTour)
+                .chords
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn palette_exposes_replay_command_details() {
+        assert_eq!(
+            key_command_icon(keybindings::Command::ReplayTour),
+            Icon::Spark
+        );
+        assert_eq!(
+            key_command_detail(keybindings::Command::ReplayTour),
+            "walk through the tour again"
+        );
     }
 
     #[test]
@@ -1529,6 +2359,8 @@ mod tests {
         assert!(!Mode::Sessions.allows(Source::Commands));
         assert!(Mode::Files.allows(Source::Files));
         assert!(!Mode::Files.allows(Source::Settings));
+        assert!(Mode::Messages.allows(Source::Messages));
+        assert!(!Mode::Messages.allows(Source::Sessions));
         assert!(Mode::Branches.allows(Source::Branches));
         assert!(!Mode::Branches.allows(Source::Files));
         assert!(Mode::Settings.allows(Source::Settings));
@@ -1538,11 +2370,132 @@ mod tests {
             Source::Sessions,
             Source::Projects,
             Source::Files,
+            Source::Messages,
             Source::Branches,
             Source::Settings,
         ] {
             assert!(Mode::All.allows(source));
         }
+    }
+
+    #[test]
+    fn question_mark_mode_searches_messages_and_default_mode_needs_three_chars() {
+        assert_eq!(parse_query("?deploy"), (Mode::Messages, "deploy".into()));
+        assert_eq!(parse_query("  ?fix"), (Mode::Messages, "fix".into()));
+        assert!(!message_search_active(Mode::All, "ab"));
+        assert!(message_search_active(Mode::All, "abc"));
+        assert!(message_search_active(Mode::Messages, "a"));
+        assert!(!message_search_active(Mode::Sessions, "abc"));
+        assert!(!message_search_active(Mode::Files, "abc"));
+    }
+
+    #[test]
+    fn message_scopes_map_to_store_filters_and_role_prefixes() {
+        assert_eq!(
+            MessageScopeMode::TitlesAndMessages.store_scope(),
+            Some(SearchScope::All)
+        );
+        assert_eq!(MessageScopeMode::TitlesOnly.store_scope(), None);
+        assert_eq!(
+            MessageScopeMode::MyMessages.store_scope(),
+            Some(SearchScope::MyMessages)
+        );
+        assert_eq!(
+            MessageScopeMode::AgentReplies.store_scope(),
+            Some(SearchScope::AgentReplies)
+        );
+        assert_eq!(
+            MessageScopeMode::Reasoning.store_scope(),
+            Some(SearchScope::Reasoning)
+        );
+        assert!(MessageScopeMode::TitlesOnly.includes_titles());
+        assert!(!MessageScopeMode::TitlesOnly.includes_messages());
+        assert!(!MessageScopeMode::AgentReplies.includes_titles());
+        assert_eq!(
+            MessageScopeMode::TitlesAndMessages.next(1),
+            MessageScopeMode::TitlesOnly
+        );
+        assert_eq!(
+            MessageScopeMode::TitlesAndMessages.next(-1),
+            MessageScopeMode::Reasoning
+        );
+
+        let hit = |role: &str, reasoning: bool, archived: bool| SearchHit {
+            message_id: "msg_1".into(),
+            session_id: "ses_a".into(),
+            session_title: "Deploy pipeline".into(),
+            project: "/work".into(),
+            role: role.into(),
+            created_at: 1,
+            snippet: "run the deploy script".into(),
+            archived,
+            matched_reasoning: reasoning,
+        };
+        let entries = message_entries_from_hits(
+            &[
+                hit("user", false, false),
+                hit("assistant", false, false),
+                hit("assistant", true, true),
+            ],
+            10,
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].label, "You · run the deploy script");
+        assert_eq!(entries[0].detail, "Deploy pipeline");
+        assert_eq!(entries[1].label, "Agent · run the deploy script");
+        assert_eq!(entries[1].detail, "Deploy pipeline");
+        assert_eq!(entries[2].label, "Reasoning · run the deploy script");
+        assert_eq!(entries[2].detail, "Deploy pipeline · Archived");
+        assert!(matches!(
+            &entries[2].command,
+            PaletteCommand::OpenMessage { session_id, message_id }
+                if session_id == "ses_a" && message_id == "msg_1"
+        ));
+        assert_eq!(
+            message_entries_from_hits(&[hit("user", false, false)], 0).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn content_hits_become_file_line_rows() {
+        let hits = vec![ContentHit {
+            path: "/work/project/src/main.rs".into(),
+            line: 12,
+            column: 4,
+            preview: "let needle = 1;".into(),
+        }];
+        let entries = content_entries_from_hits(&hits, "/work/project", 10);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "src/main.rs:12");
+        assert_eq!(entries[0].detail, "let needle = 1;");
+        assert!(matches!(
+            &entries[0].command,
+            PaletteCommand::OpenFileAt { path, line }
+                if path == "/work/project/src/main.rs" && *line == 12
+        ));
+    }
+
+    #[test]
+    fn settings_palette_matches_page_descriptions_and_keywords() {
+        let group = settings_group("diagnostics", true, 16);
+        assert!(group.items.iter().any(|entry| entry.label == "About"));
+        let group = settings_group("notifications", true, 16);
+        assert!(
+            group
+                .items
+                .iter()
+                .any(|entry| entry.label == "Desktop Integration")
+        );
+        let group = settings_group("content search", true, 16);
+        assert!(group.items.iter().any(|entry| entry.label == "Editor"));
+        let group = settings_group("keychain", true, 16);
+        assert!(
+            group
+                .items
+                .iter()
+                .any(|entry| entry.label == "Trust & Privacy")
+        );
     }
 
     #[test]

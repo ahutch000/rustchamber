@@ -18,9 +18,11 @@ use eframe::egui::{self, ViewportCommand, ViewportId};
 use rchamber_app::{Action, Connection};
 
 use crate::app::RustChamber;
-use crate::persist::Settings;
+use crate::persist::{NotificationSettings, NotificationTemplates, Settings};
 
 const NOTIFY_TITLE_MAX: usize = 80;
+const NOTIFY_BODY_MAX: usize = 240;
+const NOTIFY_APP_NAME: &str = "RustChamber";
 const NOTIFY_THROTTLE_MS: f64 = 3_000.0;
 const NOTIFY_TIMEOUT_MS: u32 = 8_000;
 const TRAY_TITLE_MAX: usize = 48;
@@ -33,12 +35,17 @@ static REPAINT_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 static WAKE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SUMMON_ATTENTION: AtomicBool = AtomicBool::new(false);
 static NEW_SESSION_REQUESTED: AtomicBool = AtomicBool::new(false);
+static QUICK_CHAT_OPEN: AtomicBool = AtomicBool::new(false);
+static NEXT_SESSION_REQUESTED: AtomicBool = AtomicBool::new(false);
+static QUAKE_TOGGLE: AtomicBool = AtomicBool::new(false);
 static QUIT_BYPASS: AtomicBool = AtomicBool::new(false);
 static PERMISSION_ACTIONS: Mutex<Vec<PermissionReply>> = Mutex::new(Vec::new());
 static NOTIFY_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static NOTIFY_SENDER: OnceLock<mpsc::Sender<NotifyCommand>> = OnceLock::new();
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 static ACTIVE_HOTKEY_ID: AtomicU32 = AtomicU32::new(0);
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+static ACTIVE_QUAKE_HOTKEY_ID: AtomicU32 = AtomicU32::new(0);
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
@@ -129,6 +136,20 @@ pub fn request_wake() {
 /// notification clicks.
 pub fn request_summon() {
     wake_ui(true, true);
+}
+
+/// Open (or focus) the Quick Chat viewport in the running app. Used by the
+/// tray menu, `rchamber --quick-chat`, and the Linux compositor command.
+pub fn request_quick_chat() {
+    QUICK_CHAT_OPEN.store(true, Ordering::SeqCst);
+    wake_ui(false, false);
+}
+
+/// Toggle the drop-down (Quake-style) window. Used by the second global
+/// shortcut, the tray-free Linux command `rchamber --quake`, and tests.
+pub fn request_quake_toggle() {
+    QUAKE_TOGGLE.store(true, Ordering::SeqCst);
+    wake_ui(false, false);
 }
 
 fn request_quit(ctx: &egui::Context) {
@@ -411,6 +432,8 @@ pub struct PolicyInput<'a> {
     pub minimized: bool,
     pub connection: ConnectionStatus,
     pub active: Option<ActiveSessionState<'a>>,
+    /// The active session reported an error that has not cleared yet.
+    pub active_error: bool,
     /// Pending permissions across every session in the model.
     pub pending: &'a [PendingPermission],
 }
@@ -426,7 +449,25 @@ pub enum NotificationEvent {
         title: String,
         request_id: String,
     },
+    /// The active turn ended with an error.
+    SessionError {
+        session_id: String,
+        title: String,
+    },
     ConnectionFailed,
+}
+
+/// Whether the user's per-event toggles allow this event to notify.
+pub fn notification_event_enabled(
+    event: &NotificationEvent,
+    settings: &NotificationSettings,
+) -> bool {
+    match event {
+        NotificationEvent::TurnFinished { .. } => settings.turns,
+        NotificationEvent::PermissionRequested { .. } => settings.permissions,
+        NotificationEvent::SessionError { .. } => settings.errors,
+        NotificationEvent::ConnectionFailed => settings.connection,
+    }
 }
 
 /// Stateful policy over model snapshots. The first snapshot is a baseline and
@@ -441,6 +482,7 @@ pub enum NotificationEvent {
 pub struct NotificationPolicy {
     initialized: bool,
     prev_busy: bool,
+    prev_error: bool,
     prev_session: Option<String>,
     prev_connection: ConnectionStatus,
     known_permissions: HashSet<(String, String)>,
@@ -464,6 +506,7 @@ impl NotificationPolicy {
         if !self.initialized {
             self.initialized = true;
             self.prev_busy = busy;
+            self.prev_error = input.active_error;
             self.prev_session = session_id;
             self.prev_connection = input.connection;
             self.known_permissions = current_ids;
@@ -490,13 +533,28 @@ impl NotificationPolicy {
             |last: Option<f64>, now: f64| last.is_none_or(|last| now - last >= NOTIFY_THROTTLE_MS);
         if input.enabled && !window_attentive && throttle_ok(self.last_sent_ms, input.now_ms) {
             let same_session = self.prev_session == session_id;
+            let error_transition = input.active_error
+                && !self.prev_error
+                && same_session
+                && input.connection == ConnectionStatus::Connected;
             if self.prev_busy
                 && !busy
                 && same_session
                 && input.connection == ConnectionStatus::Connected
+                && !error_transition
                 && let Some(active) = input.active
             {
                 events.push(NotificationEvent::TurnFinished {
+                    session_id: active.id.to_string(),
+                    title: active.title.to_string(),
+                });
+                self.last_sent_ms = Some(input.now_ms);
+            }
+            if error_transition
+                && let Some(active) = input.active
+                && throttle_ok(self.last_sent_ms, input.now_ms)
+            {
+                events.push(NotificationEvent::SessionError {
                     session_id: active.id.to_string(),
                     title: active.title.to_string(),
                 });
@@ -512,6 +570,7 @@ impl NotificationPolicy {
         }
 
         self.prev_busy = busy;
+        self.prev_error = input.active_error;
         self.prev_session = session_id;
         self.prev_connection = input.connection;
         events
@@ -592,6 +651,18 @@ pub fn notification_spec(event: &NotificationEvent) -> NotificationSpec {
                 permission: true,
             }
         }
+        NotificationEvent::SessionError { session_id, title } => {
+            let title = sanitize_title(title, NOTIFY_TITLE_MAX);
+            NotificationSpec {
+                key: format!("error:{session_id}"),
+                summary: "Agent error".to_string(),
+                body: format!("{title} reported an error. Open RustChamber to see what happened."),
+                target: NotificationTarget::Session {
+                    session_id: session_id.clone(),
+                },
+                permission: false,
+            }
+        }
         NotificationEvent::ConnectionFailed => NotificationSpec {
             key: "connection-failed".to_string(),
             summary: "Connection lost".to_string(),
@@ -603,15 +674,128 @@ pub fn notification_spec(event: &NotificationEvent) -> NotificationSpec {
     }
 }
 
-fn test_notification() -> NotificationSpec {
-    NotificationSpec {
+/// Collapses control characters and whitespace to single spaces and caps the
+/// result. Empty input stays empty (unlike [`sanitize_title`]).
+fn sanitize_free_text(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::new();
+    for character in raw.chars() {
+        if character.is_control() || character.is_whitespace() {
+            push_space(&mut cleaned);
+        } else {
+            cleaned.push(character);
+        }
+    }
+    truncate_chars(cleaned.trim(), max_chars)
+}
+
+/// Replaces only `{session}`, `{project}`, and `{app}` in a notification
+/// template. Every other `{...}` placeholder is left untouched; message text
+/// is never available to templates. The substituted values are provided by
+/// the caller already sanitized.
+pub fn render_notification_template(template: &str, session: &str, project: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('}') {
+            let name = &after[..close];
+            let replacement = match name {
+                "session" => Some(session),
+                "project" => Some(project),
+                "app" => Some(NOTIFY_APP_NAME),
+                _ => None,
+            };
+            if let Some(value) = replacement {
+                out.push_str(value);
+            } else {
+                out.push('{');
+                out.push_str(name);
+                out.push('}');
+            }
+            rest = &after[close + 1..];
+        } else {
+            out.push('{');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Builds a notification spec honoring the user's custom title/body templates.
+/// Defaults match [`notification_spec`] exactly when templates are empty.
+pub fn notification_spec_with(
+    event: &NotificationEvent,
+    templates: &NotificationTemplates,
+    project: &str,
+) -> NotificationSpec {
+    let mut spec = notification_spec(event);
+    let title_value = match event {
+        NotificationEvent::TurnFinished { title, .. }
+        | NotificationEvent::PermissionRequested { title, .. }
+        | NotificationEvent::SessionError { title, .. } => sanitize_title(title, NOTIFY_TITLE_MAX),
+        NotificationEvent::ConnectionFailed => String::new(),
+    };
+    let session_value = title_value;
+    let project_value = sanitize_free_text(project, 60);
+    if !templates.title.trim().is_empty() {
+        let rendered = sanitize_free_text(
+            &render_notification_template(templates.title.trim(), &session_value, &project_value),
+            NOTIFY_TITLE_MAX,
+        );
+        if !rendered.is_empty() {
+            spec.summary = rendered;
+        }
+    }
+    if !templates.body.trim().is_empty() {
+        let rendered = sanitize_free_text(
+            &render_notification_template(templates.body.trim(), &session_value, &project_value),
+            NOTIFY_BODY_MAX,
+        );
+        if !rendered.is_empty() {
+            spec.body = rendered;
+        }
+    }
+    spec
+}
+
+pub fn test_notification(templates: &NotificationTemplates) -> NotificationSpec {
+    let mut spec = NotificationSpec {
         key: "test".to_string(),
         summary: "RustChamber notifications are on".to_string(),
         body: "RustChamber can alert you when an agent finishes, needs permission, or loses its server connection."
             .to_string(),
         target: NotificationTarget::Test,
         permission: false,
+    };
+    if !templates.title.trim().is_empty() {
+        let rendered = sanitize_free_text(
+            &render_notification_template(
+                templates.title.trim(),
+                "Example session",
+                "Example project",
+            ),
+            NOTIFY_TITLE_MAX,
+        );
+        if !rendered.is_empty() {
+            spec.summary = rendered;
+        }
     }
+    if !templates.body.trim().is_empty() {
+        let rendered = sanitize_free_text(
+            &render_notification_template(
+                templates.body.trim(),
+                "Example session",
+                "Example project",
+            ),
+            NOTIFY_BODY_MAX,
+        );
+        if !rendered.is_empty() {
+            spec.body = rendered;
+        }
+    }
+    spec
 }
 
 // ---------------------------------------------------------------------------
@@ -767,6 +951,7 @@ fn permission_reply_action(
         session_id: permission.session_id.clone(),
         request_id: permission.request_id.clone(),
         decision: reply.decision.to_string(),
+        message: None,
     })
 }
 
@@ -874,6 +1059,52 @@ pub fn validate_summon_chord(input: &str) -> Result<String, String> {
     }
     parts.push(&key);
     Ok(parts.join("+"))
+}
+
+/// Validate and canonicalize the drop-down (Quake-style) shortcut, rejecting
+/// any chord already used by the summon shortcut.
+pub fn validate_dropdown_chord(input: &str, summon: Option<&str>) -> Result<String, String> {
+    let chord = validate_summon_chord(input)?;
+    if let Some(summon) = summon.and_then(|value| validate_summon_chord(value).ok())
+        && summon == chord
+    {
+        return Err(
+            "That shortcut is already used by the summon shortcut. Choose another one.".to_string(),
+        );
+    }
+    Ok(chord)
+}
+
+/// Window size/position for the drop-down window on a monitor of `monitor`
+/// size: the window keeps its width and height when they fit, is centred
+/// horizontally and placed at the very top. The monitor origin is estimated
+/// from the window's current outer rectangle by snapping to monitor-sized
+/// cells, which is exact on single-monitor setups and equal-sized multi-monitor
+/// layouts; mixed-size layouts on secondary monitors may be approximate.
+pub fn dropdown_geometry(
+    monitor: egui::Vec2,
+    window: egui::Vec2,
+    outer: Option<egui::Rect>,
+) -> (egui::Pos2, egui::Vec2) {
+    let monitor_w = monitor.x.max(1.0);
+    let monitor_h = monitor.y.max(1.0);
+    let max_w = (monitor_w - 16.0).max(200.0);
+    let max_h = (monitor_h - 16.0).max(160.0);
+    let width = window.x.min(max_w).max(360.0_f32.min(max_w));
+    let height = window.y.min(max_h).max(240.0_f32.min(max_h));
+    let origin = outer.map_or(egui::Pos2::ZERO, |rect| monitor_origin(rect, monitor));
+    let x = origin.x + ((monitor_w - width) * 0.5).max(0.0);
+    (egui::pos2(x, origin.y), egui::vec2(width, height))
+}
+
+fn monitor_origin(outer: egui::Rect, monitor: egui::Vec2) -> egui::Pos2 {
+    let center = outer.center();
+    let step_x = monitor.x.max(1.0);
+    let step_y = monitor.y.max(1.0);
+    egui::pos2(
+        (center.x / step_x).floor() * step_x,
+        (center.y / step_y).floor() * step_y,
+    )
 }
 
 fn is_modifier(lower: &str) -> bool {
@@ -1066,13 +1297,26 @@ pub struct State {
     tray_error: Option<String>,
     hotkey_requested: Option<String>,
     hotkey: HotkeyStatus,
+    quake_requested: Option<String>,
+    quake_summon_conflict: Option<String>,
+    quake_enabled_requested: bool,
+    quake_hotkey: HotkeyStatus,
     policy: NotificationPolicy,
+    /// Drop-down (Quake-style) window tracking.
+    quake_dropped: bool,
+    quake_last_outer: Option<egui::Rect>,
+    quake_last_inner: Option<egui::Vec2>,
+    quake_last_monitor: Option<egui::Vec2>,
+    quake_saved_outer: Option<egui::Pos2>,
+    quake_saved_inner: Option<egui::Vec2>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     tray: Option<platform::TrayHandle>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     hotkey_manager: Option<global_hotkey::GlobalHotKeyManager>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     hotkey_active: Option<global_hotkey::hotkey::HotKey>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    quake_hotkey_active: Option<global_hotkey::hotkey::HotKey>,
 }
 
 impl Default for State {
@@ -1089,13 +1333,29 @@ impl Default for State {
                 chord: None,
                 error: None,
             },
+            quake_requested: None,
+            quake_summon_conflict: None,
+            quake_enabled_requested: false,
+            quake_hotkey: HotkeyStatus {
+                supported: hotkey_supported(),
+                chord: None,
+                error: None,
+            },
             policy: NotificationPolicy::default(),
+            quake_dropped: false,
+            quake_last_outer: None,
+            quake_last_inner: None,
+            quake_last_monitor: None,
+            quake_saved_outer: None,
+            quake_saved_inner: None,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             tray: None,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             hotkey_manager: None,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             hotkey_active: None,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            quake_hotkey_active: None,
         }
     }
 }
@@ -1120,10 +1380,20 @@ impl State {
         self.hotkey.clone()
     }
 
-    /// Send the "Test notification" from the Desktop Integration page.
-    pub fn send_test_notification(&self) {
+    pub fn quake_hotkey_status(&self) -> HotkeyStatus {
+        self.quake_hotkey.clone()
+    }
+
+    /// Whether the main window is currently dropped down from the top.
+    pub fn quake_dropped(&self) -> bool {
+        self.quake_dropped
+    }
+
+    /// Send the "Test notification" from the Desktop Integration page, using
+    /// the user's custom templates when set.
+    pub fn send_test_notification(&self, templates: &NotificationTemplates) {
         if notify_sender()
-            .send(NotifyCommand::Show(test_notification()))
+            .send(NotifyCommand::Show(test_notification(templates)))
             .is_err()
         {
             set_notify_error(Some(
@@ -1189,9 +1459,16 @@ pub fn shutdown(app: &mut RustChamber) {
                 let _ = manager.unregister(active);
             }
         }
+        if let Some(active) = state.quake_hotkey_active.take() {
+            ACTIVE_QUAKE_HOTKEY_ID.store(0, Ordering::SeqCst);
+            if let Some(manager) = state.hotkey_manager.as_ref() {
+                let _ = manager.unregister(active);
+            }
+        }
         state.hotkey_manager = None;
     }
     state.hotkey.chord = None;
+    state.quake_hotkey.chord = None;
     *lock(&REPAINT_CTX) = None;
 }
 
@@ -1212,7 +1489,29 @@ fn reconcile(state: &mut State, settings: &Settings) {
         .map(str::to_string);
     if desired != state.hotkey_requested {
         state.hotkey_requested = desired.clone();
-        apply_hotkey(state, desired);
+        apply_hotkey(state, desired.clone());
+    }
+    let summon_conflict = desired
+        .as_deref()
+        .and_then(|value| validate_summon_chord(value).ok());
+    let desired_quake = if settings.quake_enabled {
+        settings
+            .quake_hotkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    if desired_quake != state.quake_requested
+        || settings.quake_enabled != state.quake_enabled_requested
+        || summon_conflict != state.quake_summon_conflict
+    {
+        state.quake_requested = desired_quake.clone();
+        state.quake_enabled_requested = settings.quake_enabled;
+        state.quake_summon_conflict = summon_conflict.clone();
+        apply_quake_hotkey(state, desired_quake, summon_conflict.as_deref());
     }
 }
 
@@ -1304,11 +1603,161 @@ fn apply_hotkey(state: &mut State, desired: Option<String>) {
     }
 }
 
+fn apply_quake_hotkey(state: &mut State, desired: Option<String>, summon_conflict: Option<&str>) {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        if let Some(active) = state.quake_hotkey_active.take() {
+            ACTIVE_QUAKE_HOTKEY_ID.store(0, Ordering::SeqCst);
+            if let Some(manager) = state.hotkey_manager.as_ref() {
+                let _ = manager.unregister(active);
+            }
+        }
+        state.quake_hotkey.chord = None;
+        state.quake_hotkey.error = None;
+        let Some(raw) = desired else {
+            return;
+        };
+        if !hotkey_supported() {
+            state.quake_hotkey.error =
+                Some("Global shortcuts are unavailable on this platform.".to_string());
+            return;
+        }
+        let chord = match validate_dropdown_chord(&raw, summon_conflict) {
+            Ok(chord) => chord,
+            Err(error) => {
+                state.quake_hotkey.error = Some(error);
+                return;
+            }
+        };
+        if state.hotkey_manager.is_none() {
+            match global_hotkey::GlobalHotKeyManager::new() {
+                Ok(manager) => state.hotkey_manager = Some(manager),
+                Err(error) => {
+                    state.quake_hotkey.error =
+                        Some(format!("Global shortcuts are unavailable: {error}"));
+                    return;
+                }
+            }
+        }
+        let hotkey: global_hotkey::hotkey::HotKey = match chord.parse() {
+            Ok(hotkey) => hotkey,
+            Err(error) => {
+                state.quake_hotkey.error = Some(format!("Unsupported shortcut: {error}"));
+                return;
+            }
+        };
+        let result = state
+            .hotkey_manager
+            .as_ref()
+            .map(|manager| manager.register(hotkey));
+        match result {
+            Some(Ok(())) => {
+                ACTIVE_QUAKE_HOTKEY_ID.store(hotkey.id(), Ordering::SeqCst);
+                state.quake_hotkey_active = Some(hotkey);
+                state.quake_hotkey.chord = Some(chord);
+            }
+            Some(Err(error)) => {
+                state.quake_hotkey.error = Some(format!(
+                    "Could not register {chord}: {error}. Another app may already use it."
+                ));
+            }
+            None => {}
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (state, desired, summon_conflict);
+    }
+}
+
+/// Toggle the main window between dropped down from the top of the current
+/// display and hidden. The previous outer position and size are remembered and
+/// restored when the window hides again.
+pub fn toggle_dropdown(ctx: &egui::Context, app: &mut RustChamber) {
+    toggle_dropdown_state(ctx, &mut app.os);
+}
+
+fn observe_quake_geometry(state: &mut State, ctx: &egui::Context) {
+    if state.quake_dropped {
+        return;
+    }
+    let info = ctx.input(|input| input.viewport().clone());
+    if info.minimized.unwrap_or(false) {
+        return;
+    }
+    if let Some(outer) = info.outer_rect
+        && outer.width() > 50.0
+        && outer.height() > 50.0
+    {
+        state.quake_last_outer = Some(outer);
+    }
+    if let Some(inner) = info.inner_rect
+        && inner.width() > 50.0
+        && inner.height() > 50.0
+    {
+        state.quake_last_inner = Some(inner.size());
+    }
+    if let Some(monitor) = info.monitor_size
+        && monitor.x > 100.0
+        && monitor.y > 100.0
+    {
+        state.quake_last_monitor = Some(monitor);
+    }
+}
+
+fn toggle_dropdown_state(ctx: &egui::Context, state: &mut State) {
+    if state.quake_dropped {
+        // Hide and restore the geometry captured before the first drop.
+        send_root(ctx, ViewportCommand::Visible(false));
+        if let Some(outer) = state.quake_saved_outer.take() {
+            send_root(ctx, ViewportCommand::OuterPosition(outer));
+        }
+        if let Some(inner) = state.quake_saved_inner.take() {
+            send_root(ctx, ViewportCommand::InnerSize(inner));
+        }
+        state.quake_dropped = false;
+        ctx.request_repaint();
+        return;
+    }
+    observe_quake_geometry(state, ctx);
+    let info = ctx.input(|input| input.viewport().clone());
+    let monitor = info.monitor_size.or(state.quake_last_monitor);
+    let saved_outer = info
+        .outer_rect
+        .map(|rect| rect.min)
+        .or_else(|| state.quake_last_outer.map(|rect| rect.min));
+    let saved_inner = info
+        .inner_rect
+        .map(|rect| rect.size())
+        .or(state.quake_last_inner);
+    let Some(monitor) = monitor else {
+        // No monitor metrics on this platform: fall back to showing and
+        // focusing the window without repositioning.
+        show_and_focus(ctx);
+        return;
+    };
+    let window = saved_inner.unwrap_or(egui::vec2(1320.0, 860.0));
+    let outer = info.outer_rect.or(state.quake_last_outer);
+    let (position, size) = dropdown_geometry(monitor, window, outer);
+    state.quake_saved_outer = saved_outer;
+    state.quake_saved_inner = saved_inner;
+    state.quake_dropped = true;
+    send_root(ctx, ViewportCommand::OuterPosition(position));
+    send_root(ctx, ViewportCommand::InnerSize(size));
+    send_root(ctx, ViewportCommand::Visible(true));
+    send_root(ctx, ViewportCommand::Minimized(false));
+    send_root(ctx, ViewportCommand::Focus);
+    ctx.request_repaint();
+    ctx.request_repaint_after(Duration::from_millis(120));
+}
+
 struct Snapshot {
     status: SessionStatus,
     connection: ConnectionStatus,
     active_id: Option<String>,
     active_title: String,
+    active_project: String,
+    active_error: bool,
     pending: Vec<PendingPermission>,
 }
 
@@ -1319,6 +1768,23 @@ fn collect_snapshot(model: &rchamber_app::AppModel) -> Snapshot {
     let active_title = active
         .map(|chat| chat.title().to_string())
         .unwrap_or_default();
+    let active_project: String = active
+        .map(|chat| {
+            model
+                .project_for_session(&chat.session)
+                .map(|project| project.display_name().to_string())
+                .or_else(|| {
+                    chat.session.directory().map(|directory| {
+                        std::path::Path::new(directory)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| directory.to_string())
+                    })
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let active_error = active.is_some_and(|chat| chat.error.is_some());
     let busy = active.is_some_and(|chat| chat.busy);
     // Pending permissions come from the model-wide map so requests on sessions
     // other than the open one still notify and mark the tray.
@@ -1369,11 +1835,14 @@ fn collect_snapshot(model: &rchamber_app::AppModel) -> Snapshot {
         connection,
         active_id,
         active_title,
+        active_project,
+        active_error,
         pending,
     }
 }
 
 fn tick(ctx: &egui::Context, app: &mut RustChamber) {
+    observe_quake_geometry(&mut app.os, ctx);
     let snapshot = collect_snapshot(&app.model);
     let presentation = tray_presentation(&snapshot.status);
     let focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
@@ -1384,6 +1853,8 @@ fn tick(ctx: &egui::Context, app: &mut RustChamber) {
     let mut begin_new_session = false;
     let mut show_now = false;
     let mut attention_now = false;
+    let mut quick_chat_open = false;
+    let mut next_session = false;
 
     {
         let state = &mut app.os;
@@ -1402,10 +1873,28 @@ fn tick(ctx: &egui::Context, app: &mut RustChamber) {
                 let desired = state.hotkey_requested.clone();
                 apply_hotkey(state, desired);
             }
+            if app.settings.quake_enabled
+                && state.quake_requested.is_some()
+                && state.quake_hotkey.chord.is_none()
+                && state.quake_hotkey.error.is_some()
+            {
+                let desired = state.quake_requested.clone();
+                let conflict = state.quake_summon_conflict.clone();
+                apply_quake_hotkey(state, desired, conflict.as_deref());
+            }
         }
         reconcile(state, &app.settings);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         platform::poll_receiver_events(ctx);
+        if QUAKE_TOGGLE.swap(false, Ordering::SeqCst) {
+            toggle_dropdown_state(ctx, state);
+        }
+        if QUICK_CHAT_OPEN.swap(false, Ordering::SeqCst) {
+            quick_chat_open = true;
+        }
+        if NEXT_SESSION_REQUESTED.swap(false, Ordering::SeqCst) {
+            next_session = true;
+        }
 
         if WAKE_REQUESTED.swap(false, Ordering::SeqCst) {
             show_now = true;
@@ -1447,10 +1936,19 @@ fn tick(ctx: &egui::Context, app: &mut RustChamber) {
             minimized,
             connection: snapshot.connection,
             active: active_state,
+            active_error: snapshot.active_error,
             pending: &snapshot.pending,
         };
+        let notification_settings = app.settings.notifications.clone();
         for event in state.policy.evaluate(&input) {
-            let spec = notification_spec(&event);
+            if !notification_event_enabled(&event, &notification_settings) {
+                continue;
+            }
+            let spec = notification_spec_with(
+                &event,
+                &notification_settings.templates,
+                &snapshot.active_project,
+            );
             if notify_sender().send(NotifyCommand::Show(spec)).is_err() {
                 set_notify_error(Some(
                     "Desktop notifications could not be queued.".to_string(),
@@ -1461,6 +1959,12 @@ fn tick(ctx: &egui::Context, app: &mut RustChamber) {
 
     for action in replies {
         app.backend.send(action);
+    }
+    if next_session {
+        app.cycle_session(1);
+    }
+    if quick_chat_open {
+        crate::quick_chat::open(ctx, app);
     }
     if show_now {
         show_and_focus(ctx);
@@ -1501,6 +2005,8 @@ mod platform {
 
     const MENU_OPEN: &str = "rchamber.open";
     const MENU_NEW_SESSION: &str = "rchamber.new-session";
+    const MENU_QUICK_CHAT: &str = "rchamber.quick-chat";
+    const MENU_NEXT_SESSION: &str = "rchamber.next-session";
     const MENU_QUIT: &str = "rchamber.quit";
     const MENU_STATUS_CONNECTION: &str = "rchamber.status.connection";
     const MENU_STATUS_ACTIVITY: &str = "rchamber.status.activity";
@@ -1540,6 +2046,8 @@ mod platform {
     pub fn create_tray(initial: &TrayPresentation) -> Result<TrayHandle, String> {
         let open = MenuItem::with_id(MENU_OPEN, "Open RustChamber", true, None);
         let new_session = MenuItem::with_id(MENU_NEW_SESSION, "New Session", true, None);
+        let quick_chat = MenuItem::with_id(MENU_QUICK_CHAT, "Quick Chat", true, None);
+        let next_session = MenuItem::with_id(MENU_NEXT_SESSION, "Switch Session", true, None);
         let status_connection = MenuItem::with_id(
             MENU_STATUS_CONNECTION,
             &initial.connection_line,
@@ -1555,6 +2063,8 @@ mod platform {
         menu.append_items(&[
             &open as &dyn tray_icon::menu::IsMenuItem,
             &new_session,
+            &quick_chat,
+            &next_session,
             &separator_top,
             &status_connection,
             &status_activity,
@@ -1627,6 +2137,14 @@ mod platform {
                 NEW_SESSION_REQUESTED.store(true, Ordering::SeqCst);
                 show_and_focus(ctx);
             }
+            MENU_QUICK_CHAT => {
+                QUICK_CHAT_OPEN.store(true, Ordering::SeqCst);
+                ctx.request_repaint();
+            }
+            MENU_NEXT_SESSION => {
+                NEXT_SESSION_REQUESTED.store(true, Ordering::SeqCst);
+                ctx.request_repaint();
+            }
             MENU_QUIT => request_quit(ctx),
             _ => {}
         }
@@ -1644,6 +2162,13 @@ mod platform {
 
     fn handle_hotkey_event(ctx: &egui::Context, event: &GlobalHotKeyEvent) {
         if event.state() != HotKeyState::Pressed {
+            return;
+        }
+        let quake = ACTIVE_QUAKE_HOTKEY_ID.load(Ordering::SeqCst);
+        if quake != 0 && event.id() == quake {
+            // The tick applies the toggle so geometry is read from the model pass.
+            QUAKE_TOGGLE.store(true, Ordering::SeqCst);
+            ctx.request_repaint();
             return;
         }
         let active = ACTIVE_HOTKEY_ID.load(Ordering::SeqCst);
@@ -1696,6 +2221,7 @@ mod tests {
             minimized: false,
             connection,
             active,
+            active_error: false,
             pending,
         }
     }
@@ -1722,6 +2248,7 @@ mod tests {
                 session_id,
                 request_id,
                 decision,
+                message: _,
             }) => Some((session_id, request_id, decision)),
             None => None,
             other => panic!("unexpected action: {other:?}"),
@@ -2356,7 +2883,151 @@ mod tests {
         let connection = notification_spec(&NotificationEvent::ConnectionFailed);
         assert!(!connection.body.contains('\n'));
         assert_eq!(connection.target, NotificationTarget::App);
-        assert!(test_notification().target.actions().is_empty());
+        assert!(
+            test_notification(&NotificationTemplates::default())
+                .target
+                .actions()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn notification_toggles_gate_each_event_kind() {
+        let mut settings = NotificationSettings::default();
+        assert!(settings.turns && settings.permissions && settings.errors && settings.connection);
+        let finished = NotificationEvent::TurnFinished {
+            session_id: "ses_a".into(),
+            title: "Fix".into(),
+        };
+        let permission = NotificationEvent::PermissionRequested {
+            session_id: "ses_a".into(),
+            title: "Fix".into(),
+            request_id: "req_1".into(),
+        };
+        let error = NotificationEvent::SessionError {
+            session_id: "ses_a".into(),
+            title: "Fix".into(),
+        };
+        let connection = NotificationEvent::ConnectionFailed;
+        for event in [&finished, &permission, &error, &connection] {
+            assert!(notification_event_enabled(event, &settings));
+        }
+        settings.turns = false;
+        assert!(!notification_event_enabled(&finished, &settings));
+        assert!(notification_event_enabled(&permission, &settings));
+        settings.permissions = false;
+        assert!(!notification_event_enabled(&permission, &settings));
+        settings.errors = false;
+        assert!(!notification_event_enabled(&error, &settings));
+        settings.connection = false;
+        assert!(!notification_event_enabled(&connection, &settings));
+    }
+
+    #[test]
+    fn notification_templates_interpolate_only_allowed_placeholders() {
+        assert_eq!(
+            render_notification_template(
+                "{app}: {session} in {project}",
+                "Fix build",
+                "rustchamber"
+            ),
+            "RustChamber: Fix build in rustchamber"
+        );
+        // Unknown placeholders and message-content names stay literal.
+        assert_eq!(
+            render_notification_template("{message} {prompt} {session}", "Fix", "app"),
+            "{message} {prompt} Fix"
+        );
+        let templates = NotificationTemplates {
+            title: "{app} · {project}".into(),
+            body: "{session} finished. \n{unknown}".into(),
+        };
+        let spec = notification_spec_with(
+            &NotificationEvent::TurnFinished {
+                session_id: "ses_a".into(),
+                title: "Refactor\nsecret".into(),
+            },
+            &templates,
+            "rustchamber",
+        );
+        assert_eq!(spec.summary, "RustChamber · rustchamber");
+        assert!(spec.body.starts_with("Refactor secret finished."));
+        assert!(spec.body.contains("{unknown}"));
+        assert!(!spec.body.contains('\n'));
+
+        // Empty templates reproduce the built-in copy exactly.
+        let default_spec = notification_spec_with(
+            &NotificationEvent::TurnFinished {
+                session_id: "ses_a".into(),
+                title: "Fix".into(),
+            },
+            &NotificationTemplates::default(),
+            "",
+        );
+        assert_eq!(
+            default_spec,
+            notification_spec(&NotificationEvent::TurnFinished {
+                session_id: "ses_a".into(),
+                title: "Fix".into(),
+            })
+        );
+
+        // Test notifications honor custom templates too.
+        let custom = test_notification(&templates);
+        assert_eq!(custom.summary, "RustChamber · Example project");
+    }
+
+    #[test]
+    fn notification_policy_notifies_once_when_a_turn_errors_in_background() {
+        let mut policy = NotificationPolicy::default();
+        let baseline = base_input(
+            0.0,
+            Some(active("ses_a", "Fix build", true)),
+            ready(),
+            NO_PENDING,
+        );
+        assert!(policy.evaluate(&baseline).is_empty());
+
+        let mut errored = base_input(
+            1_000.0,
+            Some(active("ses_a", "Fix build", false)),
+            ready(),
+            NO_PENDING,
+        );
+        errored.active_error = true;
+        let events = policy.evaluate(&errored);
+        assert_eq!(
+            events,
+            vec![NotificationEvent::SessionError {
+                session_id: "ses_a".into(),
+                title: "Fix build".into(),
+            }]
+        );
+        assert!(policy.evaluate(&errored).is_empty());
+
+        // Clearing the error rearms the transition.
+        let mut cleared = base_input(
+            5_000.0,
+            Some(active("ses_a", "Fix build", true)),
+            ready(),
+            NO_PENDING,
+        );
+        cleared.active_error = false;
+        assert!(policy.evaluate(&cleared).is_empty());
+        let mut again = base_input(
+            9_000.0,
+            Some(active("ses_a", "Fix build", false)),
+            ready(),
+            NO_PENDING,
+        );
+        again.active_error = true;
+        assert_eq!(
+            policy.evaluate(&again),
+            vec![NotificationEvent::SessionError {
+                session_id: "ses_a".into(),
+                title: "Fix build".into(),
+            }]
+        );
     }
 
     #[test]
@@ -2457,5 +3128,64 @@ mod tests {
         set_launch_workspace("D:\\Projects\\demo".into());
         assert_eq!(launch_workspace().as_deref(), Some("D:\\Projects\\demo"));
         *lock(&LAUNCH_WORKSPACE) = None;
+    }
+
+    #[test]
+    fn dropdown_chord_validates_and_conflicts_with_summon() {
+        let canonical = validate_summon_chord("Ctrl+Alt+Q").unwrap();
+        assert_eq!(
+            validate_dropdown_chord(" ctrl + alt + q ", None).as_deref(),
+            Ok(canonical.as_str())
+        );
+        let conflict = validate_dropdown_chord("Ctrl+Alt+Q", Some("Ctrl+Alt+Q")).unwrap_err();
+        assert!(conflict.contains("summon shortcut"));
+        assert_eq!(
+            validate_dropdown_chord("Ctrl+Alt+Q", Some("ctrl+alt+space")).as_deref(),
+            Ok(canonical.as_str())
+        );
+        assert!(validate_dropdown_chord("q", Some("Ctrl+Alt+Space")).is_err());
+        assert!(validate_dropdown_chord("Ctrl+Alt+Q", Some("not a chord")).is_ok());
+    }
+
+    #[test]
+    fn dropdown_geometry_centres_at_the_top_and_clamps_to_the_monitor() {
+        let (position, size) =
+            dropdown_geometry(egui::vec2(1920.0, 1080.0), egui::vec2(1200.0, 800.0), None);
+        assert_eq!(position, egui::pos2(360.0, 0.0));
+        assert_eq!(size, egui::vec2(1200.0, 800.0));
+
+        let (position, size) =
+            dropdown_geometry(egui::vec2(1920.0, 1080.0), egui::vec2(2600.0, 1400.0), None);
+        assert_eq!(position, egui::pos2(8.0, 0.0));
+        assert_eq!(size, egui::vec2(1904.0, 1064.0));
+
+        // Secondary monitor to the right of a same-sized primary display.
+        let secondary =
+            egui::Rect::from_min_size(egui::pos2(2100.0, 80.0), egui::vec2(1320.0, 860.0));
+        let (position, size) = dropdown_geometry(
+            egui::vec2(1920.0, 1080.0),
+            egui::vec2(1200.0, 900.0),
+            Some(secondary),
+        );
+        assert_eq!(position, egui::pos2(2280.0, 0.0));
+        assert_eq!(size, egui::vec2(1200.0, 900.0));
+
+        // A monitor positioned to the left of the primary display.
+        let left = egui::Rect::from_min_size(egui::pos2(-1900.0, 40.0), egui::vec2(1320.0, 860.0));
+        let (position, _) = dropdown_geometry(
+            egui::vec2(1920.0, 1080.0),
+            egui::vec2(1200.0, 800.0),
+            Some(left),
+        );
+        assert_eq!(position, egui::pos2(-1560.0, 0.0));
+    }
+
+    #[test]
+    fn quake_state_starts_visible_and_unregistered() {
+        let state = State::default();
+        assert!(!state.quake_dropped());
+        assert_eq!(state.quake_hotkey_status().chord, None);
+        assert_eq!(state.quake_hotkey_status().error, None);
+        assert_eq!(state.quake_hotkey_status().supported, hotkey_supported());
     }
 }

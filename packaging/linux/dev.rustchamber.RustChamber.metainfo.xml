@@ -59,6 +59,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.5.0" date="2026-12-27">
+      <description>
+        <p>First-run onboarding with live OpenCode detection, remote and SSH connection testing and a six-slide product tour. Palette message and file-content search, session triage and pinned lists, reviewed files and branch diffs. Git operation journal, conflict workbench, identity profiles, GitHub pull requests, worktrees, multi-model runs and AI walkthroughs. Scheduled tasks, session goals, local usage statistics, lead digests, a curated MCP integrations catalog with project trust, enterprise policy, theme import, connect links, workbook and CSV diffs, Quick Chat, voice dictation and read-aloud.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-26">
       <description>
         <p>Nine RustChamber-ahead features: native diff workbench, viewers as context, chorded shortcuts and quick-open, local-first trust with keychain, sealed state and audit log, native editor, desktop integration, measured performance contract, accessibility, and workspace import and export.</p>

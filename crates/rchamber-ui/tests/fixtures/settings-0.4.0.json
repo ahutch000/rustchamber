@@ -1,0 +1,32 @@
+{
+  "theme": "system",
+  "appearance": {
+    "brightness": 0.0,
+    "dark_theme": "default",
+    "light_theme": "default"
+  },
+  "workspace": null,
+  "endpoint": null,
+  "password": null,
+  "ui_scale": 1.0,
+  "compact_density": false,
+  "reduce_motion": false,
+  "accent": null,
+  "sidebar_width": 248.0,
+  "zone_width": 340.0,
+  "bottom_height": 210.0,
+  "draft_starters": [],
+  "keybindings": {},
+  "hidden_providers": [],
+  "high_contrast": false,
+  "key_surfaces": {},
+  "editor_highlight": true,
+  "editor_format_on_save": false,
+  "editor_formatters": {},
+  "desktop_tray": false,
+  "close_to_tray": false,
+  "summon_hotkey": null,
+  "desktop_notifications": true,
+  "vault_enabled": false,
+  "audit_enabled": true
+}

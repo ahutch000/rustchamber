@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use rchamber_api::ProbeStatus;
 use rchamber_api::models::ServerInfo;
 use rchamber_api::models::{
     Agent, AssistantMessage, Command, FileDiff, McpServer, Message, MessageTime, Model, ModelRef,
@@ -9,11 +10,13 @@ use rchamber_api::models::{
 use rchamber_ext::Widget;
 
 use crate::action::{
-    BackendEvent, CapabilityPrompt, Connection, ExecutionState, LiveEvent, ToastKind,
-    TrackedProject,
+    BackendEvent, BootOutcome, BootTarget, CapabilityPrompt, Connection, ExecutionState, LiveEvent,
+    ToastKind, TrackedProject,
 };
 use crate::attachments::AttachmentItem;
 use crate::connections::{ConnectionKind, ConnectionsStore};
+use crate::files::ContentHit;
+use crate::search::{SearchHit, SearchIndexStatus, SearchScope};
 use crate::snippets::Snippet;
 use crate::workspace::{ProjectEntry, WorkspaceStore, paths_match};
 
@@ -289,6 +292,28 @@ pub enum Startup {
     Failed,
 }
 
+/// Results of a palette content search (`#` mode, contents).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentSearchState {
+    pub request_id: u64,
+    pub query: String,
+    pub hits: Vec<ContentHit>,
+    pub done: bool,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+/// Latest palette message-search results and the request they belong to.
+#[derive(Clone, Debug, Default)]
+pub struct MessageSearchState {
+    pub query: String,
+    pub scope: SearchScope,
+    pub request_id: u64,
+    pub hits: Vec<SearchHit>,
+    pub loaded: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Default)]
 pub struct FilesState {
     pub tree: HashMap<String, Vec<rchamber_api::models::FileEntry>>,
@@ -298,6 +323,12 @@ pub struct FilesState {
     pub search_query: String,
     pub open_tabs: Vec<String>,
     pub active_tab: Option<String>,
+    /// Content-search results for the palette.
+    pub content_search: ContentSearchState,
+    /// "Show gitignored" toggle in the file tree.
+    pub show_ignored: bool,
+    /// Directory paths the tree should reload on the next frame.
+    pub pending_refresh: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -406,10 +437,80 @@ pub enum GitBlob {
     Failed(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeState {
+    pub request_id: u64,
+    pub result: Option<ProbeStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinaryCheckState {
+    pub request_id: u64,
+    pub path: String,
+    pub result: Result<String, String>,
+}
+
+/// Boot/probe state owned by the model and filled only by backend events.
+#[derive(Clone, Debug, Default)]
+pub struct BootState {
+    pub outcome: Option<BootOutcome>,
+    /// A boot request is in flight; buttons stay disabled and repeated
+    /// identical requests are coalesced.
+    pub pending: bool,
+    pub pending_target: Option<BootTarget>,
+    pub probe: Option<ProbeState>,
+    pub binary_check: Option<BinaryCheckState>,
+}
+
+impl BootState {
+    /// Marks a boot request in flight. Returns `false` when the same target is
+    /// already pending so repeated clicks coalesce into one request.
+    pub fn begin_request(&mut self, target: Option<BootTarget>) -> bool {
+        if self.pending
+            && match (&self.pending_target, &target) {
+                (None, _) => true,
+                (Some(_), None) => true,
+                (Some(pending), Some(requested)) => pending == requested,
+            }
+        {
+            return false;
+        }
+        self.pending = true;
+        self.pending_target = target;
+        true
+    }
+
+    pub fn finish_request(&mut self) {
+        self.pending = false;
+        self.pending_target = None;
+    }
+}
+
+/// Read-only branch comparison view (`git diff <base>...HEAD`).
+#[derive(Clone, Debug, Default)]
+pub struct GitBranchView {
+    /// Upstream of the checked-out branch, when configured.
+    pub upstream: Option<String>,
+    pub merge_base: Option<String>,
+    /// Base revision used for the loaded diff (also used for blob specs).
+    pub base: Option<String>,
+    /// Human label for the base ("origin/main" or the picked branch).
+    pub label: Option<String>,
+    pub branches: Vec<String>,
+    pub files: Vec<rchamber_git::NativeFileDiff>,
+    pub truncated: bool,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    request_id: u64,
+    applied_request: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GitView {
     pub workspace: String,
     pub root: Option<String>,
+    pub branch: GitBranchView,
     pub status: Option<rchamber_git::Status>,
     pub unstaged: Vec<rchamber_git::NativeFileDiff>,
     pub staged: Vec<rchamber_git::NativeFileDiff>,
@@ -428,9 +529,145 @@ pub struct GitView {
     blob_seq: u64,
 }
 
+/// Latest one-shot commit message draft result, keyed by request id.
+#[derive(Clone, Debug, Default)]
+pub struct CommitDraftView {
+    pub workspace: String,
+    pub request_id: u64,
+    pub pending: bool,
+    pub model: Option<ModelRef>,
+    pub truncated: bool,
+    pub result: Option<Result<crate::commit_message::CommitDraft, String>>,
+}
+
+/// GitHub pull-request card state for the Git panel. The last successful
+/// result stays visible when a refresh fails so the card can show
+/// "Unknown / last checked" instead of dropping data.
+#[derive(Clone, Debug, Default)]
+pub struct GitHubView {
+    pub workspace: String,
+    pub branch: String,
+    pub pull: Option<crate::github::PullStatus>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub checked_at_ms: Option<i64>,
+    pub request_id: u64,
+    pub applied_request: u64,
+    pub test_request_id: u64,
+    pub test_result: Option<Result<String, String>>,
+    pub create_result: Option<(u64, Result<crate::github::PullStatus, String>)>,
+}
+
+/// Phase of the walkthrough request currently shown in the Changes view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalkthroughPhase {
+    #[default]
+    Idle,
+    Loading,
+    Generating,
+}
+
+/// Walkthrough state shared between the backend events and the Changes view.
+#[derive(Clone, Debug, Default)]
+pub struct WalkthroughState {
+    pub workspace: String,
+    pub phase: WalkthroughPhase,
+    pub request_seq: u64,
+    /// Newest request id the UI is waiting for; older results are ignored.
+    pub pending_request: u64,
+    /// Last displayed walkthrough (kept across edits so staleness can show).
+    pub entry: Option<crate::walkthrough::StoredWalkthrough>,
+    /// Key (target/model/language/content hash) of the newest lookup sent.
+    pub lookup_key: Option<String>,
+    /// Last blocked state, cleared on the next request or cancel.
+    pub error: Option<crate::walkthrough::WalkthroughError>,
+}
+
+impl WalkthroughState {
+    fn sync_workspace(&mut self, workspace: &str) {
+        if self.workspace != workspace {
+            *self = Self {
+                workspace: workspace.to_string(),
+                ..Self::default()
+            };
+        }
+    }
+
+    /// Starts tracking a cache lookup and returns its request id.
+    pub fn begin_lookup(&mut self, workspace: &str, lookup_key: String) -> u64 {
+        self.sync_workspace(workspace);
+        self.request_seq = self.request_seq.max(self.pending_request) + 1;
+        self.pending_request = self.request_seq;
+        self.phase = WalkthroughPhase::Loading;
+        self.lookup_key = Some(lookup_key);
+        self.request_seq
+    }
+
+    /// Starts tracking a generation request and returns its request id.
+    pub fn begin_generate(&mut self, workspace: &str, lookup_key: String) -> u64 {
+        self.sync_workspace(workspace);
+        self.request_seq = self.request_seq.max(self.pending_request) + 1;
+        self.pending_request = self.request_seq;
+        self.phase = WalkthroughPhase::Generating;
+        self.lookup_key = Some(lookup_key);
+        self.error = None;
+        self.request_seq
+    }
+
+    /// Cancels locally and returns the request id the backend should stop.
+    pub fn cancel(&mut self) -> Option<u64> {
+        let former = (self.phase != WalkthroughPhase::Idle).then_some(self.pending_request);
+        self.request_seq = self.request_seq.max(self.pending_request) + 1;
+        self.pending_request = self.request_seq;
+        self.phase = WalkthroughPhase::Idle;
+        self.error = None;
+        former
+    }
+}
+
+/// Local usage roll-up loaded from `usage.sqlite` by the backend worker.
+#[derive(Clone, Debug, Default)]
+pub struct UsageView {
+    /// At least one load response has been applied.
+    pub loaded: bool,
+    /// Full roll-up rows (day x project x model).
+    pub rows: Vec<crate::usage::UsageRow>,
+    /// Number of projects with a sync cursor.
+    pub projects: usize,
+    /// Last read error, if any.
+    pub error: Option<String>,
+}
+
+/// Last-known provider quota snapshots cached by the backend worker.
+#[derive(Clone, Debug, Default)]
+pub struct QuotaView {
+    /// At least one cache load response has been applied.
+    pub loaded: bool,
+    pub snapshots: BTreeMap<String, crate::quota::CachedQuota>,
+}
+
+impl QuotaView {
+    pub fn snapshot(
+        &self,
+        provider: crate::quota::QuotaProvider,
+    ) -> Option<&crate::quota::CachedQuota> {
+        self.snapshots.get(provider.id())
+    }
+
+    pub fn apply(&mut self, snapshots: Vec<crate::quota::CachedQuota>) {
+        self.loaded = true;
+        self.snapshots = snapshots
+            .into_iter()
+            .map(|snapshot| (snapshot.provider.id().to_string(), snapshot))
+            .collect();
+    }
+}
+
 pub struct AppModel {
     pub connection: Connection,
     pub connection_detail: Option<String>,
+    pub boot: BootState,
     pub server: Option<ServerInfo>,
     pub sessions: Vec<Session>,
     pub session_previews: HashMap<String, String>,
@@ -450,6 +687,9 @@ pub struct AppModel {
     pub attachments: HashMap<String, Vec<AttachmentItem>>,
     pub vcs: Option<VcsInfo>,
     pub git: GitView,
+    pub commit_draft: CommitDraftView,
+    pub github: GitHubView,
+    pub walkthrough: WalkthroughState,
     pub workspace: Option<String>,
     pub active: Option<Chat>,
     /// Pending permission requests keyed by request id across every session.
@@ -476,6 +716,75 @@ pub struct AppModel {
     pub pending_extension_approval: Option<String>,
     /// Queued per-project capability prompts awaiting a user decision.
     pub capability_prompts: Vec<CapabilityPrompt>,
+    /// Local message index status (counts, size, progress).
+    pub search_status: SearchIndexStatus,
+    /// Latest palette message-search response.
+    pub message_search: MessageSearchState,
+    /// Scheduled tasks, run history and loop approvals from the backend.
+    pub scheduled: ScheduledState,
+    /// Session goals keyed by session id.
+    pub goals: BTreeMap<String, crate::goals::Goal>,
+    /// Local usage roll-up shown on the Usage & Stats page.
+    pub usage: UsageView,
+    /// Cached provider quota snapshots.
+    pub quota: QuotaView,
+    /// Project OpenCode config trust decisions and active project status.
+    pub project_trust: ProjectTrustState,
+    /// Last confirmed MCP config write result (newest wins).
+    pub mcp_result: Option<McpConfigResultView>,
+    pub mcp_result_seq: u64,
+}
+
+/// One stored project config trust decision for Settings → Trust.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectTrustEntry {
+    /// Canonical project folder key.
+    pub directory: String,
+    pub decision: rchamber_trust::ProjectConfigDecision,
+}
+
+/// Trust snapshot of the active local project's OpenCode config.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveProjectConfigTrust {
+    /// Canonical project folder key.
+    pub directory: String,
+    /// Config file path (existing or intended).
+    pub path: String,
+    pub status: rchamber_trust::ProjectConfigStatus,
+    /// Parse/read error for the config file, if any.
+    pub parse_error: Option<String>,
+}
+
+/// UI copy of the project config trust store.
+#[derive(Clone, Debug, Default)]
+pub struct ProjectTrustState {
+    pub active: Option<ActiveProjectConfigTrust>,
+    pub entries: Vec<ProjectTrustEntry>,
+    pub loaded: bool,
+}
+
+/// UI copy of the last MCP config write result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpConfigResultView {
+    pub seq: u64,
+    pub request_id: u64,
+    pub operation: String,
+    pub entry_id: String,
+    pub label: String,
+    pub scope: crate::opencode_config::ConfigScope,
+    pub result: Result<crate::McpConfigOutcomeView, String>,
+}
+
+/// UI copy of the backend scheduler store.
+#[derive(Clone, Debug, Default)]
+pub struct ScheduledState {
+    pub tasks: Vec<crate::scheduled::ScheduledTask>,
+    pub runs: Vec<crate::scheduled::ScheduledRun>,
+    pub loops: Vec<crate::scheduled::LoopApproval>,
+    /// True when this window holds the scheduler lease.
+    pub leader: bool,
+    /// True after the first snapshot arrived from the backend.
+    pub loaded: bool,
 }
 
 impl Default for AppModel {
@@ -483,6 +792,7 @@ impl Default for AppModel {
         Self {
             connection: Connection::Disconnected,
             connection_detail: None,
+            boot: BootState::default(),
             server: None,
             sessions: Vec::new(),
             session_previews: HashMap::new(),
@@ -502,6 +812,9 @@ impl Default for AppModel {
             attachments: HashMap::new(),
             vcs: None,
             git: GitView::default(),
+            commit_draft: CommitDraftView::default(),
+            github: GitHubView::default(),
+            walkthrough: WalkthroughState::default(),
             workspace: None,
             active: None,
             pending_permissions: BTreeMap::new(),
@@ -524,6 +837,15 @@ impl Default for AppModel {
             pending_extension_panel: None,
             pending_extension_approval: None,
             capability_prompts: Vec::new(),
+            search_status: SearchIndexStatus::default(),
+            message_search: MessageSearchState::default(),
+            scheduled: ScheduledState::default(),
+            goals: BTreeMap::new(),
+            usage: UsageView::default(),
+            quota: QuotaView::default(),
+            project_trust: ProjectTrustState::default(),
+            mcp_result: None,
+            mcp_result_seq: 0,
         }
     }
 }
@@ -539,6 +861,18 @@ impl AppModel {
                     Connection::Failed(_) | Connection::Disconnected => Startup::Failed,
                     Connection::Reconnecting(_) => self.startup,
                 };
+                // A dropped connection after a successful boot has no typed
+                // reason; clear the stale successful outcome so the generic
+                // failure card is used until the next boot outcome arrives.
+                if matches!(connection, Connection::Failed(_))
+                    && self
+                        .boot
+                        .outcome
+                        .as_ref()
+                        .is_some_and(|outcome| outcome.status.is_connectable())
+                {
+                    self.boot.outcome = None;
+                }
                 // Requests belong to the server that asked them. A new
                 // connection attempt or a lost connection invalidates them;
                 // a transient SSE reconnect keeps the same server and map.
@@ -549,9 +883,30 @@ impl AppModel {
                     self.clear_pending_permissions();
                 }
             }
+            BackendEvent::BootOutcome(outcome) => {
+                self.boot.finish_request();
+                self.boot.outcome = Some(*outcome);
+            }
+            BackendEvent::ProbeResult { request_id, status } => {
+                self.boot.probe = Some(ProbeState {
+                    request_id,
+                    result: Some(status),
+                });
+            }
+            BackendEvent::BinaryValidated {
+                request_id,
+                path,
+                result,
+            } => {
+                self.boot.binary_check = Some(BinaryCheckState {
+                    request_id,
+                    path,
+                    result,
+                });
+            }
             BackendEvent::Server(info) => {
                 self.connection_detail =
-                    Some(format!("OpenCode {} · pid {}", info.version, info.pid));
+                    Some(format!("OpenCode {} Â· pid {}", info.version, info.pid));
                 self.server = Some(*info);
             }
             BackendEvent::Sessions(sessions) => {
@@ -583,6 +938,8 @@ impl AppModel {
                     let project_id = project.id.clone();
                     self.workspace_store.mark_active_project(&project_id);
                 }
+                // Opening a session clears its explicit unread flag.
+                self.workspace_store.mark_read(&id);
                 self.workspace_store.save();
                 self.active = Some(chat);
                 self.sync_active_permissions();
@@ -728,6 +1085,45 @@ impl AppModel {
             } => {
                 self.connections.replace_entries(connections, active);
             }
+            BackendEvent::ScheduledTasks {
+                tasks,
+                runs,
+                loops,
+                leader,
+            } => {
+                self.scheduled.tasks = tasks;
+                self.scheduled.runs = runs;
+                self.scheduled.loops = loops;
+                self.scheduled.leader = leader;
+                self.scheduled.loaded = true;
+            }
+            BackendEvent::Goals(goals) => {
+                self.goals = goals;
+            }
+            BackendEvent::ProjectTrust { active, entries } => {
+                self.project_trust.active = active;
+                self.project_trust.entries = entries;
+                self.project_trust.loaded = true;
+            }
+            BackendEvent::McpConfigResult {
+                request_id,
+                operation,
+                entry_id,
+                label,
+                scope,
+                result,
+            } => {
+                self.mcp_result_seq += 1;
+                self.mcp_result = Some(McpConfigResultView {
+                    seq: self.mcp_result_seq,
+                    request_id,
+                    operation,
+                    entry_id,
+                    label,
+                    scope,
+                    result,
+                });
+            }
             BackendEvent::WorkspaceChanged(directory) => {
                 self.save_draft();
                 self.workspace = Some(directory.clone());
@@ -738,6 +1134,7 @@ impl AppModel {
                 self.workspace_store.save();
                 self.files = FilesState::default();
                 self.git = GitView::default();
+                self.walkthrough = WalkthroughState::default();
                 self.clear_pending_permissions();
             }
             BackendEvent::PromptQueued { session_id } => {
@@ -986,7 +1383,356 @@ impl AppModel {
                 spec,
                 result,
             } => self.apply_git_blob(workspace, request_id, spec, result),
+            BackendEvent::SearchResults {
+                request_id,
+                query,
+                scope,
+                hits,
+            } => {
+                if request_id >= self.message_search.request_id {
+                    self.message_search = MessageSearchState {
+                        query,
+                        scope,
+                        request_id,
+                        hits,
+                        loaded: true,
+                        error: None,
+                    };
+                }
+            }
+            BackendEvent::SearchStatus(status) => {
+                self.search_status = status;
+            }
+            BackendEvent::FileContentSearch {
+                request_id,
+                query,
+                hits,
+                done,
+                truncated,
+                error,
+            } => {
+                if request_id >= self.files.content_search.request_id {
+                    self.files.content_search = ContentSearchState {
+                        request_id,
+                        query,
+                        hits: if error.is_some() { Vec::new() } else { hits },
+                        done,
+                        truncated,
+                        error,
+                    };
+                }
+            }
+            BackendEvent::FileTreeApplied {
+                workspace,
+                request_id: _,
+                message,
+                path,
+                removed_prefix,
+                renamed_from,
+                refresh,
+                error,
+            } => self.apply_file_tree_applied(
+                &workspace,
+                message,
+                path,
+                removed_prefix,
+                renamed_from,
+                refresh,
+                error,
+            ),
+            BackendEvent::GitBranchLoaded {
+                workspace,
+                request_id,
+                upstream,
+                merge_base,
+                branches,
+                base,
+                label,
+                files,
+                truncated,
+                error,
+            } => self.apply_git_branch_loaded(
+                workspace, request_id, upstream, merge_base, branches, base, label, files,
+                truncated, error,
+            ),
+            BackendEvent::CommitMessageDrafted {
+                workspace,
+                request_id,
+                result,
+                model,
+                truncated,
+            } => {
+                self.commit_draft = CommitDraftView {
+                    workspace,
+                    request_id,
+                    pending: false,
+                    model,
+                    truncated,
+                    result: Some(result),
+                };
+            }
+            BackendEvent::GitHubConnectionTested { request_id, result } => {
+                self.github.test_request_id = request_id;
+                self.github.test_result = Some(result);
+            }
+            BackendEvent::GitHubPrLoaded {
+                workspace,
+                request_id,
+                branch,
+                result,
+                checked_at_ms,
+            } => {
+                if request_id >= self.github.applied_request {
+                    self.github.applied_request = request_id;
+                    self.github.loading = false;
+                    self.github.workspace = workspace;
+                    self.github.branch = branch;
+                    self.github.checked_at_ms = Some(checked_at_ms);
+                    match result {
+                        Ok(pull) => {
+                            self.github.pull = pull;
+                            self.github.error = None;
+                            self.github.loaded = true;
+                        }
+                        Err(error) => {
+                            // Keep the last-known pull request so the card can
+                            // show "Unknown / last checked" while offline.
+                            self.github.error = Some(error);
+                            self.github.loaded = true;
+                        }
+                    }
+                }
+            }
+            BackendEvent::GitHubPrCreated {
+                workspace,
+                request_id,
+                branch,
+                result,
+            } => match result {
+                Ok(pull) => {
+                    self.github.workspace = workspace;
+                    self.github.branch = branch;
+                    self.github.pull = Some(pull.clone());
+                    self.github.loaded = true;
+                    self.github.loading = false;
+                    self.github.error = None;
+                    self.github.checked_at_ms = Some(now_ms() as i64);
+                    self.github.applied_request = self.github.applied_request.max(request_id);
+                    let number = pull.number;
+                    self.github.create_result = Some((request_id, Ok(pull)));
+                    self.toast(
+                        ToastKind::Success,
+                        format!("Created pull request #{number}"),
+                    );
+                }
+                Err(error) => {
+                    self.github.create_result = Some((request_id, Err(error)));
+                }
+            },
+            BackendEvent::WorktreesLoaded { .. }
+            | BackendEvent::WorktreeCreated { .. }
+            | BackendEvent::WorktreeArchived { .. }
+            | BackendEvent::WorktreeRestored { .. }
+            | BackendEvent::WorktreeChecked { .. }
+            | BackendEvent::MultiRunLaunchDone { .. }
+            | BackendEvent::RunsFuseStarted { .. }
+            | BackendEvent::RunsFused { .. }
+            | BackendEvent::SessionAnswerLoaded { .. } => {}
+            BackendEvent::WalkthroughLoaded {
+                workspace,
+                request_id,
+                result,
+            } => self.apply_walkthrough_loaded(workspace, request_id, result),
+            BackendEvent::UsageLoaded {
+                rows,
+                projects,
+                error,
+            } => {
+                self.usage.loaded = true;
+                self.usage.rows = rows;
+                self.usage.projects = projects;
+                self.usage.error = error;
+            }
+            BackendEvent::QuotaLoaded { snapshots } => {
+                self.quota.apply(snapshots);
+            }
         }
+    }
+
+    fn apply_walkthrough_loaded(
+        &mut self,
+        workspace: String,
+        request_id: u64,
+        result: Result<
+            crate::walkthrough::WalkthroughPayload,
+            crate::walkthrough::WalkthroughError,
+        >,
+    ) {
+        if workspace != self.walkthrough.workspace || request_id != self.walkthrough.pending_request
+        {
+            return;
+        }
+        self.walkthrough.phase = WalkthroughPhase::Idle;
+        match result {
+            Ok(payload) => {
+                self.walkthrough.error = None;
+                if let Some(entry) = payload.entry {
+                    let same_identity = self.walkthrough.entry.as_ref().is_none_or(|existing| {
+                        existing.target == entry.target
+                            && existing.model == entry.model
+                            && existing.language == entry.language
+                    });
+                    self.walkthrough.entry = Some(entry);
+                    if payload.generated && same_identity {
+                        self.toast(crate::action::ToastKind::Success, "Walkthrough ready");
+                    }
+                }
+            }
+            Err(crate::walkthrough::WalkthroughError::Cancelled) => {
+                self.walkthrough.error = None;
+            }
+            Err(error) => {
+                self.walkthrough.error = Some(error);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_file_tree_applied(
+        &mut self,
+        workspace: &str,
+        message: String,
+        path: Option<String>,
+        removed_prefix: Option<String>,
+        renamed_from: Option<String>,
+        refresh: Vec<String>,
+        error: Option<String>,
+    ) {
+        if let Some(error) = error {
+            self.toast(ToastKind::Error, error);
+            return;
+        }
+        if self
+            .workspace
+            .as_deref()
+            .is_some_and(|open| !paths_match(open, workspace))
+        {
+            return;
+        }
+        if let Some(removed) = removed_prefix.as_deref() {
+            let under = |value: &str| std::path::Path::new(value).starts_with(removed);
+            match (renamed_from.as_deref(), path.as_deref()) {
+                (Some(from), Some(to)) => {
+                    for tab in &mut self.files.open_tabs {
+                        if let Some(rewritten) = rewrite_under(tab, from, to) {
+                            *tab = rewritten;
+                        }
+                    }
+                    if let Some(active) = &mut self.files.active_tab
+                        && let Some(rewritten) = rewrite_under(active, from, to)
+                    {
+                        *active = rewritten;
+                    }
+                    if let Some((preview_path, _)) = &mut self.files.preview
+                        && let Some(rewritten) = rewrite_under(preview_path, from, to)
+                    {
+                        *preview_path = rewritten;
+                    }
+                    if let (Some(from), Some(to)) = (renamed_from.as_deref(), path.as_deref()) {
+                        let rewritten: Vec<String> = self
+                            .files
+                            .expanded
+                            .iter()
+                            .map(|entry| {
+                                rewrite_under(entry, from, to).unwrap_or_else(|| entry.clone())
+                            })
+                            .collect();
+                        self.files.expanded = rewritten.into_iter().collect();
+                    }
+                    self.files.open_tabs.dedup();
+                }
+                _ => {
+                    self.files.open_tabs.retain(|tab| !under(tab));
+                    if self.files.active_tab.as_deref().is_some_and(under) {
+                        self.files.active_tab = self.files.open_tabs.last().cloned();
+                    }
+                    if self
+                        .files
+                        .preview
+                        .as_ref()
+                        .is_some_and(|(preview, _)| under(preview))
+                    {
+                        self.files.preview = None;
+                    }
+                    self.files.expanded.retain(|entry| !under(entry));
+                    self.files.tree.retain(|key, _| !under(key));
+                }
+            }
+            self.files.tree.retain(|key, _| !under(key));
+        }
+        let _ = path;
+        for dir in refresh {
+            if !self.files.pending_refresh.contains(&dir) {
+                self.files.pending_refresh.push(dir);
+            }
+        }
+        self.toast(ToastKind::Success, message);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_git_branch_loaded(
+        &mut self,
+        workspace: String,
+        request_id: u64,
+        upstream: Option<String>,
+        merge_base: Option<String>,
+        branches: Vec<String>,
+        base: Option<String>,
+        label: Option<String>,
+        files: Vec<rchamber_git::NativeFileDiff>,
+        truncated: bool,
+        error: Option<String>,
+    ) {
+        if workspace != self.git.workspace || request_id != self.git.branch.request_id {
+            return;
+        }
+        let previous_base = self.git.branch.base.clone();
+        self.git.branch.applied_request = request_id;
+        self.git.branch.upstream = upstream;
+        self.git.branch.merge_base = merge_base;
+        self.git.branch.branches = branches;
+        self.git.branch.base = base;
+        self.git.branch.label = label;
+        self.git.branch.files = files;
+        self.git.branch.truncated = truncated;
+        self.git.branch.error = error;
+        self.git.branch.loaded = true;
+        self.git.branch.loading = false;
+        if self.git.branch.base != previous_base {
+            // A different base changes the meaning of cached blobs and line
+            // selections for branch entries.
+            self.git.blobs.clear();
+            self.git.revision = self.git.revision.wrapping_add(1);
+        }
+    }
+
+    /// Allocates the request stamp for a read-only branch comparison.
+    pub fn git_request_branch(&mut self, workspace: &str, base: Option<&str>) -> u64 {
+        self.git_sync_workspace(workspace);
+        self.git.branch.request_id = self
+            .git
+            .branch
+            .request_id
+            .max(self.git.branch.applied_request)
+            + 1;
+        let request_id = self.git.branch.request_id;
+        self.git.branch.loading = true;
+        self.git.branch.loaded = false;
+        // Remember which base is in flight so the UI can show it as selected.
+        if let Some(base) = base {
+            self.git.branch.label = Some(base.to_string());
+        }
+        request_id
     }
 
     fn apply_git_loaded(
@@ -1624,13 +2370,17 @@ impl AppModel {
     }
 
     pub fn sessions_for_project(&self, project: &ProjectEntry) -> Vec<&Session> {
+        let worktrees = self.workspace_store.worktrees_for_project(&project.id);
         self.sessions
             .iter()
             .filter(|session| {
                 session.project_id == project.id
-                    || session
-                        .directory()
-                        .is_some_and(|directory| paths_match(directory, &project.canonical))
+                    || session.directory().is_some_and(|directory| {
+                        paths_match(directory, &project.canonical)
+                            || worktrees
+                                .iter()
+                                .any(|worktree| paths_match(directory, &worktree.path))
+                    })
             })
             .collect()
     }
@@ -1646,10 +2396,29 @@ impl AppModel {
         {
             return false;
         }
+        if self.workspace_store.is_marked_unread(&session.id) {
+            return true;
+        }
         match session.time.idle {
             Some(idle) => session.time.viewed.is_none_or(|viewed| viewed < idle),
             None => false,
         }
+    }
+
+    /// Marks a session unread or read locally and persists the workspace.
+    pub fn set_session_unread_local(&mut self, id: &str, unread: bool) {
+        if unread {
+            self.workspace_store.mark_unread(id);
+        } else {
+            self.workspace_store.mark_read(id);
+        }
+        self.workspace_store.save();
+    }
+
+    /// Clears every explicit unread flag and persists the workspace.
+    pub fn mark_all_read_local(&mut self) {
+        self.workspace_store.mark_all_read();
+        self.workspace_store.save();
     }
 
     pub fn is_pinned(&self, session: &Session) -> bool {
@@ -1672,6 +2441,65 @@ impl AppModel {
         self.update_session_local(id, |session| {
             session.time.viewed = Some(session.time.viewed.map_or(idle, |viewed| viewed.max(idle)));
         });
+        if self.workspace_store.mark_read(id) {
+            self.workspace_store.save();
+        }
+    }
+
+    // ----- Pinned lists ------------------------------------------------------
+
+    pub fn create_pinned_list(&mut self, name: &str) -> String {
+        let id = self.workspace_store.create_pinned_list(name);
+        self.workspace_store.save();
+        id
+    }
+
+    pub fn create_pinned_list_with_session(&mut self, name: &str, session_id: &str) -> String {
+        let id = self
+            .workspace_store
+            .create_pinned_list_with_session(name, session_id);
+        self.workspace_store.save();
+        id
+    }
+
+    pub fn rename_pinned_list(&mut self, id: &str, name: &str) {
+        if self.workspace_store.rename_pinned_list(id, name) {
+            self.workspace_store.save();
+        }
+    }
+
+    pub fn remove_pinned_list(&mut self, id: &str) {
+        if self.workspace_store.remove_pinned_list(id) {
+            self.workspace_store.save();
+        }
+    }
+
+    pub fn move_pinned_list(&mut self, id: &str, delta: i32) {
+        if self.workspace_store.move_pinned_list(id, delta) {
+            self.workspace_store.save();
+        }
+    }
+
+    pub fn pin_session_to_list(&mut self, list_id: &str, session_id: &str) {
+        if self
+            .workspace_store
+            .pin_session_to_list(list_id, session_id)
+        {
+            self.workspace_store.save();
+        }
+    }
+
+    pub fn unpin_session_from_list(&mut self, list_id: &str, session_id: &str) {
+        if self
+            .workspace_store
+            .unpin_session_from_list(list_id, session_id)
+        {
+            self.workspace_store.save();
+        }
+    }
+
+    pub fn is_session_in_list(&self, list_id: &str, session_id: &str) -> bool {
+        self.workspace_store.is_session_in_list(list_id, session_id)
     }
 
     pub fn tracked_projects(&self) -> Vec<TrackedProject> {
@@ -1849,8 +2677,13 @@ impl AppModel {
         self.pending_permissions
             .retain(|_, permission| permission.session_id != id);
         self.sync_active_permissions();
-        if self.workspace_store.folder_for_session(id).is_some() {
+        let touched_unread = self.workspace_store.mark_read(id);
+        let in_folder = self.workspace_store.folder_for_session(id).is_some();
+        if in_folder {
             self.workspace_store.unassign_session(id);
+        }
+        self.workspace_store.forget_pinned_session(id);
+        if touched_unread || in_folder {
             self.workspace_store.save();
         }
     }
@@ -1921,6 +2754,19 @@ impl AppModel {
 
     pub fn pending_permission(&self, request_id: &str) -> Option<&PendingPermission> {
         self.pending_permissions.get(request_id)
+    }
+
+    /// Pending asks across every session in a stable order (oldest first, then
+    /// request id) so the dock's `{i} of {n}` counter does not jump around.
+    pub fn pending_asks(&self) -> Vec<&PendingPermission> {
+        let mut asks: Vec<&PendingPermission> = self.pending_permissions.values().collect();
+        asks.sort_by(|a, b| {
+            a.asked_at
+                .partial_cmp(&b.asked_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.request_id.cmp(&b.request_id))
+        });
+        asks
     }
 
     fn upsert_pending_permission(&mut self, request: PermissionRequest) {
@@ -2087,6 +2933,33 @@ impl AppModel {
         }
     }
 
+    /// Attaches bounded context text (Git conflicts, failed checks, review
+    /// comments) to the active session composer, or the home composer when no
+    /// session is open. Uses the same 48 KiB / provenance rules as viewer
+    /// selections and never sends the message automatically.
+    pub fn attach_context(&mut self, text: &str, name: &str, description: &str) -> bool {
+        match crate::attachments::context_attachment(text, name, description) {
+            Ok(item) => {
+                let key = self.active_id().unwrap_or("home").to_string();
+                let label = item.file.name.clone().unwrap_or_else(|| name.to_string());
+                self.add_attachment(&key, item);
+                self.toast(
+                    ToastKind::Info,
+                    format!("Attached {label} to chat context."),
+                );
+                true
+            }
+            Err(error) => {
+                let message = error.trim_end_matches('.').to_string();
+                self.toast(
+                    ToastKind::Error,
+                    format!("Could not attach context: {message}."),
+                );
+                false
+            }
+        }
+    }
+
     pub fn save_draft(&mut self) {
         if let Some(chat) = &self.active {
             let current = self
@@ -2144,6 +3017,20 @@ fn git_apply_failure(operation: &crate::action::GitAppliedOp, file: &str, messag
         GitAppliedOp::File(GitFileOp::Discard) => "discard changes in",
     };
     format!("Could not {action} {file}: {message}")
+}
+
+/// Rewrites `value` when it is `from` or lives under it, replacing the moved
+/// prefix with `to`.
+fn rewrite_under(value: &str, from: &str, to: &str) -> Option<String> {
+    let path = std::path::Path::new(value);
+    let prefix = std::path::Path::new(from);
+    let rest = path.strip_prefix(prefix).ok()?;
+    let target = std::path::Path::new(to);
+    Some(if rest.as_os_str().is_empty() {
+        to.to_string()
+    } else {
+        target.join(rest).to_string_lossy().to_string()
+    })
 }
 
 fn upsert(sessions: &mut Vec<Session>, session: Session) {
@@ -2234,6 +3121,21 @@ fn set_metadata_flag(session: &mut Session, key: &str, value: bool) {
         }
     }
     session.metadata = Some(serde_json::Value::Object(root));
+}
+
+/// Clamps a requested dock index into `0..len` (or 0 when the dock is empty).
+pub fn clamp_dock_index(index: usize, len: usize) -> usize {
+    if len == 0 { 0 } else { index.min(len - 1) }
+}
+
+/// Moves the pending-ask dock cursor with wrapping navigation.
+pub fn step_dock_index(index: usize, len: usize, delta: i32) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let len = len as i64;
+    let next = (clamp_dock_index(index, len as usize) as i64 + delta as i64).rem_euclid(len);
+    next as usize
 }
 
 pub fn now_ms() -> f64 {
@@ -2634,6 +3536,7 @@ mod tests {
             copied: false,
             mode_change: false,
             submodule: false,
+            submodule_pointer: None,
             line_stageable: true,
         }
     }
@@ -2647,6 +3550,213 @@ mod tests {
             },
             staged: rchamber_git::DiffResult::default(),
         }
+    }
+
+    #[test]
+    fn branch_events_are_stamped_and_a_new_base_resets_cached_blobs() {
+        let mut model = AppModel::default();
+        let request = model.git_request_branch("/repo", None);
+        assert!(model.git.branch.loading);
+        assert!(!model.git.branch.loaded);
+        let file = native_diff("src/b.txt", 1);
+
+        // A response for another workspace or an older request is discarded.
+        model.apply(BackendEvent::GitBranchLoaded {
+            workspace: "/other".into(),
+            request_id: request,
+            upstream: Some("origin/main".into()),
+            merge_base: Some("abc".into()),
+            branches: vec!["main".into()],
+            base: Some("abc".into()),
+            label: Some("origin/main".into()),
+            files: vec![file.clone()],
+            truncated: false,
+            error: None,
+        });
+        assert!(model.git.branch.loading);
+        assert!(model.git.branch.files.is_empty());
+        model.apply(BackendEvent::GitBranchLoaded {
+            workspace: "/repo".into(),
+            request_id: request + 99,
+            upstream: None,
+            merge_base: None,
+            branches: Vec::new(),
+            base: None,
+            label: None,
+            files: Vec::new(),
+            truncated: false,
+            error: None,
+        });
+        assert!(model.git.branch.loading);
+
+        model.apply(BackendEvent::GitBranchLoaded {
+            workspace: "/repo".into(),
+            request_id: request,
+            upstream: Some("origin/main".into()),
+            merge_base: Some("abc".into()),
+            branches: vec!["main".into(), "feature".into()],
+            base: Some("abc".into()),
+            label: Some("origin/main".into()),
+            files: vec![file.clone()],
+            truncated: false,
+            error: None,
+        });
+        assert!(model.git.branch.loaded);
+        assert!(!model.git.branch.loading);
+        assert_eq!(model.git.branch.base.as_deref(), Some("abc"));
+        assert_eq!(model.git.branch.label.as_deref(), Some("origin/main"));
+        assert_eq!(model.git.branch.files.len(), 1);
+        let revision = model.git.revision;
+
+        // Picking a different base invalidates cached blobs and revisions.
+        model
+            .git
+            .blobs
+            .insert("abc:src/b.txt".into(), GitBlob::Ready(vec![1, 2]));
+        let picked = model.git_request_branch("/repo", Some("main"));
+        assert_eq!(model.git.branch.label.as_deref(), Some("main"));
+        model.apply(BackendEvent::GitBranchLoaded {
+            workspace: "/repo".into(),
+            request_id: picked,
+            upstream: Some("origin/main".into()),
+            merge_base: Some("abc".into()),
+            branches: vec!["main".into(), "feature".into()],
+            base: Some("main".into()),
+            label: Some("main".into()),
+            files: vec![file],
+            truncated: false,
+            error: None,
+        });
+        assert_eq!(model.git.branch.base.as_deref(), Some("main"));
+        assert!(model.git.blobs.is_empty());
+        assert_eq!(model.git.revision, revision.wrapping_add(1));
+
+        // Reloading the same base keeps blobs.
+        model
+            .git
+            .blobs
+            .insert("main:src/b.txt".into(), GitBlob::Ready(vec![3]));
+        let again = model.git_request_branch("/repo", Some("main"));
+        model.apply(BackendEvent::GitBranchLoaded {
+            workspace: "/repo".into(),
+            request_id: again,
+            upstream: Some("origin/main".into()),
+            merge_base: Some("abc".into()),
+            branches: vec!["main".into()],
+            base: Some("main".into()),
+            label: Some("main".into()),
+            files: Vec::new(),
+            truncated: false,
+            error: Some("base is missing".into()),
+        });
+        assert!(model.git.blobs.contains_key("main:src/b.txt"));
+        assert_eq!(model.git.branch.error.as_deref(), Some("base is missing"));
+        assert!(model.git.branch.loaded);
+
+        // Switching workspace resets the branch view.
+        model.git_sync_workspace("/elsewhere");
+        assert!(!model.git.branch.loaded);
+        assert!(model.git.branch.files.is_empty());
+        assert_eq!(model.git.branch.base, None);
+        assert_eq!(model.git.branch.request_id, 0);
+    }
+
+    #[test]
+    fn walkthrough_events_follow_the_pending_request_and_keep_stale_entries() {
+        use crate::walkthrough::{
+            Chapter, Importance, Stop, StoredWalkthrough, Walkthrough, WalkthroughError,
+            WalkthroughPayload,
+        };
+        let entry = StoredWalkthrough {
+            version: 1,
+            target: "working".into(),
+            model: "p/m".into(),
+            language: "en".into(),
+            content_hash: "abc".into(),
+            generated_at: 1,
+            walkthrough: Walkthrough {
+                chapters: vec![Chapter {
+                    title: "One".into(),
+                    stops: vec![Stop {
+                        title: "Stop".into(),
+                        prose: "Text.".into(),
+                        file: "a.rs".into(),
+                        hunk_ids: vec!["a.rs#1".into()],
+                        importance: Importance::Context,
+                        observations: vec![],
+                    }],
+                }],
+            },
+        };
+        let payload =
+            |entry: Option<StoredWalkthrough>, generated: bool, hash: &str| WalkthroughPayload {
+                entry,
+                generated,
+                target: "working".into(),
+                model: "p/m".into(),
+                language: "en".into(),
+                content_hash: hash.into(),
+            };
+        let mut model = AppModel::default();
+        let first = model.walkthrough.begin_lookup("/repo", "k1".into());
+        assert_eq!(model.walkthrough.phase, WalkthroughPhase::Loading);
+        model.apply(BackendEvent::WalkthroughLoaded {
+            workspace: "/repo".into(),
+            request_id: first,
+            result: Ok(payload(Some(entry.clone()), false, "abc")),
+        });
+        assert_eq!(model.walkthrough.phase, WalkthroughPhase::Idle);
+        assert!(model.walkthrough.entry.is_some());
+
+        // A lookup miss for an edited diff keeps the displayed entry so the
+        // view can mark stale stops instead of blanking out.
+        let second = model.walkthrough.begin_lookup("/repo", "k2".into());
+        model.apply(BackendEvent::WalkthroughLoaded {
+            workspace: "/repo".into(),
+            request_id: second,
+            result: Ok(payload(None, false, "def")),
+        });
+        assert!(model.walkthrough.entry.is_some());
+        assert!(model.walkthrough.error.is_none());
+
+        // A late answer from an older request is ignored.
+        let third = model.walkthrough.begin_generate("/repo", "k3".into());
+        model.apply(BackendEvent::WalkthroughLoaded {
+            workspace: "/repo".into(),
+            request_id: second,
+            result: Err(WalkthroughError::NoChanges),
+        });
+        assert_eq!(model.walkthrough.phase, WalkthroughPhase::Generating);
+        assert!(model.walkthrough.error.is_none());
+
+        model.apply(BackendEvent::WalkthroughLoaded {
+            workspace: "/repo".into(),
+            request_id: third,
+            result: Err(WalkthroughError::TooLarge {
+                bytes: 10,
+                limit: 5,
+            }),
+        });
+        assert_eq!(model.walkthrough.phase, WalkthroughPhase::Idle);
+        assert!(matches!(
+            model.walkthrough.error,
+            Some(WalkthroughError::TooLarge { .. })
+        ));
+        assert!(model.walkthrough.entry.is_some());
+
+        // Cancel returns to idle and the abandoned result cannot apply.
+        let fourth = model.walkthrough.begin_generate("/repo", "k4".into());
+        assert_eq!(model.walkthrough.cancel(), Some(fourth));
+        assert_eq!(model.walkthrough.phase, WalkthroughPhase::Idle);
+        model.apply(BackendEvent::WalkthroughLoaded {
+            workspace: "/repo".into(),
+            request_id: fourth,
+            result: Ok(payload(Some(entry.clone()), true, "xyz")),
+        });
+        assert_eq!(
+            model.walkthrough.entry.as_ref().unwrap().content_hash,
+            "abc"
+        );
     }
 
     #[test]
@@ -2903,6 +4013,7 @@ mod tests {
                     copied: false,
                     mode_change: false,
                     submodule: false,
+                    submodule_pointer: None,
                     line_stageable: false,
                 }],
                 truncated: false,
@@ -2980,18 +4091,18 @@ mod tests {
     #[test]
     fn extension_context_attachments_use_active_or_home_composer_with_provenance() {
         let mut model = AppModel::default();
-        let text = "SQLite · data.db · table notes · rows 1–1 of 1 preview rows\n\n```csv\nid,body\n1,one\n```";
+        let text = "SQLite Â· data.db Â· table notes Â· rows 1â€“1 of 1 preview rows\n\n```csv\nid,body\n1,one\n```";
         model.apply(BackendEvent::ExtensionContextAttachment {
             text: text.into(),
             name: Some("notes rows 1-1.csv".into()),
-            description: Some("SQLite · data.db · table notes".into()),
+            description: Some("SQLite Â· data.db Â· table notes".into()),
         });
         assert_eq!(model.attachments_for("home").len(), 1);
         let item = &model.attachment_items_for("home")[0];
         assert_eq!(item.file.name.as_deref(), Some("notes rows 1-1.csv"));
         assert_eq!(
             item.file.description.as_deref(),
-            Some("SQLite · data.db · table notes")
+            Some("SQLite Â· data.db Â· table notes")
         );
         assert_eq!(item.file.mime, "text/plain");
         assert_eq!(item.size, text.len() as u64);
@@ -3013,7 +4124,7 @@ mod tests {
             None,
         ))));
         model.apply(BackendEvent::ExtensionContextAttachment {
-            text: "> Source: Word document · report.docx · Paragraph 1".into(),
+            text: "> Source: Word document Â· report.docx Â· Paragraph 1".into(),
             name: None,
             description: None,
         });
@@ -3402,5 +4513,200 @@ mod tests {
         let active = model.active.as_ref().expect("active chat");
         assert!(active.awaiting_permission);
         assert_eq!(active.pending.len(), 1);
+    }
+
+    #[test]
+    fn boot_outcome_probe_and_binary_events_update_model_state() {
+        let mut model = AppModel::default();
+        let target = BootTarget::Connection("conn:1".into());
+        assert!(model.boot.begin_request(Some(target.clone())));
+        assert!(!model.boot.begin_request(Some(target.clone())));
+        assert!(model.boot.begin_request(Some(BootTarget::Local)));
+        assert!(model.boot.pending);
+
+        let outcome = BootOutcome {
+            target: target.clone(),
+            connection: Some(crate::action::BootConnection {
+                id: "conn:1".into(),
+                name: "Build box".into(),
+                kind: ConnectionKind::Endpoint,
+                endpoint: Some("https://build.example.com".into()),
+                ssh: None,
+            }),
+            missing: false,
+            status: ProbeStatus::Unreachable {
+                reason: "connection refused".into(),
+            },
+            cli: crate::action::CliStatus::Missing,
+            server_version: None,
+        };
+        model.apply(BackendEvent::BootOutcome(Box::new(outcome.clone())));
+        assert_eq!(model.boot.outcome.as_ref(), Some(&outcome));
+        assert!(!model.boot.pending);
+        assert_eq!(model.boot.pending_target, None);
+
+        model.apply(BackendEvent::ProbeResult {
+            request_id: 7,
+            status: ProbeStatus::Auth,
+        });
+        let probe = model.boot.probe.as_ref().unwrap();
+        assert_eq!(probe.request_id, 7);
+        assert_eq!(probe.result, Some(ProbeStatus::Auth));
+
+        model.apply(BackendEvent::BinaryValidated {
+            request_id: 9,
+            path: "/opt/opencode".into(),
+            result: Ok("2.0.1".into()),
+        });
+        let check = model.boot.binary_check.as_ref().unwrap();
+        assert_eq!(check.request_id, 9);
+        assert_eq!(check.path, "/opt/opencode");
+        assert_eq!(check.result, Ok("2.0.1".into()));
+
+        // A successful outcome is dropped when the connection later fails
+        // without a typed boot failure, so the generic failure path wins.
+        let ok = BootOutcome {
+            status: ProbeStatus::Ok { latency_ms: 12 },
+            ..outcome
+        };
+        model.apply(BackendEvent::BootOutcome(Box::new(ok)));
+        assert!(model.boot.outcome.is_some());
+        model.apply(BackendEvent::Connection(Connection::Failed(
+            "unexpected disconnect".into(),
+        )));
+        assert!(model.boot.outcome.is_none());
+    }
+
+    #[test]
+    fn pending_ask_dock_orders_across_sessions_and_clears_at_zero() {
+        let mut model = model(vec![
+            session("ses_a", None, "proj", "/work", false, 2.0, Some(2.0)),
+            session("ses_b", None, "proj", "/work", false, 3.0, Some(3.0)),
+        ]);
+        assert!(model.pending_asks().is_empty());
+
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_b", "ses_b", "bash",
+        ))));
+        model.apply(BackendEvent::Live(LiveEvent::PermissionAsked(permission(
+            "req_a", "ses_a", "edit",
+        ))));
+        model.pending_permissions.get_mut("req_b").unwrap().asked_at = 10.0;
+        model.pending_permissions.get_mut("req_a").unwrap().asked_at = 20.0;
+        let asks = model.pending_asks();
+        assert_eq!(asks.len(), 2);
+        assert_eq!(
+            asks.iter()
+                .map(|ask| ask.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["req_b", "req_a"],
+            "older request first so the counter stays stable"
+        );
+        assert_eq!(asks[0].session_id, "ses_b");
+        assert_eq!(asks[1].session_id, "ses_a");
+
+        assert_eq!(clamp_dock_index(5, 2), 1);
+        assert_eq!(clamp_dock_index(1, 0), 0);
+        assert_eq!(step_dock_index(1, 2, 1), 0, "wraps forward");
+        assert_eq!(step_dock_index(0, 2, -1), 1, "wraps backward");
+        assert_eq!(step_dock_index(0, 0, 1), 0);
+
+        model.apply(BackendEvent::Live(LiveEvent::PermissionReplied {
+            session_id: "ses_b".into(),
+            request_id: "req_b".into(),
+        }));
+        assert_eq!(model.pending_asks().len(), 1);
+        assert_eq!(model.pending_asks()[0].request_id, "req_a");
+        model.apply(BackendEvent::Live(LiveEvent::PermissionReplied {
+            session_id: "ses_a".into(),
+            request_id: "req_a".into(),
+        }));
+        assert!(model.pending_asks().is_empty());
+    }
+
+    #[test]
+    fn explicit_unread_flag_beats_viewed_timestamp_and_clears_on_open() {
+        let mut model = model(vec![session(
+            "ses_a",
+            None,
+            "proj",
+            "/work",
+            false,
+            4.0,
+            Some(4.0),
+        )]);
+        assert!(!model.is_unread(&model.sessions[0]));
+        model.set_session_unread_local("ses_a", true);
+        assert!(model.is_unread(&model.sessions[0]));
+        assert!(model.workspace_store.is_marked_unread("ses_a"));
+        activate(&mut model, "ses_a");
+        assert!(!model.is_unread(&model.sessions[0]));
+        assert!(!model.workspace_store.is_marked_unread("ses_a"));
+    }
+
+    #[test]
+    fn usage_and_quota_events_update_model_views_only() {
+        let mut model = AppModel::default();
+        assert!(!model.usage.loaded);
+        assert!(model.usage.rows.is_empty());
+        assert!(!model.quota.loaded);
+
+        let row = crate::usage::UsageRow {
+            day: "2026-03-10".into(),
+            server_key: "local".into(),
+            project_key: "proj".into(),
+            provider: "anthropic".into(),
+            model: "claude".into(),
+            variant: String::new(),
+            sessions: 1,
+            prompts: 2,
+            steps: 3,
+            input: 100,
+            output: 20,
+            reasoning: 0,
+            cache_read: 50,
+            cache_write: 0,
+            cost: 0.25,
+        };
+        model.apply(BackendEvent::UsageLoaded {
+            rows: vec![row.clone()],
+            projects: 2,
+            error: None,
+        });
+        assert!(model.usage.loaded);
+        assert_eq!(model.usage.rows, vec![row]);
+        assert_eq!(model.usage.projects, 2);
+        assert!(model.usage.error.is_none());
+
+        model.apply(BackendEvent::UsageLoaded {
+            rows: Vec::new(),
+            projects: 0,
+            error: Some("store unreadable".into()),
+        });
+        assert!(model.usage.rows.is_empty());
+        assert_eq!(model.usage.error.as_deref(), Some("store unreadable"));
+
+        let snapshot = crate::quota::CachedQuota {
+            provider: crate::quota::QuotaProvider::Claude,
+            status: crate::quota::QuotaStatus::NoWindows,
+            fetched_at_ms: 1_780_000_000_000,
+        };
+        model.apply(BackendEvent::QuotaLoaded {
+            snapshots: vec![snapshot],
+        });
+        assert!(model.quota.loaded);
+        assert_eq!(
+            model
+                .quota
+                .snapshot(crate::quota::QuotaProvider::Claude)
+                .map(|cached| cached.status.clone()),
+            Some(crate::quota::QuotaStatus::NoWindows)
+        );
+        assert!(
+            model
+                .quota
+                .snapshot(crate::quota::QuotaProvider::Codex)
+                .is_none()
+        );
     }
 }

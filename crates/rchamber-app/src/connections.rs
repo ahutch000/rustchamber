@@ -12,6 +12,16 @@ use serde::{Deserialize, Serialize};
 pub const CONNECTIONS_VERSION: u32 = 3;
 /// Version of `connection-secrets.json`, the keychain reference metadata file.
 pub const SECRETS_VERSION: u32 = 1;
+
+/// RustChamber config folder, honoring `RCHAMBER_CONFIG_DIR` for portable
+/// runs and tests.
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("RCHAMBER_CONFIG_DIR").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let base = directories::BaseDirs::new()?;
+    Some(base.config_dir().join("rustchamber"))
+}
 /// Storage marker for references that point at the OS keychain.
 pub const SECRET_STORAGE_KEYCHAIN: &str = "keychain";
 /// Keychain account used by the old app-side legacy settings password path.
@@ -95,12 +105,7 @@ impl Default for ConnectionSecrets {
 
 impl ConnectionSecrets {
     pub fn path() -> Option<PathBuf> {
-        let base = directories::BaseDirs::new()?;
-        Some(
-            base.config_dir()
-                .join("rustchamber")
-                .join("connection-secrets.json"),
-        )
+        Some(config_dir()?.join("connection-secrets.json"))
     }
 
     pub fn load() -> Self {
@@ -815,12 +820,7 @@ impl Default for ConnectionsStore {
 
 impl ConnectionsStore {
     pub fn path() -> Option<PathBuf> {
-        let base = directories::BaseDirs::new()?;
-        Some(
-            base.config_dir()
-                .join("rustchamber")
-                .join("connections.json"),
-        )
+        Some(config_dir()?.join("connections.json"))
     }
 
     pub fn load() -> Self {

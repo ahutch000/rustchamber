@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::emulator::Emulator;
+use crate::links;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TermError {
@@ -28,6 +29,12 @@ pub struct Terminal {
     rows: usize,
     exited: Option<u32>,
     killed: bool,
+    /// Local dev-server URLs printed so far (deduplicated, most recent last).
+    urls: Vec<String>,
+    /// Incomplete ANSI escape carried between PTY chunks.
+    ansi_pending: String,
+    /// Tail of the last visible chunk so URLs split across reads still match.
+    url_tail: String,
 }
 
 impl Terminal {
@@ -42,6 +49,26 @@ impl Terminal {
         rows: usize,
         wake: Wake,
     ) -> Result<Self, TermError> {
+        Self::spawn_with_options(
+            cwd,
+            title,
+            cols,
+            rows,
+            wake,
+            &crate::TerminalOptions::default(),
+        )
+    }
+
+    /// Starts a shell with explicit launch options. Invalid shell selections
+    /// are rejected here rather than silently falling back to another shell.
+    pub fn spawn_with_options(
+        cwd: &Path,
+        title: impl Into<String>,
+        cols: usize,
+        rows: usize,
+        wake: Wake,
+        options: &crate::TerminalOptions,
+    ) -> Result<Self, TermError> {
         let cols = cols.max(20);
         let rows = rows.max(5);
         let size = PtySize {
@@ -50,10 +77,14 @@ impl Terminal {
             pixel_width: 0,
             pixel_height: 0,
         };
+        let (program, args) = options.command().map_err(TermError::Message)?;
         let pair = native_pty_system()
             .openpty(size)
             .map_err(|error| TermError::Message(error.to_string()))?;
-        let mut command = CommandBuilder::new(shell());
+        let mut command = CommandBuilder::new(program);
+        for arg in &args {
+            command.arg(arg);
+        }
         command.cwd(cwd);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
@@ -112,6 +143,9 @@ impl Terminal {
             rows,
             exited: None,
             killed: false,
+            urls: Vec::new(),
+            ansi_pending: String::new(),
+            url_tail: String::new(),
         })
     }
 
@@ -173,6 +207,19 @@ impl Terminal {
         };
         let mut changed = false;
         if let Some(data) = data {
+            let raw = String::from_utf8_lossy(&data);
+            let mut combined = std::mem::take(&mut self.ansi_pending);
+            combined.push_str(&raw);
+            let (visible, pending) = links::strip_ansi(&combined);
+            self.ansi_pending = pending;
+            if !visible.is_empty() {
+                let mut scan = std::mem::take(&mut self.url_tail);
+                scan.push_str(&visible);
+                for url in links::extract_urls(&scan) {
+                    links::remember_url(&mut self.urls, &url);
+                }
+                self.url_tail = tail_chars(&visible, 1024);
+            }
             self.emulator.feed(&data);
             let responses = self.emulator.take_responses();
             if !responses.is_empty() {
@@ -213,6 +260,20 @@ impl Terminal {
     pub fn rows(&self) -> usize {
         self.rows
     }
+
+    /// Local dev-server URLs seen in the output, deduplicated with the most
+    /// recent one last.
+    pub fn detected_urls(&self) -> &[String] {
+        &self.urls
+    }
+}
+
+fn tail_chars(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        return text.to_string();
+    }
+    text.chars().skip(count - limit).collect()
 }
 
 impl Drop for Terminal {
@@ -223,41 +284,9 @@ impl Drop for Terminal {
     }
 }
 
-fn shell() -> String {
-    if let Some(shell) = flatpak_shell() {
-        return shell;
-    }
-    if let Ok(value) = std::env::var("SHELL") {
-        let value = value.trim();
-        if !value.is_empty() && Path::new(value).is_file() {
-            return value.to_string();
-        }
-    }
-    if cfg!(target_os = "windows") {
-        "powershell.exe".into()
-    } else if cfg!(target_os = "macos") {
-        "/bin/zsh".into()
-    } else {
-        // Minimal and non-FHS distributions may not ship bash.
-        for candidate in ["/bin/bash", "/bin/sh"] {
-            if Path::new(candidate).is_file() {
-                return candidate.into();
-            }
-        }
-        "sh".into()
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn flatpak_shell() -> Option<String> {
-    std::env::var_os("FLATPAK_ID")?;
-    let wrapper = "/app/bin/host-shell";
-    Path::new(wrapper).is_file().then(|| wrapper.to_string())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn flatpak_shell() -> Option<String> {
-    None
+/// Platform default shell used when no explicit shell is configured.
+pub fn shell() -> String {
+    crate::shells::current_shell()
 }
 
 #[cfg(test)]

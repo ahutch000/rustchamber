@@ -21,7 +21,43 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
             "Extensions",
             "Native extensions add panels, status sections, commands, mentions, actions and chat blocks.",
         );
-        ui.add_space(18.0);
+        if app.policy.is_present() {
+            let allow_local = app.policy.local_extensions_allowed();
+            let allowlist = match &app.policy.allowed_extensions {
+                Some(list) if app.policy.is_valid() => {
+                    if list.is_empty() {
+                        "Extensions are disabled by managed policy.".to_string()
+                    } else {
+                        format!("Managed policy allows only: {}.", list.join(", "))
+                    }
+                }
+                _ => String::new(),
+            };
+            let message = if app.policy.error.is_some() {
+                "Managed policy is invalid, so extensions are disabled until the policy file is fixed."
+                    .to_string()
+            } else if !allow_local {
+                format!("Managed policy disables folder and archive installs. {allowlist}")
+            } else if !allowlist.is_empty() {
+                allowlist
+            } else {
+                String::new()
+            };
+            if !message.is_empty() {
+                egui::Frame::new()
+                    .fill(p.tag_bg)
+                    .corner_radius(CornerRadius::same(theme::radius::MD))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(message)
+                                .font(theme::font(theme::TEXT_META))
+                                .color(p.fg_muted),
+                        );
+                    });
+                ui.add_space(10.0);
+            }
+        }
         add_row(ui, app, p);
         ui.add_space(18.0);
         store_section(ui, app, p);
@@ -60,6 +96,10 @@ fn store_section(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
     let entries = store.entries.clone();
     let busy = store.busy.clone();
     let installed = app.model.extensions.installed.clone();
+    let entries: Vec<StoreEntry> = entries
+        .into_iter()
+        .filter(|entry| app.policy.extension_allowed(&entry.id))
+        .collect();
     let updates = rchamber_app::extensions::store_updates(&installed, &entries);
 
     ui.horizontal(|ui| {
@@ -397,29 +437,64 @@ fn store_card(
 }
 
 fn add_row(ui: &mut Ui, app: &mut RustChamber, p: &Palette) {
+    let allow_local = app.policy.local_extensions_allowed();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let field = egui::TextEdit::singleline(&mut app.ui.extension_path)
-            .hint_text("Folder or .zip path")
+            .hint_text(if allow_local {
+                "Folder or .zip path"
+            } else {
+                "Local extension installs are disabled by managed policy"
+            })
             .font(theme::font(theme::TEXT_UI_LABEL))
             .text_color(p.fg)
             .desired_width((ui.available_width() - 300.0).max(180.0))
             .margin(Margin::symmetric(9, 7));
-        let response = ui.add(field);
-        let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        if widgets::primary_button(ui, "Add", Some(Icon::Plus), p).clicked() {
+        let response = ui.add_enabled(allow_local, field);
+        let enter = allow_local
+            && response.lost_focus()
+            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if widgets::button_ex(
+            ui,
+            "Add",
+            Some(Icon::Plus),
+            widgets::ButtonVariant::Primary,
+            widgets::ButtonSize::App,
+            allow_local,
+            p,
+        )
+        .clicked()
+        {
             install(app);
         }
         if enter {
             install(app);
         }
-        if widgets::ghost_button(ui, "Folder", Some(Icon::Folder), p).clicked()
+        if widgets::button_ex(
+            ui,
+            "Folder",
+            Some(Icon::Folder),
+            widgets::ButtonVariant::Ghost,
+            widgets::ButtonSize::App,
+            allow_local,
+            p,
+        )
+        .clicked()
             && let Some(folder) = rfd::FileDialog::new().pick_folder()
         {
             app.ui.extension_path = folder.to_string_lossy().to_string();
             install(app);
         }
-        if widgets::ghost_button(ui, "Archive", Some(Icon::Upload), p).clicked()
+        if widgets::button_ex(
+            ui,
+            "Archive",
+            Some(Icon::Upload),
+            widgets::ButtonVariant::Ghost,
+            widgets::ButtonSize::App,
+            allow_local,
+            p,
+        )
+        .clicked()
             && let Some(file) = rfd::FileDialog::new()
                 .add_filter("Extension archive", &["zip"])
                 .pick_file()

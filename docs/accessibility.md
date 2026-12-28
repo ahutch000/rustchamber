@@ -17,7 +17,9 @@ controls.
 
 Named controls include push buttons, icon-only buttons, tabs, toggles, radio segments,
 sliders, combo boxes, menu items, text fields, settings navigation rows, rail items, and
-onboarding tiles.
+onboarding tiles. The first-run sheet and product tour are modal dialogs with a role and
+title, a scrim, focus kept inside while open, and focus restored to the previous control
+when they close.
 State such as selected tabs, checked toggles, current slider values, and expanded combo
 boxes is reported alongside the name.
 
@@ -61,6 +63,9 @@ Reduced motion:
 | Move between menu items or settings pages | `↑` / `↓`, `Home` / `End` |
 | Activate a focused settings page | `Enter` |
 | Close the top overlay or dialog | `Esc` |
+| First-run sheet | `Tab` / `Shift+Tab` traps focus; `←` / `→` moves between Welcome tiles; `Enter` or `Space` activates; `Esc` skips on Welcome, goes back on Local/Remote, finishes on Ready |
+| Product tour | `←` / `→` changes slides; dots are named buttons with the current slide marked; `Enter` on Continue advances (`Add project` on the last slide); `Esc` skips |
+| Replay tour | `Settings → About → Take the tour` or palette `>` search `Replay tour` |
 | Command palette | `⌘K` / `Ctrl+K` |
 | Settings | `⌘,` / `Ctrl+,` |
 | New session | `⌘N` / `Ctrl+N` |
@@ -82,6 +87,12 @@ and `Enter` opens the focused page.
   labels, and inputs; extension-defined visuals, custom widgets, and colors may miss labels
   or contrast targets.
 - Chat streaming and background status updates are not announced as live regions.
+- First-run checklist rows, probe banners, and the Ready line are named Status/Alert nodes
+  whose text updates with backend state. egui 0.37 has no live-region announcement, so the
+  updated text is read when focus reaches the row; full confirmation needs a manual Narrator
+  or VoiceOver pass.
+- Painted product-tour previews are labelled images as a whole; their mock rows are
+  decorative and not separate controls.
 - Custom brand accents, syntax themes, and terminal ANSI palettes can fall below contrast
   targets even with high contrast enabled.
 - Some older custom-painted surfaces (including sidebar rows and command palette results)

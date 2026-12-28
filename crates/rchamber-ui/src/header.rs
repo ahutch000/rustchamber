@@ -157,10 +157,39 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
             .as_ref()
             .and_then(|chat| chat.session.directory())
             .is_some();
-    let extras = usage_room + if project_button { BUTTON } else { 0.0 } + ACTION_GAP;
+    let has_runs = !app.ui.runs.state.groups.is_empty();
+    let active_runs = app.ui.runs.state.total_active_sessions();
+    let extras = usage_room
+        + if project_button { BUTTON } else { 0.0 }
+        + if has_runs { BUTTON } else { 0.0 }
+        + ACTION_GAP;
     let show_extras = cluster_left - extras > left + TITLE_ROOM_MIN;
     if show_extras {
         let mut cursor = cluster_left;
+        if has_runs {
+            let runs_rect = Rect::from_center_size(
+                Pos2::new(cursor - BUTTON * 0.5, row.center().y),
+                Vec2::splat(BUTTON),
+            );
+            cursor -= BUTTON + ACTION_GAP;
+            let runs = ui.interact(
+                runs_rect,
+                egui::Id::unique("header-runs-overview"),
+                Sense::click(),
+            );
+            widgets::pointer(ui, &runs);
+            widgets::name(&runs, &format!("Parallel runs, {active_runs} active"));
+            paint_icon(ui, &p, Icon::Layers, runs_rect, false, &runs);
+            if runs
+                .on_hover_text(format!(
+                    "Parallel runs: {active_runs} active session{}. Open the run overview.",
+                    if active_runs == 1 { "" } else { "s" }
+                ))
+                .clicked()
+            {
+                crate::runs::open_overview(app);
+            }
+        }
         if project_button {
             let project_rect = Rect::from_center_size(
                 Pos2::new(cursor - BUTTON * 0.5, row.center().y),
@@ -689,6 +718,9 @@ fn session_menu(
     let id = egui::Id::unique(("header-session-menu-popup", target.id));
     let mut open = target.open;
     let mut items: Vec<Response> = Vec::new();
+    let exportable = app.model.active.as_ref().is_some_and(|chat| {
+        chat.session.id == target.id && crate::export::has_exportable_content(&chat.messages)
+    });
     menu_popup(ui.ctx(), &trigger, id, &mut open, p, 4.0, |ui, _| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.set_width(236.0);
@@ -719,7 +751,35 @@ fn session_menu(
         ui.add_space(2.0);
         widgets::hline(ui, p, 4.0);
         ui.add_space(2.0);
-        let response = widgets::menu_item(ui, "Export Markdown", Some(Icon::Download), None, p);
+        let response = widgets::menu_item_ex(
+            ui,
+            "Message timeline…",
+            Some(Icon::Clock),
+            None,
+            false,
+            true,
+            p,
+        );
+        if response.clicked() {
+            app.ui.timeline_open = true;
+            app.ui.timeline_index = 0;
+            app.ui.header_menu = false;
+        }
+        items.push(response);
+        let response = widgets::menu_item_ex(
+            ui,
+            "Export Markdown",
+            Some(Icon::Download),
+            None,
+            false,
+            exportable,
+            p,
+        );
+        let response = if exportable {
+            response
+        } else {
+            response.on_hover_text("Exchange at least one message to export")
+        };
         if response.clicked() {
             if let Some(session) = app
                 .model
@@ -744,16 +804,35 @@ fn session_menu(
         );
         let response = response.on_hover_text("Mini Chat is not available yet");
         items.push(response);
+        let session = app
+            .model
+            .sessions
+            .iter()
+            .find(|session| session.id == target.id);
+        let worktree_local = session
+            .is_some_and(|session| crate::worktrees::project_for_session(app, session).is_some());
+        let worktree_busy = crate::worktrees::session_is_busy(app, target.id);
+        let worktree_enabled = worktree_local && !worktree_busy;
         let response = widgets::menu_item_ex(
             ui,
             "Move to a new worktree",
             Some(Icon::Branch),
             None,
             false,
-            false,
+            worktree_enabled,
             p,
         );
-        let response = response.on_hover_text("Worktrees are not available yet");
+        let response = if worktree_enabled {
+            response.on_hover_text("Create a worktree and move this idle session into it")
+        } else if worktree_busy {
+            response.on_hover_text("Wait for this session to finish before moving it")
+        } else {
+            response.on_hover_text("Worktrees are only available for local Git projects")
+        };
+        if response.clicked() {
+            crate::worktrees::open_for_session(app, target.id);
+            app.ui.header_menu = false;
+        }
         items.push(response);
         let response = widgets::menu_item(ui, "Move session…", Some(Icon::FolderInput), None, p);
         if response.clicked() {

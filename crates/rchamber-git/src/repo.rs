@@ -340,6 +340,17 @@ pub fn commit(repo: &Path, message: &str) -> Result<(), GitError> {
     run(repo, &["commit", "-m", message]).map(|_| ())
 }
 
+/// Stages every tracked and untracked change, then commits. Used by the
+/// dirty-switch modal when the user chooses "Commit and switch".
+pub fn commit_all(repo: &Path, message: &str) -> Result<(), GitError> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Err(GitError::Failed("commit message is empty".into()));
+    }
+    run(repo, &["add", "-A"])?;
+    run(repo, &["commit", "-m", message]).map(|_| ())
+}
+
 pub fn push(repo: &Path) -> Result<(), GitError> {
     run(repo, &["push"]).map(|_| ())
 }
@@ -350,6 +361,323 @@ pub fn pull(repo: &Path) -> Result<(), GitError> {
 
 pub fn fetch(repo: &Path) -> Result<(), GitError> {
     run(repo, &["fetch", "--all", "--prune"]).map(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AheadBehind {
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+impl AheadBehind {
+    pub fn is_synced(&self) -> bool {
+        self.ahead == 0 && self.behind == 0
+    }
+
+    pub fn label(&self) -> String {
+        format!("{}↓ {}↑", self.behind, self.ahead)
+    }
+}
+
+/// Parses `git rev-list --left-right --count A...B` output: the left count is
+/// commits only in `A` (ahead), the right count is commits only in `B`
+/// (behind), separated by a tab.
+pub fn parse_left_right(text: &str) -> Result<AheadBehind, GitError> {
+    let mut tokens = text.split_whitespace();
+    let left = tokens
+        .next()
+        .ok_or_else(|| GitError::Failed("empty rev-list count".into()))?
+        .parse::<u32>()
+        .map_err(|_| GitError::Failed(format!("invalid rev-list count: {text:?}")))?;
+    let right = tokens
+        .next()
+        .ok_or_else(|| GitError::Failed("incomplete rev-list count".into()))?
+        .parse::<u32>()
+        .map_err(|_| GitError::Failed(format!("invalid rev-list count: {text:?}")))?;
+    Ok(AheadBehind {
+        ahead: left,
+        behind: right,
+    })
+}
+
+/// Ahead/behind counts for `HEAD` relative to `@{upstream}`.
+pub fn rev_list_upstream(repo: &Path) -> Result<AheadBehind, GitError> {
+    let output = run(
+        repo,
+        &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+    )?;
+    parse_left_right(&output)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remote {
+    pub name: String,
+    pub url: String,
+}
+
+pub fn parse_remotes(text: &str) -> Vec<Remote> {
+    let mut remotes: Vec<Remote> = Vec::new();
+    for line in text.lines() {
+        let Some((name, rest)) = line.split_once('\t') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let url = rest
+            .trim()
+            .strip_suffix("(fetch)")
+            .unwrap_or(rest)
+            .trim()
+            .to_string();
+        if let Some(existing) = remotes.iter_mut().find(|remote| remote.name == name) {
+            if existing.url.is_empty() {
+                existing.url = url;
+            }
+            continue;
+        }
+        remotes.push(Remote {
+            name: name.to_string(),
+            url,
+        });
+    }
+    remotes
+}
+
+pub fn remotes(repo: &Path) -> Result<Vec<Remote>, GitError> {
+    let output = run(repo, &["remote", "-v"])?;
+    Ok(parse_remotes(&output))
+}
+
+pub fn remote_url(repo: &Path, name: &str) -> Result<Option<String>, GitError> {
+    let name = valid_name(name, "remote")?;
+    match run(repo, &["remote", "get-url", name]) {
+        Ok(url) => Ok(Some(url.trim().to_string())),
+        Err(_) => Ok(None),
+    }
+}
+
+fn default_remote(repo: &Path) -> Result<String, GitError> {
+    let list = remotes(repo)?;
+    if list.iter().any(|remote| remote.name == "origin") {
+        return Ok("origin".to_string());
+    }
+    list.first()
+        .map(|remote| remote.name.clone())
+        .ok_or_else(|| GitError::Failed("This repository has no remotes.".into()))
+}
+
+pub fn fetch_remote(repo: &Path, remote: Option<&str>) -> Result<(), GitError> {
+    let name = match remote.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(name) => valid_name(name, "remote")?.to_string(),
+        None => default_remote(repo)?,
+    };
+    run(repo, &["fetch", "--prune", &name]).map(|_| ())
+}
+
+pub fn pull_rebase(repo: &Path, remote: &str, branch: &str) -> Result<MutationOutcome, GitError> {
+    let remote = valid_name(remote, "remote")?;
+    let branch = valid_name(branch, "branch")?;
+    run_mutation(repo, &["pull", "--rebase", "--no-edit", remote, branch])
+}
+
+pub fn push_remote_branch(
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    set_upstream: bool,
+) -> Result<(), GitError> {
+    let remote = valid_name(remote, "remote")?;
+    let branch = valid_name(branch, "branch")?;
+    if set_upstream {
+        run(repo, &["push", "--set-upstream", remote, branch]).map(|_| ())
+    } else {
+        run(repo, &["push", remote, branch]).map(|_| ())
+    }
+}
+
+/// Connectivity check that never changes local or remote state.
+pub fn ls_remote(repo: &Path, remote: Option<&str>) -> Result<usize, GitError> {
+    let name = match remote.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(name) => valid_name(name, "remote")?.to_string(),
+        None => default_remote(repo)?,
+    };
+    let output = run(repo, &["ls-remote", "--heads", &name])?;
+    Ok(output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutationOutcome {
+    Completed,
+    Conflict,
+}
+
+fn run_mutation(repo: &Path, args: &[&str]) -> Result<MutationOutcome, GitError> {
+    match run(repo, args) {
+        Ok(_) => Ok(MutationOutcome::Completed),
+        Err(error) => {
+            let in_progress = crate::state::detect(repo)
+                .map(|state| state.operation.is_some() || !state.conflicted.is_empty())
+                .unwrap_or(false);
+            if in_progress {
+                Ok(MutationOutcome::Conflict)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+pub fn merge_branch(repo: &Path, source: &str) -> Result<MutationOutcome, GitError> {
+    let source = valid_name(source, "branch")?;
+    run_mutation(repo, &["merge", "--no-edit", source])
+}
+
+pub fn rebase_onto(repo: &Path, source: &str) -> Result<MutationOutcome, GitError> {
+    let source = valid_name(source, "branch")?;
+    run_mutation(repo, &["rebase", source])
+}
+
+pub fn revert_commit(repo: &Path, commit: &str) -> Result<MutationOutcome, GitError> {
+    let commit = valid_revision(commit)?;
+    run_mutation(repo, &["revert", "--no-edit", commit])
+}
+
+pub fn cherry_pick_commit(repo: &Path, commit: &str) -> Result<MutationOutcome, GitError> {
+    let commit = valid_revision(commit)?;
+    run_mutation(repo, &["cherry-pick", commit])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetMode {
+    Soft,
+    Mixed,
+    Hard,
+}
+
+impl ResetMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Soft => "soft",
+            Self::Mixed => "mixed",
+            Self::Hard => "hard",
+        }
+    }
+}
+
+pub fn reset_to(repo: &Path, commit: &str, mode: ResetMode) -> Result<(), GitError> {
+    let commit = valid_revision(commit)?;
+    run(repo, &["reset", &format!("--{}", mode.as_str()), commit]).map(|_| ())
+}
+
+pub fn create_branch_at(repo: &Path, name: &str, start_point: &str) -> Result<(), GitError> {
+    let name = valid_name(name, "branch")?;
+    let start = valid_revision(start_point)?;
+    run(repo, &["branch", name, start]).map(|_| ())
+}
+
+pub fn checkout_new_branch_at(
+    repo: &Path,
+    name: &str,
+    start_point: Option<&str>,
+) -> Result<(), GitError> {
+    let name = valid_name(name, "branch")?;
+    match start_point {
+        Some(start) => {
+            let start = valid_revision(start)?;
+            run(repo, &["checkout", "-b", name, start]).map(|_| ())
+        }
+        None => run(repo, &["checkout", "-b", name]).map(|_| ()),
+    }
+}
+
+pub fn commit_subjects_between(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    limit: usize,
+) -> Result<Vec<String>, GitError> {
+    let base = valid_revision(base)?;
+    let head = valid_revision(head)?;
+    let limit = limit.clamp(1, 200);
+    let range = format!("{base}..{head}");
+    let count = format!("--max-count={limit}");
+    let output = run(repo, &["log", "--no-color", &count, "--format=%s", &range])?;
+    Ok(output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+pub fn head_sha(repo: &Path) -> Result<String, GitError> {
+    let output = run(repo, &["rev-parse", "HEAD"])?;
+    Ok(output.trim().to_string())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StagedDiff {
+    pub text: String,
+    pub truncated: bool,
+    pub files: Vec<String>,
+}
+
+/// Reads only the staged diff, capped at `max_bytes` of unified patch text.
+pub fn staged_diff_bounded(repo: &Path, max_bytes: usize) -> Result<StagedDiff, GitError> {
+    let max_bytes = max_bytes.max(1024);
+    let captured = run_capture(
+        repo,
+        &["diff", "--cached", "--no-color", "--no-ext-diff"],
+        None,
+        max_bytes,
+    )?;
+    let mut text = String::from_utf8_lossy(&captured.stdout).to_string();
+    let mut truncated = captured.truncated;
+    if text.len() > max_bytes {
+        if let Some(boundary) = text
+            .char_indices()
+            .map(|(index, _)| index)
+            .take_while(|index| *index <= max_bytes)
+            .last()
+            .filter(|index| text.is_char_boundary(*index))
+        {
+            text.truncate(boundary);
+        }
+        truncated = true;
+    }
+    let names = run(repo, &["diff", "--cached", "--name-only"])?;
+    let files = names
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    Ok(StagedDiff {
+        text,
+        truncated,
+        files,
+    })
+}
+
+fn valid_revision(revision: &str) -> Result<&str, GitError> {
+    let revision = revision.trim();
+    if revision.is_empty() {
+        return Err(GitError::Failed("commit reference is empty".into()));
+    }
+    if revision.starts_with('-')
+        || revision.contains('\0')
+        || revision.contains('\n')
+        || revision.contains('\r')
+        || revision.chars().any(char::is_whitespace)
+    {
+        return Err(GitError::Failed("commit reference is invalid".into()));
+    }
+    Ok(revision)
 }
 
 pub fn clone_repo(url: &str, destination: &Path) -> Result<(), GitError> {
@@ -528,6 +856,8 @@ pub(crate) fn run_capture(
         .env("LANG", "C")
         .env("PAGER", "cat")
         .env("GIT_PAGER", "cat")
+        .env("GIT_EDITOR", "true")
+        .env("EDITOR", "true")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -624,7 +954,7 @@ pub(crate) fn run_capture(
     Err(GitError::Failed(message))
 }
 
-fn run(repo: &Path, args: &[&str]) -> Result<String, GitError> {
+pub(crate) fn run(repo: &Path, args: &[&str]) -> Result<String, GitError> {
     let captured = run_capture(repo, args, None, DEFAULT_CAPTURE_BYTES)?;
     Ok(String::from_utf8_lossy(&captured.stdout).to_string())
 }
@@ -665,7 +995,7 @@ pub(crate) fn valid_path(path: &str) -> Result<&str, GitError> {
     Ok(path)
 }
 
-fn valid_name<'a>(name: &'a str, kind: &str) -> Result<&'a str, GitError> {
+pub(crate) fn valid_name<'a>(name: &'a str, kind: &str) -> Result<&'a str, GitError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(GitError::Failed(format!("{kind} name is empty")));
@@ -674,6 +1004,45 @@ fn valid_name<'a>(name: &'a str, kind: &str) -> Result<&'a str, GitError> {
         return Err(GitError::Failed(format!("{kind} name is invalid")));
     }
     Ok(name)
+}
+
+/// Reads all values for a key from the repository-local config only.
+pub fn local_config_values(repo: &Path, key: &str) -> Result<Vec<String>, GitError> {
+    let key = valid_name(key, "config key")?;
+    match run(repo, &["config", "--local", "--get-all", key]) {
+        Ok(output) => Ok(output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+/// Writes one repository-local config value (`git config --local`). Never
+/// touches global or system config.
+pub fn set_local_config(repo: &Path, key: &str, value: &str) -> Result<(), GitError> {
+    let key = valid_name(key, "config key")?;
+    run(repo, &["config", "--local", key, value]).map(|_| ())
+}
+
+/// Removes every repository-local value for a key.
+pub fn clear_local_config(repo: &Path, key: &str) -> Result<(), GitError> {
+    let key = valid_name(key, "config key")?;
+    match run(repo, &["config", "--local", "--unset-all", key]) {
+        Ok(_) => Ok(()),
+        Err(_) => Ok(()),
+    }
+}
+
+/// True when this repository has an opt-in RustChamber credential helper set
+/// in its own `.git/config`.
+pub fn credential_helper_enabled(repo: &Path) -> Result<bool, GitError> {
+    let values = local_config_values(repo, "credential.helper")?;
+    Ok(values
+        .iter()
+        .any(|value| value.contains("credential-helper")))
 }
 
 fn is_tracked(repo: &Path, path: &str) -> bool {
@@ -920,6 +1289,189 @@ mod tests {
             Err(GitError::Failed(message)) if message.contains("not empty")
         ));
         std::fs::remove_dir_all(&target).unwrap();
+    }
+
+    #[test]
+    fn left_right_parser_reads_ahead_and_behind() {
+        assert_eq!(
+            parse_left_right("3\t2\n").unwrap(),
+            AheadBehind {
+                ahead: 3,
+                behind: 2
+            }
+        );
+        assert_eq!(
+            parse_left_right(" 0 5 ").unwrap(),
+            AheadBehind {
+                ahead: 0,
+                behind: 5
+            }
+        );
+        assert_eq!(
+            AheadBehind {
+                ahead: 2,
+                behind: 1
+            }
+            .label(),
+            "1↓ 2↑"
+        );
+        assert!(parse_left_right("").is_err());
+        assert!(parse_left_right("abc\t1").is_err());
+    }
+
+    #[test]
+    fn remotes_parser_dedupes_and_strips_roles() {
+        let fixture = "origin\thttps://github.com/o/r.git (fetch)\norigin\thttps://github.com/o/r.git (push)\nupstream\tgit@github.com:o/r.git (fetch)\n";
+        let remotes = parse_remotes(fixture);
+        assert_eq!(remotes.len(), 2);
+        assert_eq!(remotes[0].name, "origin");
+        assert_eq!(remotes[0].url, "https://github.com/o/r.git");
+        assert_eq!(remotes[1].name, "upstream");
+    }
+
+    fn test_git(repo: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("GIT_EDITOR", "true")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    }
+
+    fn history_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        test_git(repo, &["init", "--quiet", "-b", "main"]);
+        test_git(repo, &["config", "user.name", "Tester"]);
+        test_git(repo, &["config", "user.email", "tester@example.com"]);
+        std::fs::write(repo.join("file.txt"), "one\n").unwrap();
+        test_git(repo, &["add", "."]);
+        test_git(repo, &["commit", "-m", "first"]);
+        std::fs::write(repo.join("file.txt"), "two\n").unwrap();
+        test_git(repo, &["commit", "-am", "second"]);
+        dir
+    }
+
+    #[test]
+    fn history_actions_work_in_a_temp_repo() {
+        let dir = history_repo();
+        let repo = dir.path();
+        let commits = log(repo, 10).unwrap();
+        let second = commits[0].hash.clone();
+        let first = commits[1].hash.clone();
+        assert!(
+            commit_subjects_between(repo, &first, "HEAD", 10)
+                .unwrap()
+                .contains(&"second".to_string())
+        );
+
+        // Branch at commit, then switch back.
+        create_branch_at(repo, "at-first", &first).unwrap();
+        assert!(branches(repo).unwrap().contains(&"at-first".to_string()));
+        checkout_new_branch_at(repo, "at-first-checkout", Some(&first)).unwrap();
+        assert_eq!(
+            status(repo).unwrap().branch.as_deref(),
+            Some("at-first-checkout")
+        );
+        checkout(repo, "main").unwrap();
+
+        // Revert the second commit and cherry-pick it onto a branch.
+        assert_eq!(
+            revert_commit(repo, &second).unwrap(),
+            MutationOutcome::Completed
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("file.txt"))
+                .unwrap()
+                .trim(),
+            "one"
+        );
+        checkout_new_branch_at(repo, "pick", Some(&first)).unwrap();
+        assert_eq!(
+            cherry_pick_commit(repo, &second).unwrap(),
+            MutationOutcome::Completed
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("file.txt"))
+                .unwrap()
+                .trim(),
+            "two"
+        );
+
+        // Reset modes: hard moves back and discards worktree edits.
+        std::fs::write(repo.join("file.txt"), "dirty\n").unwrap();
+        reset_to(repo, &first, ResetMode::Hard).unwrap();
+        assert_eq!(head_sha(repo).unwrap(), first);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("file.txt"))
+                .unwrap()
+                .trim(),
+            "one"
+        );
+    }
+
+    #[test]
+    fn reset_mixed_keeps_worktree_changes() {
+        let dir = history_repo();
+        let repo = dir.path();
+        let commits = log(repo, 10).unwrap();
+        let first = commits[1].hash.clone();
+        reset_to(repo, &first, ResetMode::Mixed).unwrap();
+        assert_eq!(head_sha(repo).unwrap(), first);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("file.txt"))
+                .unwrap()
+                .trim(),
+            "two"
+        );
+        assert_eq!(status(repo).unwrap().staged_count(), 0);
+    }
+
+    #[test]
+    fn staged_diff_is_bounded_and_only_contains_staged_changes() {
+        let dir = history_repo();
+        let repo = dir.path();
+        std::fs::write(repo.join("file.txt"), "staged change\n").unwrap();
+        stage(repo, "file.txt").unwrap();
+        std::fs::write(repo.join("other.txt"), "untracked\n").unwrap();
+        let diff = staged_diff_bounded(repo, 4096).unwrap();
+        assert!(!diff.truncated);
+        assert!(diff.text.contains("+staged change"));
+        assert!(!diff.text.contains("untracked"));
+        assert_eq!(diff.files, vec!["file.txt".to_string()]);
+        std::fs::write(repo.join("big.txt"), "x".repeat(16_000)).unwrap();
+        stage(repo, "big.txt").unwrap();
+        let bounded = staged_diff_bounded(repo, 1024).unwrap();
+        assert!(bounded.truncated);
+        assert!(bounded.text.len() <= 1024);
+    }
+
+    #[test]
+    fn local_config_helpers_never_touch_global_config() {
+        let dir = history_repo();
+        let repo = dir.path();
+        set_local_config(repo, "credential.helper", "!rchamber credential-helper").unwrap();
+        assert!(credential_helper_enabled(repo).unwrap());
+        assert_eq!(
+            local_config_values(repo, "credential.helper").unwrap(),
+            vec!["!rchamber credential-helper".to_string()]
+        );
+        assert!(
+            local_config_values(repo, "credential.username")
+                .unwrap()
+                .is_empty()
+        );
+        clear_local_config(repo, "credential.helper").unwrap();
+        assert!(!credential_helper_enabled(repo).unwrap());
     }
 
     #[test]

@@ -55,6 +55,8 @@ pub enum RequestKind {
     Link,
     Summon,
     Focus,
+    QuickChat,
+    Quake,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,11 +182,12 @@ fn validate_request(request: &Request) -> Result<(), FrameError> {
             }
             if rchamber_ext::parse_install_link(value).is_none()
                 && rchamber_ext::parse_session_link(value).is_none()
+                && rchamber_ext::parse_connect_link(value).is_err()
             {
                 return Err(FrameError::InvalidValue);
             }
         }
-        RequestKind::Summon | RequestKind::Focus => {
+        RequestKind::Summon | RequestKind::Focus | RequestKind::QuickChat | RequestKind::Quake => {
             if request.value.is_some() {
                 return Err(FrameError::InvalidValue);
             }
@@ -592,6 +595,8 @@ fn handle_connection(mut stream: TcpStream, record: &InstanceRecord) -> std::io:
         }
         RequestKind::Summon => rchamber_ui::os_integration::request_summon(),
         RequestKind::Focus => rchamber_ui::os_integration::request_wake(),
+        RequestKind::QuickChat => rchamber_ui::os_integration::request_quick_chat(),
+        RequestKind::Quake => rchamber_ui::os_integration::request_quake_toggle(),
     }
     write_response(&mut stream, &Response::ok())
 }
@@ -777,6 +782,20 @@ fn requests_for(token: &str, launch: &LaunchArgs) -> Vec<Request> {
             value: None,
         });
     }
+    if launch.quake {
+        requests.push(Request {
+            token: token.to_string(),
+            kind: RequestKind::Quake,
+            value: None,
+        });
+    }
+    if launch.quick_chat {
+        requests.push(Request {
+            token: token.to_string(),
+            kind: RequestKind::QuickChat,
+            value: None,
+        });
+    }
     if requests.is_empty() {
         requests.push(Request {
             token: token.to_string(),
@@ -933,6 +952,8 @@ mod tests {
         for (kind, value) in [
             (RequestKind::Summon, None),
             (RequestKind::Focus, None),
+            (RequestKind::QuickChat, None),
+            (RequestKind::Quake, None),
             (
                 RequestKind::Link,
                 Some("rchamber://extensions/install?path=/tmp/ext".to_string()),
@@ -1246,6 +1267,28 @@ mod tests {
             },
         );
         assert_eq!(summon[0].kind, RequestKind::Summon);
+
+        let quick = requests_for(
+            TOKEN_A,
+            &LaunchArgs {
+                quick_chat: true,
+                ..LaunchArgs::default()
+            },
+        );
+        assert_eq!(quick.len(), 1);
+        assert_eq!(quick[0].kind, RequestKind::QuickChat);
+        assert_eq!(quick[0].value, None);
+
+        let quake = requests_for(
+            TOKEN_A,
+            &LaunchArgs {
+                quake: true,
+                ..LaunchArgs::default()
+            },
+        );
+        assert_eq!(quake.len(), 1);
+        assert_eq!(quake[0].kind, RequestKind::Quake);
+        assert_eq!(quake[0].value, None);
     }
 
     #[test]

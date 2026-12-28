@@ -286,10 +286,15 @@ fn telemetry_section(ui: &mut Ui, p: &Palette, app: &RustChamber) {
         .show(ui, |ui| {
             let width = ui.available_width();
             let column = ((width - 8.0) / 2.0).max(0.0);
+            let cost_level = rchamber_app::usage::classify_cost(
+                cost,
+                app.settings.cost_warn_yellow,
+                app.settings.cost_warn_red,
+            );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 metric_cell(ui, p, "Context window", &context_value, column);
-                metric_cell(ui, p, "Session cost", &cost_value, column);
+                cost_metric_cell(ui, p, "Session cost", &cost_value, column, cost_level);
             });
             ui.add_space(8.0);
             let (track, _) = ui.allocate_exact_size(Vec2::new(width, 3.0), Sense::hover());
@@ -303,6 +308,60 @@ fn telemetry_section(ui: &mut Ui, p: &Palette, app: &RustChamber) {
                     .rect_filled(fill, CornerRadius::same(2), meter_color(fraction, p));
             }
         });
+}
+
+/// Session cost cell: when a threshold is crossed it shows an icon, a text
+/// label ("Cost warning" / "Cost high") and a colour, never colour alone.
+fn cost_metric_cell(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    value: &str,
+    width: f32,
+    level: rchamber_app::usage::CostLevel,
+) {
+    use rchamber_app::usage::CostLevel;
+    if level == CostLevel::Normal {
+        metric_cell(ui, p, label, value, width);
+        return;
+    }
+    let (color, bg) = match level {
+        CostLevel::Yellow => (p.warning_text, p.warning_soft),
+        CostLevel::Red | CostLevel::Normal => (p.error_text, p.error_soft),
+    };
+    ui.allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::Min), |ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        ui.add(
+            egui::Label::new(
+                RichText::new(label)
+                    .font(theme::font_mono(11.5))
+                    .color(p.fg_muted),
+            )
+            .truncate(),
+        );
+        ui.add_space(2.0);
+        egui::Frame::new()
+            .fill(bg)
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(4, 1))
+            .show(ui, |ui| {
+                ui.set_width((width - 8.0).max(0.0));
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+                    crate::icons::paint(ui, crate::icons::Icon::Warning, rect, color);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{value} · {}", level.label()))
+                                .font(theme::font_mono(11.5))
+                                .color(color),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
+    });
 }
 
 fn metric_cell(ui: &mut Ui, p: &Palette, label: &str, value: &str, width: f32) {

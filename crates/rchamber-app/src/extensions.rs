@@ -156,6 +156,10 @@ pub struct ExtensionHost {
     active_project: Option<String>,
     isolation: Isolation,
     worker_command: Option<PathBuf>,
+    /// Optional managed allowlist of extension ids; empty list allows none.
+    id_allowlist: Option<Vec<String>>,
+    /// Whether folder and archive (non-managed) extensions are permitted.
+    allow_local: bool,
 }
 
 impl ExtensionHost {
@@ -191,11 +195,47 @@ impl ExtensionHost {
             active_project: None,
             isolation,
             worker_command,
+            id_allowlist: None,
+            allow_local: true,
+        }
+    }
+
+    /// Applies managed extension restrictions. Disallowed extensions are
+    /// hidden from the catalog and never start workers.
+    pub fn apply_policy(&mut self, id_allowlist: Option<Vec<String>>, allow_local: bool) {
+        self.id_allowlist = id_allowlist;
+        self.allow_local = allow_local;
+        self.ensure_workers();
+    }
+
+    pub fn permitted(&self, extension: &InstalledExtension) -> bool {
+        if let Some(list) = &self.id_allowlist
+            && !list
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(extension.manifest.id.trim()))
+        {
+            return false;
+        }
+        self.allow_local || extension.source.is_managed()
+    }
+
+    pub fn extension_permitted(&self, id: &str) -> bool {
+        match self.registry.get(id) {
+            Some(extension) => self.permitted(extension),
+            None => self.id_allowlist.as_ref().is_none_or(|list| {
+                list.iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(id.trim()))
+            }),
         }
     }
 
     pub fn catalog(&self) -> Vec<InstalledExtension> {
-        self.registry.list().to_vec()
+        self.registry
+            .list()
+            .iter()
+            .filter(|extension| self.permitted(extension))
+            .cloned()
+            .collect()
     }
 
     pub fn root(&self) -> &Path {
@@ -203,7 +243,11 @@ impl ExtensionHost {
     }
 
     pub fn active(&self) -> Vec<InstalledExtension> {
-        self.registry.active().cloned().collect()
+        self.registry
+            .active()
+            .filter(|extension| self.permitted(extension))
+            .cloned()
+            .collect()
     }
 
     pub fn set_context(&mut self, context: HostContext) {
@@ -222,15 +266,16 @@ impl ExtensionHost {
     pub fn is_active(&self, id: &str) -> bool {
         self.registry
             .get(id)
-            .is_some_and(InstalledExtension::is_active)
+            .is_some_and(|extension| self.permitted(extension) && extension.is_active())
     }
 
     /// Project-aware capability check: global grants cover every project and
     /// project grants cover only the active project.
     pub fn capability(&self, id: &str, name: &str) -> bool {
-        self.registry
-            .get(id)
-            .is_some_and(|extension| extension.capability_in(name, self.active_project.as_deref()))
+        self.registry.get(id).is_some_and(|extension| {
+            self.permitted(extension)
+                && extension.capability_in(name, self.active_project.as_deref())
+        })
     }
 
     pub fn extension_name(&self, id: &str) -> String {
@@ -244,6 +289,7 @@ impl ExtensionHost {
         let active: HashMap<String, InstalledExtension> = self
             .registry
             .active()
+            .filter(|extension| self.permitted(extension))
             .map(|extension| (extension.manifest.id.clone(), extension.clone()))
             .collect();
         let stale: Vec<String> = self
@@ -404,14 +450,19 @@ impl ExtensionHost {
         if !self.pending_blocks.insert(key.clone()) {
             return true;
         }
-        let Some(extension) = self.registry.active().find(|extension| {
-            extension
-                .manifest
-                .contributes
-                .blocks
-                .iter()
-                .any(|block| block.name == name)
-        }) else {
+        let Some(extension) = self
+            .registry
+            .active()
+            .filter(|extension| self.permitted(extension))
+            .find(|extension| {
+                extension
+                    .manifest
+                    .contributes
+                    .blocks
+                    .iter()
+                    .any(|block| block.name == name)
+            })
+        else {
             self.pending_blocks.remove(&key);
             return false;
         };

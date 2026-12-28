@@ -25,6 +25,7 @@ use crate::surfaces;
 use crate::theme::{self, Palette};
 use crate::widgets;
 
+mod delimited;
 mod selection;
 pub use selection::*;
 
@@ -80,6 +81,10 @@ pub fn supported(path: &str) -> bool {
             | "ods"
             | "docx"
             | "pptx"
+            | "csv"
+            | "tsv"
+            | "tab"
+            | "psv"
     )
 }
 
@@ -100,6 +105,7 @@ pub fn show(ui: &mut Ui, p: &Palette, path: &str, local: &Path) -> ViewerOutput 
         "xlsx" | "xls" | "xlsb" | "ods" => workbook_view(ui, p, path, local, &mut output),
         "docx" => docx_view(ui, p, path, local, &mut output),
         "pptx" => pptx_view(ui, p, path, local, &mut output),
+        "csv" | "tsv" | "tab" | "psv" => delimited_view(ui, p, path, local, &mut output),
         _ => {
             error_view(
                 ui,
@@ -251,6 +257,7 @@ fn sqlite_view(
                 preview_cap: SQL_ROW_CAP,
                 row_offset: 0,
                 col_offset: 0,
+                note: None,
             };
             let content_hash = table_content_hash(&page.headers, &page.rows);
             selectable_data_table(
@@ -438,6 +445,7 @@ fn parquet_view(
         preview_cap: PARQUET_ROW_CAP,
         row_offset: 0,
         col_offset: 0,
+        note: None,
     };
     let content_hash = table_content_hash(&data.headers, &data.rows);
     selectable_data_table(
@@ -1152,6 +1160,7 @@ fn workbook_view(
                 preview_cap: OFFICE_ROW_CAP,
                 row_offset: page.row_offset,
                 col_offset: page.col_offset,
+                note: None,
             };
             let content_hash = table_content_hash(&page.headers, &page.rows);
             selectable_data_table(
@@ -1213,6 +1222,289 @@ fn workbook_page(path: &Path, sheet: &str) -> Result<TablePage, String> {
         row_offset,
         col_offset,
     })
+}
+
+#[derive(Clone, Default)]
+struct DelimitedViewState {
+    query: String,
+    sort: Option<(usize, bool)>,
+}
+
+fn delimited_view(
+    ui: &mut Ui,
+    p: &Palette,
+    path: &str,
+    local: &Path,
+    output: &mut ViewerOutput,
+) -> Option<Arc<ViewerSelection>> {
+    let stamp = file_stamp(local);
+    let ext = delimited::extension(path);
+    let id = Id::unique(("viewers-delimited", path, stamp));
+    let table = match load_cached(ui.ctx(), id, || delimited::load_delimited(local, &ext)) {
+        Loaded::Ready(table) => table,
+        Loaded::Failed(error) => {
+            error_view(ui, p, "Could not read delimited file", &error);
+            return None;
+        }
+    };
+    if table.headers.is_empty() {
+        viewer_header(ui, p, "Delimited text", "no rows");
+        empty_note(ui, p, "This file has no rows to show.");
+        return None;
+    }
+    let state_key = Id::unique(("viewers-delimited-state", path));
+    let mut state: DelimitedViewState = ui
+        .ctx()
+        .data(|data| data.get_temp::<DelimitedViewState>(state_key))
+        .unwrap_or_default();
+    if let Some((column, _)) = state.sort
+        && column >= table.headers.len()
+    {
+        state.sort = None;
+    }
+    let meta = format!(
+        "Delimited text · {} delimiter · {} rows × {} columns · drag cells, Shift+click extends",
+        table.delimiter.label(),
+        table.rows.len(),
+        table.headers.len()
+    );
+    viewer_header(ui, p, "Delimited text", &meta);
+    let mut notices: Vec<String> = Vec::new();
+    if table.truncated_bytes {
+        notices.push(format!(
+            "File is larger than {} MB; only the beginning is shown.",
+            delimited::DELIMITED_BYTE_CAP / (1024 * 1024)
+        ));
+    }
+    if table.truncated_rows {
+        notices.push(format!(
+            "Showing the first {} rows; the table preview is capped.",
+            delimited::DELIMITED_ROW_CAP
+        ));
+    }
+    if table.truncated_columns {
+        notices.push(format!(
+            "Showing the first {} columns; extra columns are hidden.",
+            delimited::DELIMITED_COL_CAP
+        ));
+    }
+    for notice in &notices {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(notice)
+                    .font(theme::font(11.5))
+                    .color(p.warning_text),
+            );
+        });
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(260.0_f32.min(ui.available_width()), 32.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                widgets::text_field(
+                    ui,
+                    &mut state.query,
+                    "Filter rows…",
+                    p,
+                    Id::unique(("viewers-delimited-filter", path)),
+                );
+            },
+        );
+        ui.add_space(8.0);
+        if (!state.query.trim().is_empty() || state.sort.is_some())
+            && widgets::chip(ui, "Clear view", None, false, p).clicked()
+        {
+            state.query.clear();
+            state.sort = None;
+        }
+        ui.label(
+            RichText::new(format!("{} × {}", table.rows.len(), table.headers.len()))
+                .font(theme::font_mono(10.5))
+                .color(p.fg_faint),
+        );
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new("Sort")
+                .font(theme::font_medium(11.5))
+                .color(p.fg_muted),
+        );
+        ScrollArea::horizontal()
+            .id_salt(("viewers-delimited-sort", path))
+            .max_height(30.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (index, header) in table.headers.iter().enumerate() {
+                        let active = state.sort.is_some_and(|(column, _)| column == index);
+                        let arrow = match state.sort {
+                            Some((column, true)) if column == index => " ↑",
+                            Some((column, false)) if column == index => " ↓",
+                            _ => "",
+                        };
+                        let label = format!("{header}{arrow}");
+                        if widgets::chip(ui, &label, None, active, p).clicked() {
+                            state.sort = match state.sort {
+                                Some((column, ascending)) if column == index => {
+                                    if ascending {
+                                        Some((index, false))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => Some((index, true)),
+                            };
+                        }
+                    }
+                });
+            });
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new("Column stats")
+                .font(theme::font_medium(11.5))
+                .color(p.fg_muted),
+        );
+        ui.label(
+            RichText::new("(over loaded rows)")
+                .font(theme::font(10.5))
+                .color(p.fg_faint),
+        );
+    });
+    ui.add_space(4.0);
+    let stats = delimited::column_stats(&table.headers, &table.rows);
+    ScrollArea::horizontal()
+        .id_salt(("viewers-delimited-stats", path))
+        .max_height(64.0)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for stat in &stats {
+                    egui::Frame::new()
+                        .fill(p.card)
+                        .stroke(Stroke::new(theme::HAIRLINE, p.border))
+                        .corner_radius(CornerRadius::same(theme::radius::SM))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    RichText::new(&stat.column)
+                                        .font(theme::font_medium(11.5))
+                                        .color(p.fg),
+                                );
+                                let detail = match &stat.numeric {
+                                    Some(numeric) => format!(
+                                        "numeric · count {} · min {} · max {} · distinct {}",
+                                        numeric.count,
+                                        delimited::format_stat_number(numeric.min),
+                                        delimited::format_stat_number(numeric.max),
+                                        numeric.distinct
+                                    ),
+                                    None => format!(
+                                        "text · non-empty {} · distinct {}",
+                                        stat.non_empty, stat.distinct
+                                    ),
+                                };
+                                ui.label(
+                                    RichText::new(detail)
+                                        .font(theme::font_mono(10.0))
+                                        .color(p.fg_muted),
+                                );
+                            });
+                        });
+                }
+            });
+        });
+    ui.add_space(8.0);
+    surfaces::hairline(ui, p);
+    let needle = state.query.trim().to_lowercase();
+    let mut visible: Vec<usize> = table
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            needle.is_empty() || row.iter().any(|cell| cell.to_lowercase().contains(&needle))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if let Some((column, ascending)) = state.sort {
+        visible.sort_by(|left, right| {
+            let left_cell = table.rows[*left]
+                .get(column)
+                .map(String::as_str)
+                .unwrap_or("");
+            let right_cell = table.rows[*right]
+                .get(column)
+                .map(String::as_str)
+                .unwrap_or("");
+            let order = match (
+                delimited::numeric_value(left_cell),
+                delimited::numeric_value(right_cell),
+            ) {
+                (Some(a), Some(b)) => a.total_cmp(&b),
+                _ => left_cell.to_lowercase().cmp(&right_cell.to_lowercase()),
+            };
+            if ascending { order } else { order.reverse() }
+        });
+    }
+    let rows: Vec<Vec<String>> = visible
+        .iter()
+        .map(|index| table.rows[*index].clone())
+        .collect();
+    if rows.is_empty() {
+        empty_note(ui, p, "No rows match the filter.");
+        return None;
+    }
+    let mut note_parts: Vec<String> = Vec::new();
+    if !needle.is_empty() {
+        let shown: String = state.query.trim().chars().take(40).collect();
+        note_parts.push(format!("filtered by \"{shown}\""));
+    }
+    if let Some((column, ascending)) = state.sort
+        && let Some(header) = table.headers.get(column)
+    {
+        note_parts.push(format!(
+            "sorted by {} {}",
+            header,
+            if ascending { "ascending" } else { "descending" }
+        ));
+    }
+    let note = (!note_parts.is_empty()).then(|| note_parts.join(", "));
+    let binding = TableMeta {
+        source: "csv",
+        path,
+        table: None,
+        sheet: None,
+        preview_cap: delimited::DELIMITED_ROW_CAP,
+        row_offset: 0,
+        col_offset: 0,
+        note: note.as_deref(),
+    };
+    let content_hash = table_content_hash(&table.headers, &rows);
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(state_key, state);
+    });
+    selectable_data_table(
+        ui,
+        p,
+        ("delimited-page", path, stamp, content_hash),
+        &table.headers,
+        &rows,
+        &binding,
+        None,
+        output,
+    )
 }
 
 fn docx_view(
@@ -2663,7 +2955,10 @@ mod tests {
         assert!(supported("book.xlsx"));
         assert!(supported("slides.pptx"));
         assert!(!supported("notes.md"));
-        assert!(!supported("data.csv"));
+        assert!(supported("data.csv"));
+        assert!(supported("data.tsv"));
+        assert!(supported("data.TAB"));
+        assert!(supported("data.psv"));
     }
 
     #[test]
@@ -3108,6 +3403,7 @@ mod tests {
             preview_cap: SQL_ROW_CAP,
             row_offset: 0,
             col_offset: 0,
+            note: None,
         };
         let selection = ViewerSelection::Table(build_table_selection(
             &meta,
@@ -3641,6 +3937,7 @@ mod tests {
             preview_cap: OFFICE_ROW_CAP,
             row_offset: page.row_offset,
             col_offset: page.col_offset,
+            note: None,
         };
         let selection = build_table_selection(
             &meta,

@@ -1,10 +1,11 @@
 //! Pure command-line parser for the RustChamber binary.
 
-use rchamber_ext::{parse_install_link, parse_session_link};
+use rchamber_ext::{parse_connect_link, parse_install_link, parse_session_link};
 
 pub const IMPORT_USAGE: &str = "usage: rchamber import <path> [--apply] [--replace] [--merge] [--include-drafts] [--copy-snippets] [--keep-missing] [--json]";
 pub const EXPORT_USAGE: &str = "usage: rchamber export <dir> [--json]";
 pub const AUDIT_USAGE: &str = "usage: rchamber audit <verify [--json] | path>";
+pub const CREDENTIAL_HELPER_USAGE: &str = "usage: rchamber credential-helper <get|store|erase>";
 
 pub const HELP: &str = "\
 RustChamber - native workspace for OpenCode agents
@@ -16,6 +17,7 @@ Usage:
   rchamber export <dir> [--json]
   rchamber audit verify [--json]
   rchamber audit path
+  rchamber credential-helper <get|store|erase>
   rchamber --version
   rchamber --help
 
@@ -23,6 +25,8 @@ Options:
   --open-session <id>   Open a session in the running window, or at launch
   --workspace <dir>     Start with this project folder
   --summon              Show and focus the running window
+  --quake               Drop the running window from the top of the display, or hide it again
+  --quick-chat          Open the compact Quick Chat window for the active session
   --new-instance        Start another window as a separate process
   -V, --version         Print the version
   -h, --help            Print this help
@@ -45,10 +49,16 @@ Audit options (no window is opened):
   path                  Print the audit log directory
   --json                Print the verify result as JSON on stdout
 
+Credential helper (no window is opened; repo-local opt-in only):
+  get | store | erase   Git credential-helper protocol for the GitHub token in the OS keychain
+
 Links:
   rchamber://session/<id>                      Open a session
   rchamber://extensions/install?path=<folder>  Review an extension folder
   rchamber://extensions/install?url=<https>    Review an extension archive
+  rchamber://connect?url=<https-url>[&label=<name>][&token=<secret>]
+                                               Review a server link (never auto-connects;
+                                               http is limited to loopback/private hosts)
 ";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -56,6 +66,8 @@ pub struct LaunchArgs {
     pub open_session: Option<String>,
     pub new_instance: bool,
     pub summon: bool,
+    pub quake: bool,
+    pub quick_chat: bool,
     pub workspace: Option<String>,
     pub links: Vec<String>,
 }
@@ -116,6 +128,7 @@ pub enum Command {
     Import(ImportArgs),
     Export(ExportArgs),
     Audit(AuditCommand),
+    CredentialHelper(String),
     Launch(LaunchArgs),
 }
 
@@ -128,6 +141,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "import" => return parse_import(&args[1..]),
             "export" => return parse_export(&args[1..]),
             "audit" => return parse_audit(&args[1..]),
+            "credential-helper" => return parse_credential_helper(&args[1..]),
             "ext" => {
                 if args.get(1).is_some_and(|arg| arg == "check") {
                     let Some(path) = args.get(2) else {
@@ -164,6 +178,14 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }
             if arg == "--summon" {
                 launch.summon = true;
+                continue;
+            }
+            if arg == "--quake" {
+                launch.quake = true;
+                continue;
+            }
+            if arg == "--quick-chat" {
+                launch.quick_chat = true;
                 continue;
             }
             if let Some(inline) = option_inline(arg, "--open-session") {
@@ -373,6 +395,28 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
     }
 }
 
+fn parse_credential_helper(args: &[String]) -> Result<Command, String> {
+    let Some(action) = args.first() else {
+        return Err(CREDENTIAL_HELPER_USAGE.to_string());
+    };
+    match action.as_str() {
+        "--help" | "-h" => Ok(Command::Help),
+        "--version" | "-V" => Ok(Command::Version),
+        "get" | "store" | "erase" => {
+            if args.len() > 1 {
+                return Err(format!(
+                    "Unknown argument \"{}\" for 'rchamber credential-helper'. {CREDENTIAL_HELPER_USAGE}",
+                    args[1]
+                ));
+            }
+            Ok(Command::CredentialHelper(action.clone()))
+        }
+        other => Err(format!(
+            "Unknown credential helper action \"{other}\". {CREDENTIAL_HELPER_USAGE}"
+        )),
+    }
+}
+
 /// Returns `Some(None)` for `--name`, `Some(Some(value))` for `--name=value`,
 /// and `None` when the argument is a different option.
 fn option_inline<'a>(arg: &'a str, name: &str) -> Option<Option<&'a str>> {
@@ -404,14 +448,22 @@ pub fn validate_session_id(value: &str) -> Result<String, String> {
     }
 }
 
-/// Deep links must be either an extension install link or a session link.
+/// Deep links must be a session link, an extension install link, or a
+/// connect link. Connect links may carry a token, so never echo the full link
+/// on error (it could contain a secret).
 pub fn validate_link(link: &str) -> Result<(), String> {
     if parse_install_link(link).is_some() || parse_session_link(link).is_some() {
-        Ok(())
-    } else {
-        Err(format!(
-            "Invalid link \"{link}\": expected rchamber://session/<id> or rchamber://extensions/install?path=<folder>|url=<https-url>."
-        ))
+        return Ok(());
+    }
+    match parse_connect_link(link) {
+        Ok(_) => Ok(()),
+        Err(error) if link.to_ascii_lowercase().starts_with("rchamber://connect") => Err(format!(
+            "Invalid connect link: {error}"
+        )),
+        Err(_) => Err(
+            "Invalid link: expected rchamber://session/<id>, rchamber://extensions/install?path=<folder>|url=<https-url>, or rchamber://connect?url=<https-url>[&label=<name>][&token=<secret>]."
+                .to_string(),
+        ),
     }
 }
 
@@ -480,6 +532,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_quake_and_quick_chat_flags() {
+        let parsed = launch(&["--quake", "--quick-chat"]);
+        assert!(parsed.quake);
+        assert!(parsed.quick_chat);
+        assert!(!parsed.summon);
+        assert!(parsed.links_with_session().is_empty());
+        let plain = launch(&[]);
+        assert!(!plain.quake);
+        assert!(!plain.quick_chat);
+    }
+
+    #[test]
     fn accepts_inline_option_values() {
         let parsed = launch(&["--open-session=ses_inline", "--workspace=/tmp/project"]);
         assert_eq!(parsed.open_session.as_deref(), Some("ses_inline"));
@@ -511,6 +575,24 @@ mod tests {
         assert!(parse_args(&["--open-session", "ses_../evil"]).is_err());
         assert!(parse_args(&["--open-session", "ses_has space"]).is_err());
         assert!(parse_args(&["--open-session", &format!("ses_{}", "a".repeat(130))]).is_err());
+    }
+
+    #[test]
+    fn accepts_connect_links_and_never_echoes_tokens_in_errors() {
+        let link = "rchamber://connect?url=https%3A%2F%2Fexample.com&label=Team&token=topsecret";
+        let parsed = launch(&[link]);
+        assert_eq!(parsed.links, vec![link.to_string()]);
+        assert!(
+            parse_args(&["rchamber://connect?url=http%3A%2F%2Fexample.com&token=topsecret"])
+                .is_err()
+        );
+        let error =
+            parse_args(&["rchamber://connect?url=http%3A%2F%2Fexample.com&token=topsecret"])
+                .unwrap_err();
+        assert!(!error.contains("topsecret"), "{error}");
+        let error =
+            parse_args(&["rchamber://connect?header=Authorization&token=topsecret"]).unwrap_err();
+        assert!(!error.contains("topsecret"), "{error}");
     }
 
     #[test]
@@ -665,5 +747,26 @@ mod tests {
         assert!(HELP.contains("rchamber export <dir>"));
         assert!(HELP.contains("--copy-snippets"));
         assert!(HELP.contains("--replace"));
+    }
+
+    #[test]
+    fn parses_credential_helper_actions() {
+        for action in ["get", "store", "erase"] {
+            assert_eq!(
+                parse_args(&["credential-helper", action]),
+                Ok(Command::CredentialHelper(action.to_string()))
+            );
+        }
+        assert_eq!(
+            parse_args(&["credential-helper", "--help"]),
+            Ok(Command::Help)
+        );
+        assert_eq!(
+            parse_args(&["credential-helper"]),
+            Err(CREDENTIAL_HELPER_USAGE.to_string())
+        );
+        assert!(parse_args(&["credential-helper", "bogus"]).is_err());
+        assert!(parse_args(&["credential-helper", "get", "extra"]).is_err());
+        assert!(HELP.contains("rchamber credential-helper <get|store|erase>"));
     }
 }

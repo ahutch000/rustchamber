@@ -73,6 +73,8 @@ pub enum Icon {
     CheckCheck,
     ChevronUp,
     Server,
+    Mic,
+    Volume,
 }
 
 impl Icon {
@@ -146,6 +148,8 @@ impl Icon {
             Icon::CheckCheck => "All done",
             Icon::ChevronUp => "Collapse",
             Icon::Server => "Server",
+            Icon::Mic => "Microphone",
+            Icon::Volume => "Read aloud",
         }
     }
 
@@ -218,6 +222,8 @@ impl Icon {
             Icon::CheckCheck => "bytes://rust-ui/check-check.svg",
             Icon::ChevronUp => "bytes://rust-ui/chevron-up.svg",
             Icon::Server => "bytes://rust-ui/server.svg",
+            Icon::Mic => "bytes://rust-ui/mic.svg",
+            Icon::Volume => "bytes://rust-ui/volume.svg",
         }
     }
 
@@ -290,6 +296,8 @@ impl Icon {
             Icon::CheckCheck => data::CHECKCHECK,
             Icon::ChevronUp => data::CHEVRONUP,
             Icon::Server => data::SERVER,
+            Icon::Mic => data::MIC,
+            Icon::Volume => data::VOLUME,
         }
     }
 }
@@ -311,6 +319,8 @@ pub fn extension_icon(name: Option<&str>) -> Icon {
         "server" | "database" => Icon::Server,
         "clock" | "timer" | "schedule" => Icon::Clock,
         "calendar" => Icon::CalendarClock,
+        "mic" | "microphone" | "voice" | "dictate" => Icon::Mic,
+        "volume" | "volume-2" | "speaker" | "read-aloud" => Icon::Volume,
         _ => Icon::Puzzle,
     }
 }

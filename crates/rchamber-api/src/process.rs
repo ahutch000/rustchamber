@@ -481,7 +481,10 @@ fn select_candidate(
     fallback
 }
 
-fn opencode_major(binary: &Path) -> Option<u64> {
+/// The full version text reported by `opencode --version`, trimmed to its first
+/// non-empty line. Returns `None` when the file cannot be executed or exits
+/// unsuccessfully.
+pub fn opencode_version(binary: &Path) -> Option<String> {
     let mut command = std::process::Command::new(binary);
     command
         .arg("--version")
@@ -497,10 +500,96 @@ fn opencode_major(binary: &Path) -> Option<u64> {
         return None;
     }
     let text = String::from_utf8(output.stdout).ok()?;
-    version_major(&text)
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(line.to_string())
 }
 
-fn version_major(text: &str) -> Option<u64> {
+fn opencode_major(binary: &Path) -> Option<u64> {
+    opencode_version(binary).and_then(|text| version_major(&text))
+}
+
+/// Why a user-picked OpenCode binary was rejected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BinaryError {
+    Missing,
+    NotExecutable,
+    VersionUnreadable,
+    WrongMajor { version: String, major: u64 },
+}
+
+impl std::fmt::Display for BinaryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => write!(formatter, "that file does not exist"),
+            Self::NotExecutable => write!(formatter, "that file is not an executable program"),
+            Self::VersionUnreadable => {
+                write!(formatter, "that file did not report an OpenCode version")
+            }
+            Self::WrongMajor { version, major } => write!(
+                formatter,
+                "that file reports OpenCode {version} ({major}.x); OpenCode 2.x is required"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BinaryError {}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                matches!(
+                    extension.to_ascii_lowercase().as_str(),
+                    "exe" | "cmd" | "bat" | "com"
+                )
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
+
+/// Validates a user-chosen OpenCode binary path: it must exist, be executable,
+/// and report major version 2 from `--version`.
+pub fn validate_opencode_binary(path: &Path) -> Result<String, BinaryError> {
+    validate_opencode_binary_with(path, opencode_version)
+}
+
+fn validate_opencode_binary_with(
+    path: &Path,
+    probe: impl Fn(&Path) -> Option<String>,
+) -> Result<String, BinaryError> {
+    if !path.exists() {
+        return Err(BinaryError::Missing);
+    }
+    if !is_executable_file(path) {
+        return Err(BinaryError::NotExecutable);
+    }
+    let Some(version) = probe(path) else {
+        return Err(BinaryError::VersionUnreadable);
+    };
+    match version_major(&version) {
+        Some(2) => Ok(version),
+        Some(major) => Err(BinaryError::WrongMajor { version, major }),
+        None => Err(BinaryError::VersionUnreadable),
+    }
+}
+
+pub fn version_major(text: &str) -> Option<u64> {
     text.split(|character: char| !character.is_ascii_digit())
         .find(|part| !part.is_empty())
         .and_then(|part| part.parse().ok())
@@ -517,8 +606,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        collect_candidates, dedup_key, resolve_cmd_shim, resolve_home_dir, select_candidate,
-        version_major,
+        BinaryError, collect_candidates, dedup_key, resolve_cmd_shim, resolve_home_dir,
+        select_candidate, validate_opencode_binary, validate_opencode_binary_with, version_major,
     };
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -767,6 +856,57 @@ mod tests {
                 PathBuf::from("/usr/local/bin/opencode"),
                 PathBuf::from("/usr/bin/opencode"),
             ]
+        );
+    }
+
+    #[test]
+    fn validates_custom_binary_paths_and_versions() {
+        let dir = TempDir::new("binary-validation");
+        let missing = dir.path().join("missing-opencode");
+        assert_eq!(
+            validate_opencode_binary(&missing),
+            Err(BinaryError::Missing)
+        );
+
+        // Existing but not an executable program (the extension is rejected on
+        // Windows; the missing permission bit is rejected on Unix).
+        let not_executable = dir.path().join("opencode.txt");
+        write_file(&not_executable, "not a program");
+        assert_eq!(
+            validate_opencode_binary_with(&not_executable, |_| Some("2.0.1".into())),
+            Err(BinaryError::NotExecutable)
+        );
+
+        let candidate = if cfg!(windows) {
+            dir.path().join("opencode.exe")
+        } else {
+            dir.path().join("opencode")
+        };
+        write_file(&candidate, "placeholder");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(
+            validate_opencode_binary_with(&candidate, |_| Some("opencode v2.2.5".into())),
+            Ok("opencode v2.2.5".into())
+        );
+        assert_eq!(
+            validate_opencode_binary_with(&candidate, |_| Some("1.18.31".into())),
+            Err(BinaryError::WrongMajor {
+                version: "1.18.31".into(),
+                major: 1
+            })
+        );
+        assert_eq!(
+            validate_opencode_binary_with(&candidate, |_| Some("unknown version".into())),
+            Err(BinaryError::VersionUnreadable)
+        );
+        assert_eq!(
+            validate_opencode_binary_with(&candidate, |_| None),
+            Err(BinaryError::VersionUnreadable)
         );
     }
 

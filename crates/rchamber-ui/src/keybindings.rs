@@ -119,10 +119,20 @@ pub enum Command {
     SurfaceChanges,
     PermissionApprove,
     PermissionDeny,
+    PendingNext,
+    PendingPrevious,
+    CycleModelForward,
+    CycleModelBackward,
+    Timeline,
+    Overview,
+    ReplayTour,
+    QuickChat,
+    Dictation,
+    StopSpeaking,
 }
 
 impl Command {
-    pub const ALL: [Command; 20] = [
+    pub const ALL: [Command; 30] = [
         Command::NewSession,
         Command::Palette,
         Command::Settings,
@@ -143,6 +153,16 @@ impl Command {
         Command::SurfaceChanges,
         Command::PermissionApprove,
         Command::PermissionDeny,
+        Command::PendingNext,
+        Command::PendingPrevious,
+        Command::CycleModelForward,
+        Command::CycleModelBackward,
+        Command::Timeline,
+        Command::Overview,
+        Command::ReplayTour,
+        Command::QuickChat,
+        Command::Dictation,
+        Command::StopSpeaking,
     ];
 
     pub fn id(self) -> &'static str {
@@ -167,6 +187,16 @@ impl Command {
             Command::SurfaceChanges => "surface-changes",
             Command::PermissionApprove => "permission-approve",
             Command::PermissionDeny => "permission-deny",
+            Command::PendingNext => "pending-next",
+            Command::PendingPrevious => "pending-previous",
+            Command::CycleModelForward => "cycle-model-forward",
+            Command::CycleModelBackward => "cycle-model-backward",
+            Command::Timeline => "timeline",
+            Command::Overview => "overview",
+            Command::ReplayTour => "replay-tour",
+            Command::QuickChat => "quick-chat",
+            Command::Dictation => "dictation",
+            Command::StopSpeaking => "stop-speaking",
         }
     }
 
@@ -196,6 +226,16 @@ impl Command {
             Command::SurfaceChanges => "Go to changes",
             Command::PermissionApprove => "Approve pending permission",
             Command::PermissionDeny => "Deny pending permission",
+            Command::PendingNext => "Next pending request",
+            Command::PendingPrevious => "Previous pending request",
+            Command::CycleModelForward => "Cycle favourite model forward",
+            Command::CycleModelBackward => "Cycle favourite model backward",
+            Command::Timeline => "Open message timeline",
+            Command::Overview => "Open overview",
+            Command::ReplayTour => "Replay tour",
+            Command::QuickChat => "Open Quick Chat",
+            Command::Dictation => "Start or stop dictation",
+            Command::StopSpeaking => "Stop reading aloud",
         }
     }
 
@@ -206,7 +246,10 @@ impl Command {
             | Command::PreviousSession
             | Command::NextSession
             | Command::PermissionApprove
-            | Command::PermissionDeny => Scope::Session,
+            | Command::PermissionDeny
+            | Command::PendingNext
+            | Command::PendingPrevious
+            | Command::Timeline => Scope::Session,
             Command::Terminal => Scope::Terminal,
             Command::QuickFiles => Scope::Files,
             Command::QuickBranches => Scope::Git,
@@ -223,6 +266,9 @@ impl Command {
                 | Command::QuickFiles
                 | Command::QuickBranches
                 | Command::QuickActions
+                | Command::QuickChat
+                | Command::Dictation
+                | Command::StopSpeaking
         )
     }
 
@@ -251,6 +297,18 @@ impl Command {
             Command::SurfaceChanges => chord(Key::Num5, true, false, true, false),
             Command::PermissionApprove => chord(Key::Enter, true, false, true, false),
             Command::PermissionDeny => chord(Key::Backspace, true, false, true, false),
+            Command::PendingNext => chord(Key::Period, true, false, true, false),
+            Command::PendingPrevious => chord(Key::Comma, true, false, true, false),
+            Command::CycleModelForward => chord(Key::Period, true, false, false, true),
+            Command::CycleModelBackward => chord(Key::Comma, true, false, false, true),
+            Command::Timeline => chord(Key::L, true, false, true, false),
+            Command::QuickChat => chord(Key::Q, true, false, true, false),
+            Command::Dictation => chord(Key::D, true, false, true, false),
+            // Overview, replay and stop-speaking are available from the palette;
+            // the commands exist so users can bind optional chords themselves.
+            Command::Overview | Command::ReplayTour | Command::StopSpeaking => {
+                Binding { chords: Vec::new() }
+            }
         }
     }
 }
@@ -768,6 +826,10 @@ impl Keymap {
         binding: &Binding,
     ) -> Vec<Conflict> {
         let mut conflicts = Vec::new();
+        if binding.chords.is_empty() {
+            // Unbound commands never collide with each other.
+            return conflicts;
+        }
         for other in Command::ALL {
             if other == command {
                 continue;
@@ -1366,7 +1428,19 @@ mod tests {
             Key::ArrowLeft
         );
         for command in Command::ALL {
-            assert!(Binding::parse(&command.default_binding().text()).is_some());
+            let binding = command.default_binding();
+            if matches!(
+                command,
+                Command::ReplayTour | Command::Overview | Command::StopSpeaking
+            ) {
+                assert!(
+                    binding.chords.is_empty(),
+                    "{} is unbound by default",
+                    command.id()
+                );
+                continue;
+            }
+            assert!(Binding::parse(&binding.text()).is_some());
         }
     }
 
