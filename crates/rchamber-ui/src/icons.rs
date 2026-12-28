@@ -75,6 +75,19 @@ pub enum Icon {
     Server,
     Mic,
     Volume,
+    Brain,
+    ProviderOpenCode,
+    ProviderOpenAI,
+    ProviderAnthropic,
+    ProviderGemini,
+    ProviderDeepSeek,
+    ProviderXAI,
+    ProviderMistral,
+    ProviderGroq,
+    ProviderOpenRouter,
+    ProviderGitHub,
+    ProviderBedrock,
+    ProviderAzure,
 }
 
 impl Icon {
@@ -150,6 +163,19 @@ impl Icon {
             Icon::Server => "Server",
             Icon::Mic => "Microphone",
             Icon::Volume => "Read aloud",
+            Icon::Brain => "Reasoning effort",
+            Icon::ProviderOpenCode => "OpenCode",
+            Icon::ProviderOpenAI => "OpenAI",
+            Icon::ProviderAnthropic => "Anthropic",
+            Icon::ProviderGemini => "Google Gemini",
+            Icon::ProviderDeepSeek => "DeepSeek",
+            Icon::ProviderXAI => "xAI",
+            Icon::ProviderMistral => "Mistral",
+            Icon::ProviderGroq => "Groq",
+            Icon::ProviderOpenRouter => "OpenRouter",
+            Icon::ProviderGitHub => "GitHub",
+            Icon::ProviderBedrock => "Amazon Bedrock",
+            Icon::ProviderAzure => "Azure",
         }
     }
 
@@ -224,6 +250,19 @@ impl Icon {
             Icon::Server => "bytes://rust-ui/server.svg",
             Icon::Mic => "bytes://rust-ui/mic.svg",
             Icon::Volume => "bytes://rust-ui/volume.svg",
+            Icon::Brain => "bytes://rust-ui/brain.svg",
+            Icon::ProviderOpenCode => "bytes://rust-ui/provider-opencode.svg",
+            Icon::ProviderOpenAI => "bytes://rust-ui/provider-openai.svg",
+            Icon::ProviderAnthropic => "bytes://rust-ui/provider-anthropic.svg",
+            Icon::ProviderGemini => "bytes://rust-ui/provider-gemini.svg",
+            Icon::ProviderDeepSeek => "bytes://rust-ui/provider-deepseek.svg",
+            Icon::ProviderXAI => "bytes://rust-ui/provider-xai.svg",
+            Icon::ProviderMistral => "bytes://rust-ui/provider-mistral.svg",
+            Icon::ProviderGroq => "bytes://rust-ui/provider-groq.svg",
+            Icon::ProviderOpenRouter => "bytes://rust-ui/provider-openrouter.svg",
+            Icon::ProviderGitHub => "bytes://rust-ui/provider-github.svg",
+            Icon::ProviderBedrock => "bytes://rust-ui/provider-bedrock.svg",
+            Icon::ProviderAzure => "bytes://rust-ui/provider-azure.svg",
         }
     }
 
@@ -298,7 +337,44 @@ impl Icon {
             Icon::Server => data::SERVER,
             Icon::Mic => data::MIC,
             Icon::Volume => data::VOLUME,
+            Icon::Brain => data::BRAIN,
+            Icon::ProviderOpenCode => data::PROVIDER_OPENCODE,
+            Icon::ProviderOpenAI => data::PROVIDER_OPENAI,
+            Icon::ProviderAnthropic => data::PROVIDER_ANTHROPIC,
+            Icon::ProviderGemini => data::PROVIDER_GEMINI,
+            Icon::ProviderDeepSeek => data::PROVIDER_DEEPSEEK,
+            Icon::ProviderXAI => data::PROVIDER_XAI,
+            Icon::ProviderMistral => data::PROVIDER_MISTRAL,
+            Icon::ProviderGroq => data::PROVIDER_GROQ,
+            Icon::ProviderOpenRouter => data::PROVIDER_OPENROUTER,
+            Icon::ProviderGitHub => data::PROVIDER_GITHUB,
+            Icon::ProviderBedrock => data::PROVIDER_BEDROCK,
+            Icon::ProviderAzure => data::PROVIDER_AZURE,
         }
+    }
+}
+
+/// Brand glyph for a model provider, when we ship one. Unknown providers fall
+/// back to the coloured initial badge.
+pub fn provider_icon(provider_id: &str) -> Option<Icon> {
+    match provider_id.trim().to_ascii_lowercase().as_str() {
+        "opencode" | "opencode-go" | "opencode-zen" | "opencode-api" => {
+            Some(Icon::ProviderOpenCode)
+        }
+        "openai" | "openai-compatible" | "codex" => Some(Icon::ProviderOpenAI),
+        "anthropic" | "claude" => Some(Icon::ProviderAnthropic),
+        "google" | "google-vertex" | "google-vertex-anthropic" | "gemini" => {
+            Some(Icon::ProviderGemini)
+        }
+        "deepseek" => Some(Icon::ProviderDeepSeek),
+        "xai" | "x.ai" | "grok" => Some(Icon::ProviderXAI),
+        "mistral" | "mistralai" => Some(Icon::ProviderMistral),
+        "groq" => Some(Icon::ProviderGroq),
+        "openrouter" => Some(Icon::ProviderOpenRouter),
+        "github" | "github-copilot" | "githubcopilot" => Some(Icon::ProviderGitHub),
+        "amazon-bedrock" | "amazonwebservices" | "aws" | "bedrock" => Some(Icon::ProviderBedrock),
+        "azure" | "microsoft-azure" | "microsoftazure" | "azure-ai" => Some(Icon::ProviderAzure),
+        _ => None,
     }
 }
 
@@ -337,4 +413,22 @@ pub fn paint(ui: &Ui, icon: Icon, rect: egui::Rect, color: Color32) {
     egui::Image::from_bytes(icon.uri(), icon.svg().as_bytes())
         .tint(color)
         .paint_at(ui, rect);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_icons_cover_the_built_in_providers() {
+        assert_eq!(provider_icon("opencode-go"), Some(Icon::ProviderOpenCode));
+        assert_eq!(provider_icon("OpenCode"), Some(Icon::ProviderOpenCode));
+        assert_eq!(provider_icon("anthropic"), Some(Icon::ProviderAnthropic));
+        assert_eq!(provider_icon("claude"), Some(Icon::ProviderAnthropic));
+        assert_eq!(provider_icon("deepseek"), Some(Icon::ProviderDeepSeek));
+        assert_eq!(provider_icon("xai"), Some(Icon::ProviderXAI));
+        assert_eq!(provider_icon("grok"), Some(Icon::ProviderXAI));
+        assert_eq!(provider_icon("gemini"), Some(Icon::ProviderGemini));
+        assert_eq!(provider_icon("my-custom-provider"), None);
+    }
 }

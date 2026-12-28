@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rchamber_api::ProbeStatus;
 use rchamber_api::PromptFile;
-use rchamber_api::models::{Message, Model, Part, Provider, Session};
+use rchamber_api::models::{Agent, Message, Model, Part, Provider, Session};
 use rchamber_api::process::LaunchOptions;
 use rchamber_api::{ApiError, Client, RawEvent, ServerHandle};
 use serde_json::{Map, Value};
@@ -1318,11 +1318,6 @@ impl Inner {
             return;
         };
         tracing::debug!("bootstrapping OpenCode client");
-        let agents = with_retry(|| {
-            let client = client.clone();
-            async move { client.agents().await }
-        })
-        .await;
         let commands = with_retry(|| {
             let client = client.clone();
             async move { client.commands().await }
@@ -1344,10 +1339,6 @@ impl Inner {
         })
         .await;
         self.load_catalog(&client).await;
-        match agents {
-            Ok(agents) => self.emit(BackendEvent::Agents(agents)),
-            Err(err) => self.error("Could not load agents", err),
-        }
         match commands {
             Ok(commands) => self.emit(BackendEvent::Commands(commands)),
             Err(err) => self.error("Could not load commands", err),
@@ -6645,7 +6636,10 @@ impl Inner {
     }
 
     async fn event(&mut self, raw: RawEvent) {
-        if matches!(raw.kind.as_str(), "provider.updated" | "model.updated") {
+        if matches!(
+            raw.kind.as_str(),
+            "provider.updated" | "model.updated" | "agent.updated"
+        ) {
             if !self.pending_catalog {
                 self.pending_catalog = true;
                 self.arm_flush();
@@ -6935,10 +6929,11 @@ impl Inner {
     async fn load_catalog(&mut self, client: &Client) {
         let deadline = Instant::now() + CATALOG_SETTLE_TIMEOUT;
         loop {
-            let (models, providers) = fetch_catalog(client).await;
+            let (models, providers, agents) = fetch_catalog(client).await;
             let has_models = matches!(&models, Ok(list) if !list.is_empty());
             let has_providers = matches!(&providers, Ok(list) if !list.is_empty());
-            if (has_models && has_providers) || Instant::now() >= deadline {
+            let has_agents = matches!(&agents, Ok(list) if !list.is_empty());
+            if (has_models && has_providers && has_agents) || Instant::now() >= deadline {
                 match models {
                     Ok(models) => {
                         self.models = models.clone();
@@ -6950,18 +6945,23 @@ impl Inner {
                     Ok(providers) => self.emit(BackendEvent::Providers(providers)),
                     Err(err) => self.error("Could not load providers", err),
                 }
+                match agents {
+                    Ok(agents) => self.emit(BackendEvent::Agents(agents)),
+                    Err(err) => self.error("Could not load agents", err),
+                }
                 return;
             }
-            // OpenCode 2 boots its per-directory provider registry lazily. The
-            // first catalog requests for a directory can come back empty before
-            // the registry finishes loading, so poll until it reports providers
-            // instead of leaving the composer without models.
+            // OpenCode 2 boots its per-directory provider and agent registries
+            // lazily. The first catalog requests for a directory can come back
+            // empty before the registry finishes loading, so poll until it
+            // reports models, providers, and agents instead of leaving the
+            // composer without models or the agent picker without Build/Plan.
             tokio::time::sleep(CATALOG_POLL_INTERVAL).await;
         }
     }
 
     async fn refresh_catalog(&mut self, client: &Client) {
-        let (models, providers) = fetch_catalog(client).await;
+        let (models, providers, agents) = fetch_catalog(client).await;
         match models {
             Ok(models) => {
                 self.models = models.clone();
@@ -6972,6 +6972,10 @@ impl Inner {
         match providers {
             Ok(providers) => self.emit(BackendEvent::Providers(providers)),
             Err(err) => self.error("Could not load providers", err),
+        }
+        match agents {
+            Ok(agents) => self.emit(BackendEvent::Agents(agents)),
+            Err(err) => self.error("Could not load agents", err),
         }
     }
 
@@ -8109,18 +8113,22 @@ async fn fetch_catalog(
 ) -> (
     Result<Vec<Model>, ApiError>,
     Result<Vec<Provider>, ApiError>,
+    Result<Vec<Agent>, ApiError>,
 ) {
     let models = with_retry(|| {
         let client = client.clone();
         async move { client.models().await }
-    })
-    .await;
+    });
     let providers = with_retry(|| {
         let client = client.clone();
         async move { client.providers().await }
-    })
-    .await;
-    (models, providers)
+    });
+    let agents = with_retry(|| {
+        let client = client.clone();
+        async move { client.agents().await }
+    });
+    let (models, providers, agents) = tokio::join!(models, providers, agents);
+    (models, providers, agents)
 }
 
 async fn with_retry<T, F, Fut>(mut call: F) -> Result<T, ApiError>

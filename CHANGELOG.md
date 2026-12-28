@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.1 - 2026-12-28
+
+- **Provider icons:** the composer model button, model picker, chat status pill, and
+  Settings → Providers now draw bundled brand marks for OpenCode/OpenCode Go, OpenAI,
+  Anthropic/Claude, Gemini, DeepSeek, xAI/Grok, Mistral, Groq, OpenRouter, GitHub Copilot,
+  Amazon Bedrock, and Azure. Unknown providers keep the coloured initial badge, and
+  OpenCode Go uses the OpenCode accent colour.
+- **Reasoning effort:** the composer effort control now uses a brain icon instead of the
+  sparkles glyph shared with the session goal action.
+- **Build and Plan agents:** agents load with the lazily settled OpenCode catalog and
+  refresh when `agent.updated` arrives, so the agent picker reliably lists Build and Plan
+  instead of falling back to an empty menu.
+
 ## 0.5.0 - 2026-12-27
 
 - **First run:** a fresh profile opens a skippable onboarding sheet over Home. Welcome offers

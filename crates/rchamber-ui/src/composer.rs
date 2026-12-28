@@ -2699,6 +2699,9 @@ fn agent_control(
 ) {
     let agent = current_agent(app);
     let agent_label = agent_label(app);
+    if std::env::var_os("RCHAMBER_DEBUG_AGENT").is_some() {
+        app.ui.agent_menu = true;
+    }
     let response = icon_label_button(
         ui,
         Icon::Bot,
@@ -2839,6 +2842,10 @@ fn model_button(
 
 fn paint_provider_badge(ui: &Ui, center: Pos2, provider: &str, tint: Color32, p: &Palette) {
     let rect = Rect::from_center_size(center, Vec2::splat(14.0));
+    if let Some(icon) = icons::provider_icon(provider) {
+        icons::paint(ui, icon, rect, tint);
+        return;
+    }
     ui.painter().rect_filled(
         rect,
         CornerRadius::same(4),
@@ -2914,6 +2921,59 @@ fn display_effort(variant: Option<&str>) -> String {
             }
         }
     }
+}
+
+fn thinking_control(
+    ui: &mut Ui,
+    app: &mut RustChamber,
+    p: &Palette,
+    home: bool,
+    actions: &mut Vec<Action>,
+    max_width: f32,
+    text_id: Id,
+) {
+    let model = current_model(app);
+    let Some(entry) = model
+        .as_ref()
+        .and_then(|reference| app.model.model_for(reference))
+    else {
+        return;
+    };
+    let variants: Vec<String> = entry
+        .variants
+        .iter()
+        .map(|variant| variant.id.clone())
+        .collect();
+    if variants.is_empty() {
+        return;
+    }
+    let current = model
+        .as_ref()
+        .and_then(|reference| reference.variant.clone());
+    let active = current
+        .as_deref()
+        .is_some_and(|value| !value.is_empty() && value != "default");
+    let tint = if active { p.primary_text } else { p.fg_muted };
+    let trigger = icon_label_button(
+        ui,
+        Icon::Brain,
+        &display_effort(current.as_deref()),
+        tint,
+        tint,
+        p,
+        max_width,
+    );
+    thinking_menu(
+        ui,
+        app,
+        p,
+        &trigger,
+        &variants,
+        current.as_deref(),
+        home,
+        actions,
+        text_id,
+    );
 }
 
 fn favorite_key(provider: &str, id: &str) -> String {
@@ -3316,59 +3376,6 @@ fn select_model(app: &mut RustChamber, reference: ModelRef, home: bool, actions:
             model: reference,
         });
     }
-}
-
-fn thinking_control(
-    ui: &mut Ui,
-    app: &mut RustChamber,
-    p: &Palette,
-    home: bool,
-    actions: &mut Vec<Action>,
-    max_width: f32,
-    text_id: Id,
-) {
-    let model = current_model(app);
-    let Some(entry) = model
-        .as_ref()
-        .and_then(|reference| app.model.model_for(reference))
-    else {
-        return;
-    };
-    let variants: Vec<String> = entry
-        .variants
-        .iter()
-        .map(|variant| variant.id.clone())
-        .collect();
-    if variants.is_empty() {
-        return;
-    }
-    let current = model
-        .as_ref()
-        .and_then(|reference| reference.variant.clone());
-    let active = current
-        .as_deref()
-        .is_some_and(|value| !value.is_empty() && value != "default");
-    let tint = if active { p.primary_text } else { p.fg_muted };
-    let trigger = icon_label_button(
-        ui,
-        Icon::Spark,
-        &display_effort(current.as_deref()),
-        tint,
-        tint,
-        p,
-        max_width,
-    );
-    thinking_menu(
-        ui,
-        app,
-        p,
-        &trigger,
-        &variants,
-        current.as_deref(),
-        home,
-        actions,
-        text_id,
-    );
 }
 
 fn thinking_menu_width(ui: &Ui, variants: &[String]) -> f32 {
