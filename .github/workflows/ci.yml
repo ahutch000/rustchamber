@@ -25,9 +25,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # macOS hosts the full compile + clippy + test suite so the build matrix can
+  # stay Linux/Windows and the workflow only uses one scarce macOS runner.
   check:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: macos-15-intel
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -35,15 +37,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: check-linux
+          shared-key: check-macos
           add-rust-environment-hash-key: false
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
-            libxkbcommon-x11-dev libdbus-1-dev libxcb-render0-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev \
-            libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -52,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15-intel, windows-2025]
+        os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
