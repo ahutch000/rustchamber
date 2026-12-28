@@ -2620,14 +2620,23 @@ fn provider_card(
     );
     ui.painter()
         .rect_filled(icon_rect, CornerRadius::same(10), p.tile_inset());
-    let initial = provider_initial(provider);
-    ui.painter().text(
-        icon_rect.center(),
-        Align2::CENTER_CENTER,
-        initial,
-        theme::font_semibold(16.0),
-        p.fg_muted,
-    );
+    if let Some(icon) = icons::provider_icon(&provider.id) {
+        icons::paint(
+            ui,
+            icon,
+            Rect::from_center_size(icon_rect.center(), Vec2::splat(22.0)),
+            p.fg_muted,
+        );
+    } else {
+        let initial = provider_initial(provider);
+        ui.painter().text(
+            icon_rect.center(),
+            Align2::CENTER_CENTER,
+            initial,
+            theme::font_semibold(16.0),
+            p.fg_muted,
+        );
+    }
     let title_rect = Rect::from_min_max(
         Pos2::new(rect.left() + CARD_PADDING, rect.top() + CARD_PADDING + 52.0),
         Pos2::new(
@@ -2913,14 +2922,23 @@ fn provider_detail(
         {
             back = true;
         }
-        let (initial_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-        ui.painter().text(
-            initial_rect.center(),
-            Align2::CENTER_CENTER,
-            provider_initial(provider),
-            theme::font_semibold(12.0),
-            p.fg_muted,
-        );
+        let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+        if let Some(icon) = icons::provider_icon(&provider.id) {
+            icons::paint(
+                ui,
+                icon,
+                Rect::from_center_size(mark_rect.center(), Vec2::splat(16.0)),
+                p.fg_muted,
+            );
+        } else {
+            ui.painter().text(
+                mark_rect.center(),
+                Align2::CENTER_CENTER,
+                provider_initial(provider),
+                theme::font_semibold(12.0),
+                p.fg_muted,
+            );
+        }
         ui.label(
             RichText::new(provider_name(provider))
                 .font(theme::font_semibold(theme::TEXT_PAGE_TITLE))

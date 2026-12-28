@@ -4288,13 +4288,22 @@ fn status_chip(
                         .map(|provider| provider_color(provider, p))
                         .unwrap_or(p.tool_icon);
                     ui.painter().circle_filled(center, STATUS_MARK * 0.5, color);
-                    ui.painter().text(
-                        center,
-                        Align2::CENTER_CENTER,
-                        &mark.initial,
-                        theme::font_semibold(STATUS_MARK_INITIAL),
-                        mark_ink(color),
-                    );
+                    if let Some(icon) = mark.provider_id.as_deref().and_then(icons::provider_icon) {
+                        icons::paint(
+                            ui,
+                            icon,
+                            Rect::from_center_size(center, Vec2::splat(STATUS_MARK * 0.62)),
+                            mark_ink(color),
+                        );
+                    } else {
+                        ui.painter().text(
+                            center,
+                            Align2::CENTER_CENTER,
+                            &mark.initial,
+                            theme::font_semibold(STATUS_MARK_INITIAL),
+                            mark_ink(color),
+                        );
+                    }
                     ui.painter().galley(
                         Pos2::new(
                             rect.left() + STATUS_PAD_START + STATUS_MARK + STATUS_GAP,
@@ -4379,7 +4388,7 @@ pub(crate) fn provider_color(provider_id: &str, p: &Palette) -> Color32 {
                 Color32::from_rgb(0x1F, 0x1F, 0x1F)
             }
         }
-        "opencode" => p.primary,
+        "opencode" | "opencode-go" => p.primary,
         _ => {
             let accents = [p.purple, p.blue, p.green, p.coral, p.primary];
             let index = provider_id

@@ -2499,6 +2499,9 @@ fn agent_control(
 ) {
     let agent = current_agent(app);
     let agent_label = agent_label(app);
+    if std::env::var_os("RCHAMBER_DEBUG_AGENT").is_some() {
+        app.ui.agent_menu = true;
+    }
     let response = icon_label_button(
         ui,
         Icon::Bot,
@@ -2639,6 +2642,10 @@ fn model_button(
 
 fn paint_provider_badge(ui: &Ui, center: Pos2, provider: &str, tint: Color32, p: &Palette) {
     let rect = Rect::from_center_size(center, Vec2::splat(14.0));
+    if let Some(icon) = icons::provider_icon(provider) {
+        icons::paint(ui, icon, rect, tint);
+        return;
+    }
     ui.painter().rect_filled(
         rect,
         CornerRadius::same(4),
@@ -2749,7 +2756,7 @@ fn thinking_control(
     let tint = if active { p.primary_text } else { p.fg_muted };
     let trigger = icon_label_button(
         ui,
-        Icon::Spark,
+        Icon::Brain,
         &display_effort(current.as_deref()),
         tint,
         tint,
