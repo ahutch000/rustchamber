@@ -22,11 +22,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 rustup target add "$ARM_TARGET" "$INTEL_TARGET"
 cargo build --release -p rchamber --target "$ARM_TARGET"
 cp "target/$ARM_TARGET/release/rchamber" "$STAGE/rchamber-$ARM_TARGET"
-rm -rf "target/$ARM_TARGET"
 
 cargo build --release -p rchamber --target "$INTEL_TARGET"
 cp "target/$INTEL_TARGET/release/rchamber" "$STAGE/rchamber-$INTEL_TARGET"
-rm -rf "target/$INTEL_TARGET"
 
 lipo -create \
   "$STAGE/rchamber-$ARM_TARGET" \
