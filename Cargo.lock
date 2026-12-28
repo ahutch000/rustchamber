@@ -4499,7 +4499,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -4518,7 +4518,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-api"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4537,7 +4537,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-app"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4563,7 +4563,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-ext"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "directories",
@@ -4584,7 +4584,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-git"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "directories",
  "rusqlite",
@@ -4596,7 +4596,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-term"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "egui",
  "portable-pty",
@@ -4606,7 +4606,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-trust"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -4626,7 +4626,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-ui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arboard",
  "ashpd",
@@ -4673,7 +4673,7 @@ dependencies = [
 
 [[package]]
 name = "rchamber-update"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "chrono",
  "directories",

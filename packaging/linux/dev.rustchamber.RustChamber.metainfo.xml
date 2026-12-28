@@ -59,6 +59,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.5.1" date="2026-12-28">
+      <description>
+        <p>Provider brand icons across the composer model control, model picker, chat status and Providers settings, a brain icon for reasoning effort, and reliable Build and Plan agent loading with catalog refresh.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-27">
       <description>
         <p>First-run onboarding with live OpenCode detection, remote and SSH connection testing and a six-slide product tour. Palette message and file-content search, session triage and pinned lists, reviewed files and branch diffs. Git operation journal, conflict workbench, identity profiles, GitHub pull requests, worktrees, multi-model runs and AI walkthroughs. Scheduled tasks, session goals, local usage statistics, lead digests, a curated MCP integrations catalog with project trust, enterprise policy, theme import, connect links, workbook and CSV diffs, Quick Chat, voice dictation and read-aloud.</p>
