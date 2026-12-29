@@ -3,8 +3,20 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "licenses/**"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "licenses/**"
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -13,15 +25,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Linux hosts the full compile + clippy + test suite on this fork (no macOS checks).
   check:
     # macOS Intel runners are no longer acquired on this fork; run checks on Linux.
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check-linux
+          add-rust-environment-hash-key: false
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -32,10 +49,14 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-${{ matrix.os }}
+          add-rust-environment-hash-key: false
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |

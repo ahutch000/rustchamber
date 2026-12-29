@@ -3,8 +3,22 @@ name: Performance
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "licenses/**"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "licenses/**"
+  schedule:
+    - cron: "0 6 * * 0"
   workflow_dispatch:
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -16,11 +30,14 @@ jobs:
   headless:
     name: headless budgets (linux)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf-headless-linux
+          add-rust-environment-hash-key: false
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
@@ -40,20 +57,18 @@ jobs:
           path: perf-headless.json
           if-no-files-found: warn
 
-  app-probe:
-    name: app probe (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025]
+  app-probe-linux:
+    name: app probe (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf-app-linux
+          add-rust-environment-hash-key: false
       - name: Install Linux dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libxkbcommon-dev \
@@ -61,11 +76,10 @@ jobs:
             libxcb-xfixes0-dev libgl1-mesa-dev libfontconfig1-dev libwayland-dev \
             xvfb libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers
       - name: Build app
-        run: cargo build --release -p rchamber
+        run: cargo build --release -p rchamber --bin rchamber
       - name: Build perf gate
         run: cargo build --release -p rchamber-ui --example perf_gate
       - name: Run app probes (Linux, xvfb + Mesa software GL/Vulkan)
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -76,21 +90,7 @@ jobs:
             RCHAMBER_PERF_FRAMES=60 \
             RCHAMBER_THEME=dark \
             LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a timeout 240 cargo run --release -p rchamber --quiet
-            echo "::endgroup::"
-          done
-      - name: Run app probes (macOS/Windows)
-        if: runner.os != 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for scenario in idle transcript-500 transcript-2000; do
-            echo "::group::app probe ${scenario}"
-            RCHAMBER_PERF_REPORT="perf-app-${scenario}.json" \
-            RCHAMBER_PERF_SCENARIO="${scenario}" \
-            RCHAMBER_PERF_FRAMES=60 \
-            RCHAMBER_THEME=dark \
-            cargo run --release -p rchamber --quiet
+            xvfb-run -a timeout 240 ./target/release/rchamber
             echo "::endgroup::"
           done
       - name: Gate memory ceilings and write summary
@@ -108,12 +108,89 @@ jobs:
             echo "no app probe reports were produced" >&2
             exit 1
           fi
+          gate="./target/release/examples/perf_gate"
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            cargo run --release -p rchamber-ui --example perf_gate --quiet -- \
+            "$gate" \
               --budget docs/perf/baseline-linux.json "${reports[@]}" \
               --summary "$GITHUB_STEP_SUMMARY"
           else
-            cargo run --release -p rchamber-ui --example perf_gate --quiet -- \
+            "$gate" \
+              --budget docs/perf/baseline-linux.json "${reports[@]}"
+          fi
+      - name: Upload app probe reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-app-ubuntu-24.04
+          path: perf-app-*.json
+          if-no-files-found: warn
+
+  app-probe-desktop:
+    name: app probe (${{ matrix.os }})
+    # Windows probes are heavier and share scarce hosted runners;
+    # run them weekly and on demand instead of on every push/PR.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf-app-${{ matrix.os }}
+          add-rust-environment-hash-key: false
+      - name: Build app
+        run: cargo build --release -p rchamber --bin rchamber
+      - name: Build perf gate
+        run: cargo build --release -p rchamber-ui --example perf_gate
+      - name: Run app probes (macOS/Windows)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="./target/release/rchamber"
+          gate="./target/release/examples/perf_gate"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            bin="./target/release/rchamber.exe"
+            gate="./target/release/examples/perf_gate.exe"
+          fi
+          for scenario in idle transcript-500 transcript-2000; do
+            echo "::group::app probe ${scenario}"
+            RCHAMBER_PERF_REPORT="perf-app-${scenario}.json" \
+            RCHAMBER_PERF_SCENARIO="${scenario}" \
+            RCHAMBER_PERF_FRAMES=60 \
+            RCHAMBER_THEME=dark \
+            "$bin"
+            echo "::endgroup::"
+          done
+      - name: Gate memory ceilings and write summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          reports=()
+          for scenario in idle transcript-500 transcript-2000; do
+            if [ -f "perf-app-${scenario}.json" ]; then
+              reports+=(--report "perf-app-${scenario}.json")
+            fi
+          done
+          if [ "${#reports[@]}" -eq 0 ]; then
+            echo "no app probe reports were produced" >&2
+            exit 1
+          fi
+          gate="./target/release/examples/perf_gate"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            gate="./target/release/examples/perf_gate.exe"
+          fi
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            "$gate" \
+              --budget docs/perf/baseline-linux.json "${reports[@]}" \
+              --summary "$GITHUB_STEP_SUMMARY"
+          else
+            "$gate" \
               --budget docs/perf/baseline-linux.json "${reports[@]}"
           fi
       - name: Upload app probe reports
